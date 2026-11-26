@@ -1,31 +1,37 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window in release builds
 
-//! Lumox — step 2: tabs and a neon address bar around Servo.
+//! Lumox — a Chromium-class browser built in Rust on the Servo engine.
 //!
 //! Structure (mirrors Servo's servoshell, simplified):
-//!   * `WindowRenderingContext`  – the OpenGL surface of the OS window.
+//!   * `WindowRenderingContext`    – the OpenGL surface of the OS window.
 //!   * `OffscreenRenderingContext` – where Servo draws web pages.
-//!   * `ui::Chrome` (egui)       – draws the Lumox tab strip + toolbar, then blits the
-//!                                 active page into the space below it.
+//!   * `ui::Chrome` (egui)         – draws the tab strip, toolbar and liquid sidebar,
+//!                                   then blits the active page into the space left over.
 //!
 //!     cargo run --release -- https://example.com
 
 mod keyutils;
 mod newtab;
+mod settings;
+mod shields;
+mod sidebar;
+mod system;
 mod ui;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use euclid::{Point2D, Rect, Scale};
 use servo::{
     CreateNewWebViewRequest, DevicePixel, EventLoopWaker, InputEvent, LoadStatus,
     MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
-    MouseMoveEvent, OffscreenRenderingContext, RenderingContext, Servo, ServoBuilder, WebView,
-    WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    MouseMoveEvent, OffscreenRenderingContext, RenderingContext, Servo, ServoBuilder, StorageType,
+    WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WheelDelta,
+    WheelEvent, WheelMode, WindowRenderingContext,
 };
-use tracing::warn;
+use tracing::{info, warn};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -36,11 +42,15 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
 use crate::keyutils::keyboard_event_from_winit;
+use crate::settings::{Settings, Stats};
+use crate::shields::{Blocked, Shields};
 use crate::ui::{Chrome, Command, TabInfo};
 
 /// Pixels scrolled per mouse-wheel "line" (same as servoshell).
 const LINE_HEIGHT: f32 = 76.0;
 const LINE_WIDTH: f32 = 76.0;
+/// How often the cleaner's counters and the freezer rules are refreshed.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Servo's networking needs a TLS crypto provider installed first.
@@ -63,6 +73,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(event_loop.run_app(&mut app)?)
 }
 
+// ── Tabs ─────────────────────────────────────────────────────────────────────
+
+/// A browser tab. When the tab freezer unloads it, `webview` is `None` and the
+/// tab keeps only its address and title until it is opened again.
+struct Tab {
+    webview: Option<WebView>,
+    url: Option<Url>,
+    title: String,
+    /// When this tab was last the active one.
+    last_active: Instant,
+}
+
+impl Tab {
+    fn live(webview: WebView) -> Self {
+        Self {
+            webview: Some(webview),
+            url: None,
+            title: "New Tab".into(),
+            last_active: Instant::now(),
+        }
+    }
+
+    fn is_frozen(&self) -> bool {
+        self.webview.is_none()
+    }
+
+    /// Copy the page's current address and title, so a frozen tab can show and reload them.
+    fn refresh(&mut self) {
+        if let Some(webview) = &self.webview {
+            if let Some(url) = webview.url() {
+                self.url = Some(url);
+            }
+            self.title = tab_title(webview);
+        }
+    }
+}
+
 // ── The browser ──────────────────────────────────────────────────────────────
 
 struct Lumox {
@@ -71,63 +118,107 @@ struct Lumox {
     window_context: Rc<WindowRenderingContext>,
     page_context: Rc<OffscreenRenderingContext>,
     chrome: RefCell<Chrome>,
-    tabs: RefCell<Vec<WebView>>,
+    tabs: RefCell<Vec<Tab>>,
     active: Cell<usize>,
+    settings: RefCell<Settings>,
+    stats: RefCell<Stats>,
+    shields: Shields,
+    /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
+    me: RefCell<Weak<Lumox>>,
     /// Last mouse position, relative to the top-left of the web page, in device pixels.
     mouse_in_page: Cell<Point2D<f32, DevicePixel>>,
-    /// Last mouse y position in logical pixels from the top of the window.
-    mouse_y_logical: Cell<Option<f32>>,
+    /// Last mouse position in logical pixels from the window's top-left.
+    mouse_logical: Cell<Option<(f32, f32)>>,
     modifiers: Cell<ModifiersState>,
     inner_size: Cell<winit::dpi::PhysicalSize<u32>>,
+    last_housekeeping: Cell<Instant>,
+    applied_low_priority: Cell<bool>,
 }
 
 impl Lumox {
     fn active_webview(&self) -> Option<WebView> {
-        self.tabs.borrow().get(self.active.get()).cloned()
+        self.tabs
+            .borrow()
+            .get(self.active.get())
+            .and_then(|tab| tab.webview.clone())
     }
 
     fn scale(&self) -> Scale<f32, servo::DeviceIndependentPixel, DevicePixel> {
         Scale::new(self.window.scale_factor() as f32)
     }
 
-    fn open_tab(self: &Rc<Self>, url: Url) {
-        let webview = WebViewBuilder::new(&self.servo, self.page_context.clone())
+    fn new_webview(&self, url: Url) -> WebView {
+        let delegate: Rc<dyn WebViewDelegate> = self
+            .me
+            .borrow()
+            .upgrade()
+            .expect("Lumox is alive while it creates tabs");
+        WebViewBuilder::new(&self.servo, self.page_context.clone())
             .url(url)
             .hidpi_scale_factor(self.scale())
-            .delegate(self.clone())
-            .build();
+            .delegate(delegate)
+            .build()
+    }
+
+    fn open_tab(&self, url: Url) {
+        let webview = self.new_webview(url);
         self.add_and_activate(webview);
     }
 
     fn add_and_activate(&self, webview: WebView) {
         let index = {
             let mut tabs = self.tabs.borrow_mut();
-            tabs.push(webview);
+            tabs.push(Tab::live(webview));
             tabs.len() - 1
         };
         self.activate(index);
     }
 
     fn activate(&self, index: usize) {
-        let tabs = self.tabs.borrow();
-        if tabs.is_empty() {
+        let len = self.tabs.borrow().len();
+        if len == 0 {
             return;
         }
-        let index = index.min(tabs.len() - 1);
+        let index = index.min(len - 1);
+        let previous = self.active.get();
+
+        // Wake a frozen tab by loading its saved address again.
+        let wake_url = {
+            let tabs = self.tabs.borrow();
+            let tab = &tabs[index];
+            tab.is_frozen()
+                .then(|| tab.url.clone().unwrap_or_else(newtab::new_tab_url))
+        };
+        if let Some(url) = wake_url {
+            let webview = self.new_webview(url);
+            self.tabs.borrow_mut()[index].webview = Some(webview);
+            info!("Woke tab {index}");
+        }
+
+        let now = Instant::now();
+        let mut tabs = self.tabs.borrow_mut();
+        if let Some(tab) = tabs.get_mut(previous) {
+            tab.last_active = now;
+        }
+        tabs[index].last_active = now;
         self.active.set(index);
-        for (i, webview) in tabs.iter().enumerate() {
+        for (i, tab) in tabs.iter().enumerate() {
+            let Some(webview) = &tab.webview else {
+                continue;
+            };
             if i == index {
                 webview.show();
                 webview.set_focused(true);
             } else {
                 webview.set_focused(false);
-                webview.hide();
+                webview.hide(); // hidden tabs are throttled by Servo
             }
         }
+        drop(tabs);
         self.window.request_redraw();
     }
 
-    fn close_tab(self: &Rc<Self>, index: usize) {
+    fn close_tab(&self, index: usize) {
         let now_empty = {
             let mut tabs = self.tabs.borrow_mut();
             if index < tabs.len() {
@@ -144,28 +235,163 @@ impl Lumox {
             } else {
                 active
             };
+            // The old active index may now point at a different tab: re-activate properly.
+            self.active.set(usize::MAX);
             self.activate(next);
         }
     }
 
+    /// Unload a background tab, keeping its address and title.
+    fn freeze(&self, index: usize) {
+        if index == self.active.get() {
+            return;
+        }
+        let mut tabs = self.tabs.borrow_mut();
+        if let Some(tab) = tabs.get_mut(index) {
+            if !tab.is_frozen() {
+                tab.refresh();
+                tab.webview = None; // drops the page and frees its memory
+                info!("Froze tab {index}: {}", tab.title);
+            }
+        }
+    }
+
+    /// Periodic work: freezer rules, cleaner counters, CPU priority.
+    fn housekeeping(&self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_housekeeping.get()) < HOUSEKEEPING_INTERVAL {
+            return;
+        }
+        self.last_housekeeping.set(now);
+
+        let (auto_freeze, idle, limit, low_priority) = {
+            let s = self.settings.borrow();
+            (
+                s.auto_freeze,
+                Duration::from_secs(s.freeze_after_minutes as u64 * 60),
+                s.tab_limit_enabled.then_some(s.tab_limit.max(1) as usize),
+                s.low_cpu_priority,
+            )
+        };
+        let active = self.active.get();
+
+        // Idle rule.
+        if auto_freeze {
+            let idle_tabs: Vec<usize> = self
+                .tabs
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| {
+                    *i != active && !t.is_frozen() && now.duration_since(t.last_active) >= idle
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in idle_tabs {
+                self.freeze(i);
+            }
+        }
+
+        // RAM saver: keep at most `limit` tabs loaded, freezing the least recently used.
+        if let Some(limit) = limit {
+            loop {
+                let candidate = {
+                    let tabs = self.tabs.borrow();
+                    let loaded = tabs.iter().filter(|t| !t.is_frozen()).count();
+                    if loaded <= limit {
+                        None
+                    } else {
+                        tabs.iter()
+                            .enumerate()
+                            .filter(|(i, t)| *i != active && !t.is_frozen())
+                            .min_by_key(|(_, t)| t.last_active)
+                            .map(|(i, _)| i)
+                    }
+                };
+                match candidate {
+                    Some(i) => self.freeze(i),
+                    None => break,
+                }
+            }
+        }
+
+        // CPU limiter.
+        if low_priority != self.applied_low_priority.get() {
+            system::set_low_priority(low_priority);
+            self.applied_low_priority.set(low_priority);
+        }
+
+        // Cleaner counters.
+        let cache_entries = self.servo.network_manager().cache_entries().len();
+        let sites = self
+            .servo
+            .site_data_manager()
+            .site_data(StorageType::all())
+            .len();
+        let mut stats = self.stats.borrow_mut();
+        stats.http_cache_entries = cache_entries;
+        stats.sites_with_data = sites;
+    }
+
+    fn clean(&self, cache: bool, cookies: bool, site_storage: bool) {
+        let mut done = Vec::new();
+        if cache {
+            self.servo.network_manager().clear_cache();
+            done.push("cache");
+        }
+        if cookies {
+            self.servo.site_data_manager().clear_cookies(None);
+            done.push("cookies");
+        }
+        if site_storage {
+            let manager = self.servo.site_data_manager();
+            let sites: Vec<String> = manager
+                .site_data(StorageType::Local | StorageType::Session)
+                .iter()
+                .map(|site| site.name())
+                .collect();
+            let names: Vec<&str> = sites.iter().map(String::as_str).collect();
+            manager.clear_site_data(&names, StorageType::Local | StorageType::Session);
+            done.push("site storage");
+        }
+        let mut stats = self.stats.borrow_mut();
+        stats.last_clean = Some(format!("Cleared {} ✓", done.join(", ")));
+        stats.http_cache_entries = self.servo.network_manager().cache_entries().len();
+        stats.sites_with_data = self
+            .servo
+            .site_data_manager()
+            .site_data(StorageType::all())
+            .len();
+    }
+
     /// Lay out the chrome, paint everything, then act on what the user clicked.
-    fn redraw(self: &Rc<Self>) {
-        let tab_infos: Vec<TabInfo> = self
-            .tabs
-            .borrow()
-            .iter()
-            .map(|webview| TabInfo {
-                title: tab_title(webview),
-                loading: matches!(
-                    webview.load_status(),
-                    LoadStatus::Started | LoadStatus::HeadParsed
-                ),
-            })
-            .collect();
+    fn redraw(&self) {
+        self.housekeeping();
+
+        let tab_infos: Vec<TabInfo> = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.iter_mut()
+                .map(|tab| {
+                    tab.refresh();
+                    TabInfo {
+                        title: tab.title.clone(),
+                        loading: tab.webview.as_ref().is_some_and(|w| {
+                            matches!(
+                                w.load_status(),
+                                LoadStatus::Started | LoadStatus::HeadParsed
+                            )
+                        }),
+                        frozen: tab.is_frozen(),
+                    }
+                })
+                .collect()
+        };
         let active = self.active_webview();
 
         let commands = {
             let mut chrome = self.chrome.borrow_mut();
+            let mut settings = self.settings.borrow_mut();
+            let stats = self.stats.borrow();
             if let Some(webview) = &active {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
@@ -185,6 +411,8 @@ impl Lumox {
                     .as_ref()
                     .map(|w| w.load_status())
                     .unwrap_or(LoadStatus::Complete),
+                &mut settings,
+                &stats,
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -198,7 +426,7 @@ impl Lumox {
         }
     }
 
-    fn run(self: &Rc<Self>, command: Command) {
+    fn run(&self, command: Command) {
         match command {
             Command::NewTab => {
                 self.open_tab(newtab::new_tab_url());
@@ -228,12 +456,18 @@ impl Lumox {
                 }
                 self.chrome.borrow().surrender_focus();
             }
+            Command::FreezeTab(index) => self.freeze(index),
+            Command::Clean {
+                cache,
+                cookies,
+                site_storage,
+            } => self.clean(cache, cookies, site_storage),
         }
         self.window.request_redraw();
     }
 
     /// Browser shortcuts that are never sent to the page. Returns true if handled.
-    fn handle_shortcut(self: &Rc<Self>, event: &KeyEvent) -> bool {
+    fn handle_shortcut(&self, event: &KeyEvent) -> bool {
         if event.state != ElementState::Pressed || !self.modifiers.get().control_key() {
             return false;
         }
@@ -252,17 +486,23 @@ impl Lumox {
     }
 
     fn mouse_over_chrome(&self) -> bool {
-        let toolbar = self.chrome.borrow().toolbar_height();
-        self.mouse_y_logical.get().is_none_or(|y| y < toolbar)
+        match self.mouse_logical.get() {
+            Some((x, y)) => self.chrome.borrow().is_chrome_at(x, y),
+            None => true,
+        }
     }
 
     fn handle_mouse_move(&self, webview: &WebView, position: PhysicalPosition<f64>) {
-        let toolbar_px = self.chrome.borrow().toolbar_height() * self.window.scale_factor() as f32;
-        let point = Point2D::new(position.x as f32, position.y as f32 - toolbar_px);
+        let scale = self.window.scale_factor() as f32;
+        let (ox, oy) = self.chrome.borrow().content_origin();
+        let point = Point2D::new(
+            position.x as f32 - ox * scale,
+            position.y as f32 - oy * scale,
+        );
         let previous = self.mouse_in_page.replace(point);
 
         let page: Rect<f32, DevicePixel> = webview.size().into();
-        if !page.contains(point) {
+        if !page.contains(point) || self.mouse_over_chrome() {
             if page.contains(previous) {
                 webview.notify_input_event(InputEvent::MouseLeftViewport(
                     MouseLeftViewportEvent::default(),
@@ -298,7 +538,7 @@ impl Lumox {
         )));
     }
 
-    fn handle_window_event(self: &Rc<Self>, event_loop: &ActiveEventLoop, event: WindowEvent) {
+    fn handle_window_event(&self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         // Resize the window surface first so the redraw below uses the right size.
         if let WindowEvent::Resized(size) = event {
             if self.inner_size.get() != size {
@@ -319,8 +559,11 @@ impl Lumox {
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers.set(modifiers.state()),
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse_y_logical
-                    .set(Some((position.y / self.window.scale_factor()) as f32));
+                let scale = self.window.scale_factor();
+                self.mouse_logical.set(Some((
+                    (position.x / scale) as f32,
+                    (position.y / scale) as f32,
+                )));
             }
             WindowEvent::KeyboardInput { event, .. } if self.handle_shortcut(event) => return,
             _ => {}
@@ -331,7 +574,17 @@ impl Lumox {
             WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } => {
                 let over_page = !self.mouse_over_chrome();
                 if over_page {
-                    self.chrome.borrow().surrender_focus();
+                    let mut chrome = self.chrome.borrow_mut();
+                    chrome.surrender_focus();
+                    if matches!(
+                        event,
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            ..
+                        }
+                    ) {
+                        chrome.close_sidebar_panel(); // click outside closes the sidebar panel
+                    }
                 }
                 over_page
             }
@@ -344,14 +597,12 @@ impl Lumox {
                 if response.repaint {
                     self.window.request_redraw();
                 }
-                // egui also needs every CursorMoved (for hover effects); the page gets it too
-                // when the pointer is over the page.
-                matches!(event, WindowEvent::CursorMoved { .. }) && !self.mouse_over_chrome()
+                // egui sees every CursorMoved (for hover effects); the page gets it too.
+                matches!(event, WindowEvent::CursorMoved { .. })
                     || !response.consumed && !matches!(event, WindowEvent::CursorMoved { .. })
             }
         };
         if !to_page {
-            // Mouse buttons / wheel over the chrome, or typing in the address bar.
             if matches!(
                 event,
                 WindowEvent::MouseWheel { .. }
@@ -424,7 +675,7 @@ fn tab_title(webview: &WebView) -> String {
     }
 }
 
-/// Servo calls these when pages change. We just redraw; `redraw` reads fresh state.
+/// Servo calls these when pages change. We mostly redraw; `redraw` reads fresh state.
 impl WebViewDelegate for Lumox {
     fn notify_new_frame_ready(&self, _: WebView) {
         self.window.request_redraw();
@@ -452,6 +703,46 @@ impl WebViewDelegate for Lumox {
     }
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
         warn!("A tab crashed: {reason}");
+    }
+
+    /// Shields: every network request passes through here before it is made.
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        let request = load.request();
+        if request.is_for_main_frame {
+            return; // never block navigating to a page the user asked for
+        }
+        let (block_ads, block_miners) = {
+            let s = self.settings.borrow();
+            (s.block_ads, s.block_miners)
+        };
+        let url = request.url.as_str().to_string();
+        let page = webview
+            .url()
+            .map(|u| u.to_string())
+            .or_else(|| {
+                request
+                    .referrer_url
+                    .as_ref()
+                    .map(|u| u.as_str().to_string())
+            })
+            .unwrap_or_default();
+        let destination = format!("{:?}", request.destination);
+
+        if let Some(kind) = self
+            .shields
+            .check(&url, &page, &destination, block_ads, block_miners)
+        {
+            {
+                let mut stats = self.stats.borrow_mut();
+                match kind {
+                    Blocked::Ad => stats.blocked_ads += 1,
+                    Blocked::Miner => stats.blocked_miners += 1,
+                }
+            }
+            let response = WebResourceResponse::new(request.url.as_url().clone());
+            load.intercept(response).cancel();
+        }
+        // Returning without intercepting lets the request continue normally.
     }
 }
 
@@ -504,11 +795,18 @@ impl ApplicationHandler<WakerEvent> for App {
             chrome: RefCell::new(chrome),
             tabs: RefCell::new(Vec::new()),
             active: Cell::new(0),
+            settings: RefCell::new(Settings::default()),
+            stats: RefCell::new(Stats::default()),
+            shields: Shields::new(),
+            me: RefCell::new(Weak::new()),
             mouse_in_page: Cell::new(Point2D::zero()),
-            mouse_y_logical: Cell::new(None),
+            mouse_logical: Cell::new(None),
             modifiers: Cell::new(ModifiersState::empty()),
             inner_size: Cell::new(inner_size),
+            last_housekeeping: Cell::new(Instant::now()),
+            applied_low_priority: Cell::new(false),
         });
+        *lumox.me.borrow_mut() = Rc::downgrade(&lumox);
         lumox.open_tab(start_url.clone());
 
         *self = App::Running(lumox);

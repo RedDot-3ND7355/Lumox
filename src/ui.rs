@@ -18,20 +18,23 @@ use egui::{
 use egui_glow::{CallbackFn, EguiGlow};
 use egui_winit::EventResponse;
 use euclid::{Point2D, Rect as ERect, Size2D};
+
+use crate::settings::{Settings, Stats};
+use crate::sidebar::Sidebar;
 use servo::{LoadStatus, OffscreenRenderingContext, RenderingContext, WebView};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 // ── Lumox palette ────────────────────────────────────────────────────────────
-const BG: Color32 = Color32::from_rgb(0, 0, 0);
-const SURFACE: Color32 = Color32::from_rgb(13, 13, 18);
-const SURFACE_HOVER: Color32 = Color32::from_rgb(20, 20, 26);
-const TEXT: Color32 = Color32::from_rgb(244, 244, 245);
-const TEXT_DIM: Color32 = Color32::from_rgb(139, 139, 149);
-const EDGE: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
+pub(crate) const BG: Color32 = Color32::from_rgb(0, 0, 0);
+pub(crate) const SURFACE: Color32 = Color32::from_rgb(13, 13, 18);
+pub(crate) const SURFACE_HOVER: Color32 = Color32::from_rgb(20, 20, 26);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(244, 244, 245);
+pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(139, 139, 149);
+pub(crate) const EDGE: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
 /// The spectrum used for beams and glows: cyan → violet → pink → cyan.
-const SPECTRUM: [Color32; 4] = [
+pub(crate) const SPECTRUM: [Color32; 4] = [
     Color32::from_rgb(34, 211, 238),
     Color32::from_rgb(139, 92, 246),
     Color32::from_rgb(236, 72, 153),
@@ -48,12 +51,22 @@ pub enum Command {
     Forward,
     Reload,
     Go(String),
+    /// Unload a background tab to free memory (it reloads when activated).
+    FreezeTab(usize),
+    /// Cleaner: clear the chosen kinds of browsing data.
+    Clean {
+        cache: bool,
+        cookies: bool,
+        site_storage: bool,
+    },
 }
 
 /// Snapshot of one tab for drawing.
 pub struct TabInfo {
     pub title: String,
     pub loading: bool,
+    /// Unloaded by the tab freezer.
+    pub frozen: bool,
 }
 
 pub struct Chrome {
@@ -64,6 +77,9 @@ pub struct Chrome {
     location: String,
     location_dirty: bool,
     focus_location_next_frame: bool,
+    sidebar: Sidebar,
+    /// Where the web page is drawn, in logical pixels.
+    content_rect: Rect,
 }
 
 impl Drop for Chrome {
@@ -104,6 +120,8 @@ impl Chrome {
             location: String::new(),
             location_dirty: false,
             focus_location_next_frame: false,
+            sidebar: Sidebar::default(),
+            content_rect: Rect::NOTHING,
         }
     }
 
@@ -132,6 +150,21 @@ impl Chrome {
         self.toolbar_height
     }
 
+    /// Is this point (logical px) on Lumox's UI rather than on the web page?
+    pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
+        let p = pos2(x, y);
+        !self.content_rect.contains(p) || self.sidebar.covers(p)
+    }
+
+    /// Top-left corner of the web page, in logical px.
+    pub fn content_origin(&self) -> (f32, f32) {
+        (self.content_rect.min.x, self.content_rect.min.y)
+    }
+
+    pub fn close_sidebar_panel(&mut self) {
+        self.sidebar.close_panel();
+    }
+
     pub fn wants_repaint(&self) -> bool {
         self.egui.egui_ctx.has_requested_repaint()
     }
@@ -153,6 +186,8 @@ impl Chrome {
         can_go_back: bool,
         can_go_forward: bool,
         load_status: LoadStatus,
+        settings: &mut Settings,
+        stats: &Stats,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -166,6 +201,8 @@ impl Chrome {
             location,
             location_dirty,
             focus_location_next_frame,
+            sidebar,
+            content_rect: content_rect_out,
             ..
         } = self;
 
@@ -242,8 +279,22 @@ impl Chrome {
                 });
             *toolbar_height = toolbar.response.rect.max.y;
 
+            // ── Sidebar (overlays the page; narrows it when pinned) ──────────
+            let below_toolbar = ctx.available_rect_before_wrap();
+            let reserved = sidebar.show(
+                ctx,
+                below_toolbar,
+                settings,
+                stats,
+                tabs,
+                active,
+                &mut commands,
+            );
+
             // ── Web content ──────────────────────────────────────────────────
-            let content_rect = ctx.available_rect_before_wrap();
+            let mut content_rect = below_toolbar;
+            content_rect.min.x += reserved;
+            *content_rect_out = content_rect;
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
                 // Size of the page area in device pixels.
@@ -490,24 +541,24 @@ fn address_bar(
 // ── Neon effects ─────────────────────────────────────────────────────────────
 
 /// Pick a colour along the cyan → violet → pink spectrum (t wraps every 1.0).
-fn spectrum_at(t: f32) -> Color32 {
+pub(crate) fn spectrum_at(t: f32) -> Color32 {
     let t = t.rem_euclid(1.0) * (SPECTRUM.len() - 1) as f32;
     let i = t.floor() as usize;
     let f = t - i as f32;
     lerp_color(SPECTRUM[i], SPECTRUM[(i + 1).min(SPECTRUM.len() - 1)], f)
 }
 
-fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
+pub(crate) fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
 /// A soft, breathing halo of spectrum light around a rounded rect.
-fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
+pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
     let breathe = 0.75 + 0.25 * (time * TAU / 3.2).sin();
     let color = spectrum_at(time * 0.08);
     for (grow, alpha) in [(10.0, 10.0), (7.0, 18.0), (4.0, 30.0), (2.0, 48.0)] {
@@ -522,7 +573,7 @@ fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
 }
 
 /// A comet of light travelling around the edge of a rounded rect.
-fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
+pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
     // Faint resting rim.
     painter.rect_stroke(
         rect,
@@ -588,7 +639,7 @@ fn point_on_rounded_rect(rect: Rect, radius: f32, s: f32) -> Pos2 {
     corner(l + r, t + r, TAU / 2.0, d.min(arc))
 }
 
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() > max {
         let cut: String = text.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")

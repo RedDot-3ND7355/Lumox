@@ -2,7 +2,7 @@
 
 A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
 
-**Status: step 2.** A native window with:
+**Status: step 3.** A native window with:
 
 - **Tabs** – a pill tab strip; the active tab glows and has a beam of light
   running around its edge. `+` opens a new tab, `×` closes one, and links that
@@ -12,6 +12,11 @@ A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
   (`example.com`) or search words (DuckDuckGo).
 - **Back / forward / reload**, mouse and keyboard input to pages, scrolling.
 - **Lumox new-tab page** built in.
+- **Liquid sidebar** (left edge, auto-hides; pin to keep it open):
+  - **Control** – RAM saver (cap on loaded tabs) and CPU limiter (lower priority)
+  - **Cleaner** – clear cache, cookies, site storage
+  - **Tab freezer** – unloads idle background tabs; they reload when opened
+  - **Shields** – ad/tracker blocking and crypto-mining protection, with counters
 
 Shortcuts: `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` / `Alt+D` address bar ·
 `Ctrl+R` reload · mouse back/forward buttons.
@@ -65,10 +70,22 @@ lumox/
 ├─ src/main.rs       window, tabs, input routing, Servo delegate
 ├─ src/ui.rs         Lumox chrome (egui): tab pills, address bar, glow + beam effects
 ├─ src/newtab.rs     built-in new-tab page, address-bar input → URL
-└─ src/keyutils.rs   winit → Servo keyboard events (from servoshell, MPL-2.0)
+├─ src/sidebar.rs    liquid sidebar: rail, panels, neon widgets
+├─ src/shields.rs    ad blocker + crypto-mining protection (adblock-rust)
+├─ src/settings.rs   feature switches and live counters
+├─ src/system.rs     OS helpers (process priority)
+├─ src/keyutils.rs   winit → Servo keyboard events (from servoshell, MPL-2.0)
+└─ filters/          bundled filter lists
 ```
 
 ## Credits
 
 Lumox's rendering setup and keyboard handling are adapted from Servo's
 `servoshell` (MPL-2.0).
+
+## Filter lists
+
+`filters/` bundles snapshots of [EasyList and EasyPrivacy](https://easylist.to)
+(dual-licensed GPL-3.0-or-later / CC BY-SA 3.0) and the
+[NoCoin list](https://github.com/hoshsadiq/adblock-nocoin-list) (MIT), used by the
+built-in ad blocker and crypto-mining protection.
