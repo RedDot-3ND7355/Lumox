@@ -1,0 +1,39 @@
+[package]
+name = "lumox"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
+license = "MPL-2.0"
+
+[dependencies]
+# Browser engine. Re-exports the embedding types we need (EventLoopWaker,
+# DevicePixel, input events, rendering contexts, …).
+servo = "=0.8.0"
+
+# Windowing + event loop (same version Servo 0.8 is built and tested with)
+winit = "0.30.13"
+
+# Browser chrome UI — the versions servoshell 0.8 uses, so the OpenGL
+# types line up with Servo's (glow 0.17).
+egui = "0.34.3"
+egui-winit = "0.34.3"
+egui_glow = { version = "0.34.3", features = ["winit"] }
+
+# Geometry / URLs
+euclid = "0.22"
+url = "2.5"
+
+# TLS crypto provider (Servo needs one installed at startup)
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+
+# Logging
+tracing = "0.1"
+
+[profile.dev]
+# Servo is huge; a little optimisation keeps debug builds usable.
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
