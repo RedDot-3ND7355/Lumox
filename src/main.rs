@@ -1,4 +1,6 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window in release builds
+// Testing phase: release builds keep a console window so errors and logs are visible.
+// Before public releases, add back:
+// #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Lumox — a Chromium-class browser built in Rust on the Servo engine.
 //!
