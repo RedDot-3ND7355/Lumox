@@ -601,7 +601,7 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 }
 
 /// A rounded button with the travelling beam.
-fn pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+pub(crate) fn pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let width = 24.0 + label.chars().count() as f32 * 8.0;
     let (rect, response) = ui.allocate_exact_size(
         vec2(width.max(84.0), 36.0),
@@ -633,7 +633,7 @@ fn pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     response
 }
 
-fn glass(painter: &egui::Painter, rect: Rect, radius: f32) {
+pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: f32) {
     painter.rect_filled(
         rect.expand(1.0),
         CornerRadius::same(radius as u8),

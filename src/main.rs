@@ -12,12 +12,15 @@
 //!
 //!     cargo run --release -- https://example.com
 
+mod history;
+mod history_window;
 mod keyutils;
 mod newtab;
 mod passwords;
 mod settings;
 mod shields;
 mod sidebar;
+mod storage;
 mod system;
 mod ui;
 mod vault;
@@ -45,6 +48,7 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
+use crate::history::History;
 use crate::keyutils::keyboard_event_from_winit;
 use crate::settings::{Settings, Stats};
 use crate::shields::{Blocked, Shields};
@@ -129,6 +133,9 @@ struct Lumox {
     stats: RefCell<Stats>,
     shields: Shields,
     vault: RefCell<Vault>,
+    history: RefCell<History>,
+    /// The settings as last written to disk, to notice changes.
+    saved_settings: RefCell<Settings>,
     /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
     me: RefCell<Weak<Lumox>>,
     /// Last mouse position, relative to the top-left of the web page, in device pixels.
@@ -321,6 +328,17 @@ impl Lumox {
             }
         }
 
+        // Save settings that changed, and new history.
+        {
+            let settings = self.settings.borrow();
+            let mut saved = self.saved_settings.borrow_mut();
+            if *settings != *saved {
+                settings.save();
+                *saved = settings.clone();
+            }
+        }
+        self.history.borrow_mut().save_if_dirty();
+
         // CPU limiter.
         if low_priority != self.applied_low_priority.get() {
             system::set_low_priority(low_priority);
@@ -339,8 +357,14 @@ impl Lumox {
         stats.sites_with_data = sites;
     }
 
-    fn clean(&self, cache: bool, cookies: bool, site_storage: bool) {
+    fn clean(&self, cache: bool, cookies: bool, site_storage: bool, history: bool) {
         let mut done = Vec::new();
+        if history {
+            let mut h = self.history.borrow_mut();
+            h.clear();
+            h.save_if_dirty();
+            done.push("history");
+        }
         if cache {
             self.servo.network_manager().clear_cache();
             done.push("cache");
@@ -399,6 +423,7 @@ impl Lumox {
             let mut settings = self.settings.borrow_mut();
             let stats = self.stats.borrow();
             let mut vault = self.vault.borrow_mut();
+            let mut history = self.history.borrow_mut();
             if let Some(webview) = &active {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
@@ -421,6 +446,7 @@ impl Lumox {
                 &mut settings,
                 &stats,
                 &mut vault,
+                &mut history,
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -466,11 +492,14 @@ impl Lumox {
             }
             Command::FreezeTab(index) => self.freeze(index),
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
+            Command::OpenHistory => self.chrome.borrow_mut().open_history(),
+            Command::OpenUrl(url) => self.open_tab(newtab::resolve_input(&url)),
             Command::Clean {
                 cache,
                 cookies,
                 site_storage,
-            } => self.clean(cache, cookies, site_storage),
+                history,
+            } => self.clean(cache, cookies, site_storage, history),
         }
         self.window.request_redraw();
     }
@@ -488,6 +517,7 @@ impl Lumox {
             "w" => self.run(Command::CloseTab(self.active.get())),
             "l" => self.chrome.borrow_mut().focus_location(),
             "r" => self.run(Command::Reload),
+            "h" => self.run(Command::OpenHistory),
             _ => return false,
         }
         self.window.request_redraw();
@@ -695,7 +725,13 @@ impl WebViewDelegate for Lumox {
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
         self.window.request_redraw();
     }
-    fn notify_load_status_changed(&self, _: WebView, _: LoadStatus) {
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if matches!(status, LoadStatus::Complete) {
+            if let Some(url) = webview.url() {
+                let title = webview.page_title().unwrap_or_default();
+                self.history.borrow_mut().record(url.as_str(), &title);
+            }
+        }
         self.window.request_redraw();
     }
     fn notify_history_changed(&self, _: WebView, _: Vec<Url>, _: usize) {
@@ -796,6 +832,7 @@ impl ApplicationHandler<WakerEvent> for App {
             .build();
         servo.setup_logging();
 
+        let settings = Settings::load();
         let lumox = Rc::new(Lumox {
             window,
             servo,
@@ -804,7 +841,9 @@ impl ApplicationHandler<WakerEvent> for App {
             chrome: RefCell::new(chrome),
             tabs: RefCell::new(Vec::new()),
             active: Cell::new(0),
-            settings: RefCell::new(Settings::default()),
+            settings: RefCell::new(settings.clone()),
+            saved_settings: RefCell::new(settings),
+            history: RefCell::new(History::load()),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
             vault: RefCell::new(Vault::load()),

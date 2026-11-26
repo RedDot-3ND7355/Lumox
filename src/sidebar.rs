@@ -50,6 +50,7 @@ pub struct Sidebar {
     clean_cache: bool,
     clean_cookies: bool,
     clean_site_storage: bool,
+    clean_history: bool,
 }
 
 impl Default for Sidebar {
@@ -60,6 +61,7 @@ impl Default for Sidebar {
             clean_cache: true,
             clean_cookies: false,
             clean_site_storage: false,
+            clean_history: false,
         }
     }
 }
@@ -268,6 +270,32 @@ impl Sidebar {
                     commands.push(Command::OpenPasswords);
                 }
 
+                // History shortcut, under the key.
+                let clock_center = pos2(key_center.x, key_center.y + ICON_SPACING);
+                let clock = ui
+                    .interact(
+                        Rect::from_center_size(clock_center, Vec2::splat(46.0)),
+                        Id::new("lumox_rail_history"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("History (Ctrl+H)");
+                let clock_color = if clock.hovered() {
+                    Color32::from_rgb(196, 181, 253)
+                } else {
+                    TEXT_DIM
+                };
+                if clock.hovered() {
+                    draw_clock(
+                        painter,
+                        clock_center,
+                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
+                    );
+                }
+                draw_clock(painter, clock_center, Stroke::new(1.9_f32, clock_color));
+                if clock.clicked() {
+                    commands.push(Command::OpenHistory);
+                }
+
                 // Pin (auto-hide on/off) at the bottom.
                 let pin_center = pos2(rect.center().x, rect.bottom() - 30.0);
                 let pin = ui
@@ -357,13 +385,21 @@ impl Sidebar {
             "Site storage",
             &sites_note,
         );
+        neon_check(
+            ui,
+            &mut self.clean_history,
+            "Browsing history",
+            "Every page in the History window",
+        );
         ui.add_space(6.0);
-        let any = self.clean_cache || self.clean_cookies || self.clean_site_storage;
+        let any =
+            self.clean_cache || self.clean_cookies || self.clean_site_storage || self.clean_history;
         if neon_button(ui, "Clean selected", any).clicked() {
             commands.push(Command::Clean {
                 cache: self.clean_cache,
                 cookies: self.clean_cookies,
                 site_storage: self.clean_site_storage,
+                history: self.clean_history,
             });
         }
         if let Some(done) = &stats.last_clean {
@@ -374,10 +410,7 @@ impl Sidebar {
             );
         }
         ui.add_space(4.0);
-        note(
-            ui,
-            "History and download cleanup arrive with the History and Downloads pages.",
-        );
+        note(ui, "Download cleanup arrives with the Downloads page.");
     }
 }
 
@@ -845,4 +878,10 @@ fn draw_key(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
     painter.line_segment([pos2(c.x, c.y), pos2(c.x + 10.0, c.y)], stroke);
     painter.line_segment([pos2(c.x + 7.0, c.y), pos2(c.x + 7.0, c.y + 4.0)], stroke);
     painter.line_segment([pos2(c.x + 10.0, c.y), pos2(c.x + 10.0, c.y + 4.0)], stroke);
+}
+
+fn draw_clock(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
+    painter.circle_stroke(c, 9.0, stroke);
+    painter.line_segment([c, pos2(c.x, c.y - 5.5)], stroke);
+    painter.line_segment([c, pos2(c.x + 4.0, c.y + 2.5)], stroke);
 }

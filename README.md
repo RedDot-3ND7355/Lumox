@@ -2,7 +2,7 @@
 
 A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
 
-**Status: step 4.** A native window with:
+**Status: step 5.** A native window with:
 
 - **Tabs** – a pill tab strip; the active tab glows and has a beam of light
   running around its edge. `+` opens a new tab, `×` closes one, and links that
@@ -21,7 +21,10 @@ A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
   tabs (All / Weak / Reused), add / edit / delete, show & copy, strong password
   generator and a weak/reused checkup. Saved to
   `%LOCALAPPDATA%\Lumox\passwords.vault`, encrypted with Windows DPAPI.
-- **⋮ menu** – new tab, password manager, cleaner, tab freezer, shields, sidebar pin
+- **History** (sidebar clock icon, ⋮ menu or `Ctrl+H`): glass window grouped by
+  time, search, click to reopen, remove entries, clear all; saved as `history.json`
+- **Settings are remembered** between launches (`settings.json`)
+- **⋮ menu** – new tab, password manager, history, cleaner, tab freezer, shields, sidebar pin
 
 Shortcuts: `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` / `Alt+D` address bar ·
 `Ctrl+R` reload · mouse back/forward buttons.
@@ -79,7 +82,10 @@ lumox/
 ├─ src/shields.rs    ad blocker + crypto-mining protection (adblock-rust)
 ├─ src/passwords.rs  password manager window
 ├─ src/vault.rs      encrypted password storage (DPAPI)
-├─ src/settings.rs   feature switches and live counters
+├─ src/history.rs    browsing history store
+├─ src/history_window.rs  history window
+├─ src/storage.rs    data folder + JSON load/save
+├─ src/settings.rs   feature switches (saved) and live counters
 ├─ src/system.rs     OS helpers (process priority)
 ├─ src/keyutils.rs   winit → Servo keyboard events (from servoshell, MPL-2.0)
 └─ filters/          bundled filter lists

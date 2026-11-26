@@ -1,7 +1,13 @@
 //! User-adjustable switches for the sidebar features, plus live counters shown in it.
 //!
-//! Kept in memory for now; saving them to disk comes with the settings page.
+//! Saved as `settings.json` in the Lumox data folder whenever they change.
 
+use serde::{Deserialize, Serialize};
+
+const FILE: &str = "settings.json";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Ad and tracker blocking (EasyList + EasyPrivacy).
     pub block_ads: bool,
@@ -36,6 +42,17 @@ impl Default for Settings {
             low_cpu_priority: false,
             sidebar_pinned: false,
         }
+    }
+}
+
+impl Settings {
+    /// The saved settings, or the defaults on first run.
+    pub fn load() -> Self {
+        crate::storage::load_json(FILE).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        crate::storage::save_json(FILE, self);
     }
 }
 

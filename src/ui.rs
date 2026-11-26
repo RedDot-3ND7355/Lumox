@@ -19,6 +19,8 @@ use egui_glow::{CallbackFn, EguiGlow};
 use egui_winit::EventResponse;
 use euclid::{Point2D, Rect as ERect, Size2D};
 
+use crate::history::History;
+use crate::history_window::HistoryWindow;
 use crate::passwords::PasswordManager;
 use crate::settings::{Settings, Stats};
 use crate::sidebar::{Panel as SidePanel, Sidebar};
@@ -57,11 +59,16 @@ pub enum Command {
     FreezeTab(usize),
     /// Show the password manager window.
     OpenPasswords,
+    /// Show the history window.
+    OpenHistory,
+    /// Open this address in a new tab.
+    OpenUrl(String),
     /// Cleaner: clear the chosen kinds of browsing data.
     Clean {
         cache: bool,
         cookies: bool,
         site_storage: bool,
+        history: bool,
     },
 }
 
@@ -83,6 +90,7 @@ pub struct Chrome {
     focus_location_next_frame: bool,
     sidebar: Sidebar,
     passwords: PasswordManager,
+    history_window: HistoryWindow,
     /// Where the web page is drawn, in logical pixels.
     content_rect: Rect,
 }
@@ -127,6 +135,7 @@ impl Chrome {
             focus_location_next_frame: false,
             sidebar: Sidebar::default(),
             passwords: PasswordManager::default(),
+            history_window: HistoryWindow::default(),
             content_rect: Rect::NOTHING,
         }
     }
@@ -154,11 +163,20 @@ impl Chrome {
     /// Is this point (logical px) on Lumox's UI rather than on the web page?
     pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
         let p = pos2(x, y);
-        self.passwords.is_open() || !self.content_rect.contains(p) || self.sidebar.covers(p)
+        self.passwords.is_open()
+            || self.history_window.is_open()
+            || !self.content_rect.contains(p)
+            || self.sidebar.covers(p)
     }
 
     pub fn open_passwords(&mut self) {
+        self.history_window.close();
         self.passwords.open();
+    }
+
+    pub fn open_history(&mut self) {
+        self.passwords.close();
+        self.history_window.open();
     }
 
     /// Top-left corner of the web page, in logical px.
@@ -194,6 +212,7 @@ impl Chrome {
         settings: &mut Settings,
         stats: &Stats,
         vault: &mut Vault,
+        history: &mut History,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -210,6 +229,7 @@ impl Chrome {
             sidebar,
             content_rect: content_rect_out,
             passwords,
+            history_window,
             ..
         } = self;
 
@@ -294,6 +314,10 @@ impl Chrome {
                                 commands.push(Command::OpenPasswords);
                                 ui.close();
                             }
+                            if ui.button("History                Ctrl+H").clicked() {
+                                commands.push(Command::OpenHistory);
+                                ui.close();
+                            }
                             if ui.button("Cleaner").clicked() {
                                 sidebar.open_panel(SidePanel::Cleaner);
                                 ui.close();
@@ -341,6 +365,7 @@ impl Chrome {
             // ── Password manager (modal glass window) ────────────────────────
             let screen = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
             passwords.show(ctx, screen, vault);
+            history_window.show(ctx, screen, history, &mut commands);
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
                 // Size of the page area in device pixels.
