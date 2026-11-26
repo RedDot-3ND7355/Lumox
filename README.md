@@ -2,7 +2,7 @@
 
 A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
 
-**Status: step 3.** A native window with:
+**Status: step 4.** A native window with:
 
 - **Tabs** – a pill tab strip; the active tab glows and has a beam of light
   running around its edge. `+` opens a new tab, `×` closes one, and links that
@@ -17,6 +17,11 @@ A Chromium-class browser built in Rust, rendered by [Servo](https://servo.org).
   - **Cleaner** – clear cache, cookies, site storage
   - **Tab freezer** – unloads idle background tabs; they reload when opened
   - **Shields** – ad/tracker blocking and crypto-mining protection, with counters
+- **Password manager** (sidebar key icon or the ⋮ menu): glass window with liquid
+  tabs (All / Weak / Reused), add / edit / delete, show & copy, strong password
+  generator and a weak/reused checkup. Saved to
+  `%LOCALAPPDATA%\Lumox\passwords.vault`, encrypted with Windows DPAPI.
+- **⋮ menu** – new tab, password manager, cleaner, tab freezer, shields, sidebar pin
 
 Shortcuts: `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` / `Alt+D` address bar ·
 `Ctrl+R` reload · mouse back/forward buttons.
@@ -72,6 +77,8 @@ lumox/
 ├─ src/newtab.rs     built-in new-tab page, address-bar input → URL
 ├─ src/sidebar.rs    liquid sidebar: rail, panels, neon widgets
 ├─ src/shields.rs    ad blocker + crypto-mining protection (adblock-rust)
+├─ src/passwords.rs  password manager window
+├─ src/vault.rs      encrypted password storage (DPAPI)
 ├─ src/settings.rs   feature switches and live counters
 ├─ src/system.rs     OS helpers (process priority)
 ├─ src/keyutils.rs   winit → Servo keyboard events (from servoshell, MPL-2.0)

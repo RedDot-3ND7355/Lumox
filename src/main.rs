@@ -12,11 +12,13 @@
 
 mod keyutils;
 mod newtab;
+mod passwords;
 mod settings;
 mod shields;
 mod sidebar;
 mod system;
 mod ui;
+mod vault;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -45,6 +47,7 @@ use crate::keyutils::keyboard_event_from_winit;
 use crate::settings::{Settings, Stats};
 use crate::shields::{Blocked, Shields};
 use crate::ui::{Chrome, Command, TabInfo};
+use crate::vault::Vault;
 
 /// Pixels scrolled per mouse-wheel "line" (same as servoshell).
 const LINE_HEIGHT: f32 = 76.0;
@@ -123,6 +126,7 @@ struct Lumox {
     settings: RefCell<Settings>,
     stats: RefCell<Stats>,
     shields: Shields,
+    vault: RefCell<Vault>,
     /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
     me: RefCell<Weak<Lumox>>,
     /// Last mouse position, relative to the top-left of the web page, in device pixels.
@@ -392,6 +396,7 @@ impl Lumox {
             let mut chrome = self.chrome.borrow_mut();
             let mut settings = self.settings.borrow_mut();
             let stats = self.stats.borrow();
+            let mut vault = self.vault.borrow_mut();
             if let Some(webview) = &active {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
@@ -413,6 +418,7 @@ impl Lumox {
                     .unwrap_or(LoadStatus::Complete),
                 &mut settings,
                 &stats,
+                &mut vault,
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -457,6 +463,7 @@ impl Lumox {
                 self.chrome.borrow().surrender_focus();
             }
             Command::FreezeTab(index) => self.freeze(index),
+            Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::Clean {
                 cache,
                 cookies,
@@ -798,6 +805,7 @@ impl ApplicationHandler<WakerEvent> for App {
             settings: RefCell::new(Settings::default()),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
+            vault: RefCell::new(Vault::load()),
             me: RefCell::new(Weak::new()),
             mouse_in_page: Cell::new(Point2D::zero()),
             mouse_logical: Cell::new(None),

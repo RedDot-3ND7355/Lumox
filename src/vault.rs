@@ -1,0 +1,284 @@
+//! The Lumox password vault.
+//!
+//! Logins are kept in memory and saved to `%LOCALAPPDATA%\Lumox\passwords.vault`,
+//! encrypted with Windows DPAPI (the same protection Chrome uses on Windows):
+//! only the signed-in Windows user can decrypt the file. On other systems the
+//! vault is memory-only for now — passwords are never written to disk unencrypted.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Login {
+    /// Site the login belongs to, e.g. "github.com".
+    pub site: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// How a saved password looks to the checkup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Ok,
+    Weak,
+    Reused,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct VaultFile {
+    version: u32,
+    logins: Vec<Login>,
+}
+
+pub struct Vault {
+    logins: Vec<Login>,
+    /// Why the vault couldn't be loaded or saved, shown in the manager.
+    pub problem: Option<String>,
+}
+
+impl Vault {
+    pub fn load() -> Self {
+        let mut vault = Self {
+            logins: Vec::new(),
+            problem: None,
+        };
+        let Some(path) = vault_path() else {
+            vault.problem = Some("Passwords are kept for this session only on this system.".into());
+            return vault;
+        };
+        match std::fs::read(&path) {
+            Ok(encrypted) => match protect::decrypt(&encrypted).and_then(|plain| {
+                serde_json::from_slice::<VaultFile>(&plain).map_err(|e| e.to_string())
+            }) {
+                Ok(file) => {
+                    info!("Loaded {} saved logins", file.logins.len());
+                    vault.logins = file.logins;
+                }
+                Err(error) => {
+                    warn!("Could not open the password vault: {error}");
+                    vault.problem =
+                        Some("The saved vault couldn't be opened, so it wasn't changed.".into());
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => vault.problem = Some(format!("Couldn't read the vault: {error}")),
+        }
+        vault
+    }
+
+    pub fn logins(&self) -> &[Login] {
+        &self.logins
+    }
+
+    pub fn is_encrypted_on_disk(&self) -> bool {
+        vault_path().is_some()
+    }
+
+    pub fn add(&mut self, login: Login) {
+        self.logins.push(login);
+        self.logins
+            .sort_by(|a, b| a.site.cmp(&b.site).then(a.username.cmp(&b.username)));
+        self.save();
+    }
+
+    pub fn update(&mut self, index: usize, login: Login) {
+        if let Some(slot) = self.logins.get_mut(index) {
+            *slot = login;
+            self.save();
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if index < self.logins.len() {
+            self.logins.remove(index);
+            self.save();
+        }
+    }
+
+    /// Checkup result for every login, in the same order as `logins()`.
+    pub fn health(&self) -> Vec<Health> {
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for login in &self.logins {
+            *uses.entry(login.password.as_str()).or_default() += 1;
+        }
+        self.logins
+            .iter()
+            .map(|login| {
+                if is_weak(&login.password) {
+                    Health::Weak
+                } else if uses.get(login.password.as_str()).copied().unwrap_or(0) > 1 {
+                    Health::Reused
+                } else {
+                    Health::Ok
+                }
+            })
+            .collect()
+    }
+
+    fn save(&mut self) {
+        let Some(path) = vault_path() else { return };
+        // Never overwrite a vault we failed to open.
+        if self
+            .problem
+            .as_deref()
+            .is_some_and(|p| p.contains("couldn't be opened"))
+        {
+            return;
+        }
+        let file = VaultFile {
+            version: 1,
+            logins: self.logins.clone(),
+        };
+        let result = serde_json::to_vec(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|plain| protect::encrypt(&plain))
+            .and_then(|encrypted| {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                // Write to a temp file first so a crash can't leave a half-written vault.
+                let tmp = path.with_extension("vault.tmp");
+                std::fs::write(&tmp, encrypted).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => self.problem = None,
+            Err(error) => {
+                warn!("Could not save the password vault: {error}");
+                self.problem = Some(format!("Couldn't save the vault: {error}"));
+            }
+        }
+    }
+}
+
+/// A simple strength check: short, single-kind or very common passwords are weak.
+pub fn is_weak(password: &str) -> bool {
+    const COMMON: [&str; 10] = [
+        "password", "123456", "12345678", "qwerty", "letmein", "111111", "123123", "abc123",
+        "iloveyou", "admin",
+    ];
+    let kinds = [
+        password.chars().any(|c| c.is_ascii_lowercase()),
+        password.chars().any(|c| c.is_ascii_uppercase()),
+        password.chars().any(|c| c.is_ascii_digit()),
+        password.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ]
+    .iter()
+    .filter(|k| **k)
+    .count();
+    password.chars().count() < 8 || kinds < 2 || COMMON.contains(&password.to_lowercase().as_str())
+}
+
+/// Make a strong random password (for the "Generate" button), using the
+/// operating system's secure random number generator.
+pub fn generate_password() -> String {
+    // 64 characters, so each random byte maps to one without bias (byte & 63).
+    // Look-alikes (I, O, l, 0, 1) are left out.
+    const CHARS: &[u8; 64] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_!@#%$";
+    let mut bytes = [0u8; 18];
+    if getrandom::fill(&mut bytes).is_err() {
+        return String::new();
+    }
+    bytes
+        .iter()
+        .map(|b| CHARS[(b & 63) as usize] as char)
+        .collect()
+}
+
+fn vault_path() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("Lumox").join("passwords.vault"))
+}
+
+/// Encryption with Windows DPAPI (CryptProtectData / CryptUnprotectData).
+#[cfg(windows)]
+mod protect {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const ENTROPY: &[u8] = b"Lumox password vault v1";
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        }
+    }
+
+    pub fn encrypt(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(plain);
+        let entropy = blob(ENTROPY);
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: all pointers point at live buffers for the duration of the call;
+        // the output buffer is allocated by Windows and freed with LocalFree below.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        take(ok, output, "encrypt")
+    }
+
+    pub fn decrypt(encrypted: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(encrypted);
+        let entropy = blob(ENTROPY);
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: as in `encrypt`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        take(ok, output, "decrypt")
+    }
+
+    fn take(ok: i32, output: CRYPT_INTEGER_BLOB, what: &str) -> Result<Vec<u8>, String> {
+        if ok == 0 || output.pbData.is_null() {
+            return Err(format!("Windows could not {what} the vault"));
+        }
+        // SAFETY: Windows returned a buffer of `cbData` bytes at `pbData`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+        // SAFETY: the buffer was allocated by CryptProtectData/CryptUnprotectData with LocalAlloc.
+        unsafe { LocalFree(output.pbData as _) };
+        Ok(bytes)
+    }
+}
+
+#[cfg(not(windows))]
+mod protect {
+    pub fn encrypt(_: &[u8]) -> Result<Vec<u8>, String> {
+        Err("no secure storage on this system yet".into())
+    }
+    pub fn decrypt(_: &[u8]) -> Result<Vec<u8>, String> {
+        Err("no secure storage on this system yet".into())
+    }
+}

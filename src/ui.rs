@@ -19,8 +19,10 @@ use egui_glow::{CallbackFn, EguiGlow};
 use egui_winit::EventResponse;
 use euclid::{Point2D, Rect as ERect, Size2D};
 
+use crate::passwords::PasswordManager;
 use crate::settings::{Settings, Stats};
-use crate::sidebar::Sidebar;
+use crate::sidebar::{Panel as SidePanel, Sidebar};
+use crate::vault::Vault;
 use servo::{LoadStatus, OffscreenRenderingContext, RenderingContext, WebView};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -53,6 +55,8 @@ pub enum Command {
     Go(String),
     /// Unload a background tab to free memory (it reloads when activated).
     FreezeTab(usize),
+    /// Show the password manager window.
+    OpenPasswords,
     /// Cleaner: clear the chosen kinds of browsing data.
     Clean {
         cache: bool,
@@ -78,6 +82,7 @@ pub struct Chrome {
     location_dirty: bool,
     focus_location_next_frame: bool,
     sidebar: Sidebar,
+    passwords: PasswordManager,
     /// Where the web page is drawn, in logical pixels.
     content_rect: Rect,
 }
@@ -121,6 +126,7 @@ impl Chrome {
             location_dirty: false,
             focus_location_next_frame: false,
             sidebar: Sidebar::default(),
+            passwords: PasswordManager::default(),
             content_rect: Rect::NOTHING,
         }
     }
@@ -145,15 +151,14 @@ impl Chrome {
         self.focus_location_next_frame = true;
     }
 
-    /// Logical-pixel height of the chrome (the web page is drawn below it).
-    pub fn toolbar_height(&self) -> f32 {
-        self.toolbar_height
-    }
-
     /// Is this point (logical px) on Lumox's UI rather than on the web page?
     pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
         let p = pos2(x, y);
-        !self.content_rect.contains(p) || self.sidebar.covers(p)
+        self.passwords.is_open() || !self.content_rect.contains(p) || self.sidebar.covers(p)
+    }
+
+    pub fn open_passwords(&mut self) {
+        self.passwords.open();
     }
 
     /// Top-left corner of the web page, in logical px.
@@ -188,6 +193,7 @@ impl Chrome {
         load_status: LoadStatus,
         settings: &mut Settings,
         stats: &Stats,
+        vault: &mut Vault,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -203,6 +209,7 @@ impl Chrome {
             focus_location_next_frame,
             sidebar,
             content_rect: content_rect_out,
+            passwords,
             ..
         } = self;
 
@@ -275,6 +282,41 @@ impl Chrome {
                         ) {
                             commands.push(cmd);
                         }
+                        ui.add_space(6.0);
+                        ui.menu_button(egui::RichText::new("⋮").size(18.0), |ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button("New tab              Ctrl+T").clicked() {
+                                commands.push(Command::NewTab);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Password manager").clicked() {
+                                commands.push(Command::OpenPasswords);
+                                ui.close();
+                            }
+                            if ui.button("Cleaner").clicked() {
+                                sidebar.open_panel(SidePanel::Cleaner);
+                                ui.close();
+                            }
+                            if ui.button("Tab freezer").clicked() {
+                                sidebar.open_panel(SidePanel::Freezer);
+                                ui.close();
+                            }
+                            if ui.button("Shields").clicked() {
+                                sidebar.open_panel(SidePanel::Shields);
+                                ui.close();
+                            }
+                            ui.separator();
+                            let pin_label = if settings.sidebar_pinned {
+                                "Auto-hide sidebar"
+                            } else {
+                                "Keep sidebar open"
+                            };
+                            if ui.button(pin_label).clicked() {
+                                settings.sidebar_pinned = !settings.sidebar_pinned;
+                                ui.close();
+                            }
+                        });
                     });
                 });
             *toolbar_height = toolbar.response.rect.max.y;
@@ -295,6 +337,10 @@ impl Chrome {
             let mut content_rect = below_toolbar;
             content_rect.min.x += reserved;
             *content_rect_out = content_rect;
+
+            // ── Password manager (modal glass window) ────────────────────────
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
+            passwords.show(ctx, screen, vault);
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
                 // Size of the page area in device pixels.
@@ -459,7 +505,7 @@ fn address_bar(
     loading: bool,
 ) -> Option<Command> {
     let height = 42.0;
-    let width = ui.available_width();
+    let width = ui.available_width() - 48.0; // leave room for the ⋮ menu
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect.expand(16.0));
     let radius = height / 2.0;

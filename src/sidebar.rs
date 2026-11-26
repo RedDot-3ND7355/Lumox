@@ -74,6 +74,10 @@ impl Sidebar {
         self.panel = None;
     }
 
+    pub fn open_panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+    }
+
     /// Draw the sidebar. `area` is the region below the toolbar, in logical px.
     /// Returns how much width the page should give up (non-zero only when pinned).
     pub fn show(
@@ -226,6 +230,42 @@ impl Sidebar {
                     if response.clicked() {
                         self.panel = if selected { None } else { Some(*panel) };
                     }
+                }
+
+                // Password manager shortcut, under the panel icons.
+                let key_center = pos2(
+                    rect.center().x,
+                    first + 23.0 + PANELS.len() as f32 * ICON_SPACING + 14.0,
+                );
+                painter.line_segment(
+                    [
+                        pos2(rect.center().x - 14.0, key_center.y - 30.0),
+                        pos2(rect.center().x + 14.0, key_center.y - 30.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                );
+                let key = ui
+                    .interact(
+                        Rect::from_center_size(key_center, Vec2::splat(46.0)),
+                        Id::new("lumox_rail_passwords"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Password manager");
+                let key_color = if key.hovered() {
+                    Color32::from_rgb(196, 181, 253)
+                } else {
+                    TEXT_DIM
+                };
+                if key.hovered() {
+                    draw_key(
+                        painter,
+                        key_center,
+                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
+                    );
+                }
+                draw_key(painter, key_center, Stroke::new(1.9_f32, key_color));
+                if key.clicked() {
+                    commands.push(Command::OpenPasswords);
                 }
 
                 // Pin (auto-hide on/off) at the bottom.
@@ -797,4 +837,12 @@ fn draw_pin(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
     ];
     painter.add(Shape::closed_line(pts, stroke));
     painter.line_segment([pos2(c.x, c.y + 2.0), pos2(c.x, c.y + 10.0)], stroke);
+}
+
+fn draw_key(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
+    // Ring on the left, blade with two teeth to the right.
+    painter.circle_stroke(pos2(c.x - 5.0, c.y), 5.0, stroke);
+    painter.line_segment([pos2(c.x, c.y), pos2(c.x + 10.0, c.y)], stroke);
+    painter.line_segment([pos2(c.x + 7.0, c.y), pos2(c.x + 7.0, c.y + 4.0)], stroke);
+    painter.line_segment([pos2(c.x + 10.0, c.y), pos2(c.x + 10.0, c.y + 4.0)], stroke);
 }
