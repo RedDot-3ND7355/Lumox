@@ -105,7 +105,7 @@ impl HistoryWindow {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("✕").size(16.0))
+                                    egui::Button::new(RichText::new("×").size(16.0))
                                         .frame(false)
                                         .min_size(Vec2::splat(34.0)),
                                 )
@@ -214,12 +214,10 @@ impl HistoryWindow {
                                             .map(|h| h.trim_start_matches("www.").to_string())
                                     })
                                     .unwrap_or_default();
-                                let dot = spectrum_at(
-                                    host.bytes().fold(0u32, |h, b| {
-                                        h.wrapping_mul(31).wrapping_add(b as u32)
-                                    }) as f32
-                                        / u32::MAX as f32,
-                                );
+                                let hash = host
+                                    .bytes()
+                                    .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+                                let dot = spectrum_at((hash % 1000) as f32 / 1000.0);
                                 painter.circle_filled(
                                     pos2(row.left() + 20.0, row.center().y),
                                     6.0,

@@ -303,7 +303,7 @@ impl Chrome {
                             commands.push(cmd);
                         }
                         ui.add_space(6.0);
-                        ui.menu_button(egui::RichText::new("⋮").size(18.0), |ui| {
+                        ui.menu_button(egui::RichText::new("•••").size(13.0), |ui| {
                             ui.set_min_width(220.0);
                             if ui.button("New tab              Ctrl+T").clicked() {
                                 commands.push(Command::NewTab);
@@ -630,20 +630,23 @@ pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 
 /// A soft, breathing halo of spectrum light around a rounded rect.
 pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
-    let breathe = 0.75 + 0.25 * (time * TAU / 3.2).sin();
+    // Real soft shadows (blurred), tinted with the spectrum: a wide haze and a tighter halo.
+    let breathe = 0.7 + 0.3 * (time * TAU / 3.2).sin();
     let color = spectrum_at(time * 0.08);
-    for (grow, alpha) in [(10.0, 10.0), (7.0, 18.0), (4.0, 30.0), (2.0, 48.0)] {
-        let r = rect.expand(grow);
-        painter.rect_stroke(
-            r,
-            CornerRadius::same((radius + grow) as u8),
-            Stroke::new(2.5_f32, with_alpha(color, (alpha * breathe) as u8)),
-            StrokeKind::Middle,
-        );
+    let corner = CornerRadius::same(radius as u8);
+    for (blur, spread, alpha) in [(36u8, 2u8, 70.0_f32), (14, 1, 120.0)] {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur,
+            spread,
+            color: with_alpha(color, (alpha * breathe) as u8),
+        };
+        painter.add(shadow.as_shape(rect, corner));
     }
 }
 
-/// A comet of light travelling around the edge of a rounded rect.
+/// A streak of spectrum light travelling around the edge of a rounded rect,
+/// like a conic-gradient border: bright at the head, fading to nothing at the tail.
 pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
     // Faint resting rim.
     painter.rect_stroke(
@@ -652,16 +655,36 @@ pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: 
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
         StrokeKind::Inside,
     );
-    let head = (time * 0.16 * speed).rem_euclid(1.0);
-    const SEGMENTS: usize = 28;
-    for k in 0..SEGMENTS {
-        let fade = 1.0 - k as f32 / SEGMENTS as f32;
-        let s = (head - k as f32 * 0.0065).rem_euclid(1.0);
-        let p = point_on_rounded_rect(rect.shrink(0.75), radius, s);
-        let color = spectrum_at(k as f32 / SEGMENTS as f32 + time * 0.1);
-        painter.circle_filled(p, 5.0 * fade + 1.0, with_alpha(color, (40.0 * fade) as u8));
-        painter.circle_filled(p, 1.6 * fade + 0.4, with_alpha(color, (230.0 * fade) as u8));
+    let edge = rect.shrink(0.75);
+    let head = (time * 0.14 * speed).rem_euclid(1.0);
+    // The streak covers 30% of the perimeter, drawn as many short overlapping segments.
+    const LENGTH: f32 = 0.30;
+    const SEGMENTS: usize = 90;
+    let mut previous = point_on_rounded_rect(edge, radius, (head - LENGTH).rem_euclid(1.0));
+    for k in 1..=SEGMENTS {
+        let t = k as f32 / SEGMENTS as f32; // 0 at the tail, 1 at the head
+        let s = (head - LENGTH + LENGTH * t).rem_euclid(1.0);
+        let p = point_on_rounded_rect(edge, radius, s);
+        // cyan → violet → pink along the streak, easing in from the tail.
+        let color = spectrum_at(t * 0.66);
+        let fade = t * t;
+        for (width, alpha) in [(10.0_f32, 18.0_f32), (5.0, 50.0), (2.0, 255.0)] {
+            painter.line_segment(
+                [previous, p],
+                Stroke::new(width, with_alpha(color, (alpha * fade) as u8)),
+            );
+        }
+        previous = p;
     }
+    // A soft bloom where the head is.
+    let head_point = previous;
+    let bloom = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 16,
+        spread: 0,
+        color: with_alpha(spectrum_at(0.66), 120),
+    };
+    painter.add(bloom.as_shape(Rect::from_center_size(head_point, Vec2::splat(6.0)), 3u8));
 }
 
 /// Point at fraction `s` (0..1) along the perimeter of a rounded rectangle, clockwise from the top-left.

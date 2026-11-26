@@ -150,7 +150,7 @@ impl PasswordManager {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("✕").size(16.0))
+                        egui::Button::new(RichText::new("×").size(16.0))
                             .frame(false)
                             .min_size(Vec2::splat(34.0)),
                     )
@@ -634,26 +634,30 @@ pub(crate) fn pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respo
 }
 
 pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: f32) {
-    painter.rect_filled(
-        rect.expand(1.0),
-        CornerRadius::same(radius as u8),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-    );
+    let corner = CornerRadius::same(radius as u8);
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 16],
+        blur: 60,
+        spread: 0,
+        color: Color32::from_black_alpha(190),
+    };
+    painter.add(shadow.as_shape(rect, corner));
     painter.rect_filled(
         rect,
-        CornerRadius::same(radius as u8),
-        Color32::from_rgba_unmultiplied(16, 14, 28, 215),
+        corner,
+        Color32::from_rgba_unmultiplied(15, 13, 26, 244),
     );
-    let top = Rect::from_min_size(rect.min, vec2(rect.width(), 90.0));
-    painter.rect_filled(
-        top,
-        CornerRadius::same(radius as u8),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+    painter.line_segment(
+        [
+            pos2(rect.left() + radius, rect.top() + 1.0),
+            pos2(rect.right() - radius, rect.top() + 1.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
     );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(radius as u8),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 44)),
+        corner,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
         StrokeKind::Inside,
     );
 }

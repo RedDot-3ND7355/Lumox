@@ -115,7 +115,7 @@ impl Sidebar {
             let breathe = 0.6 + 0.4 * (time * TAU / 3.0).sin();
             let h = area.height() * 0.4 * (0.85 + 0.15 * breathe);
             let top = area.center().y - h / 2.0;
-            let steps = 24;
+            let steps = 64;
             for k in 0..steps {
                 let y0 = top + h * k as f32 / steps as f32;
                 let y1 = top + h * (k + 1) as f32 / steps as f32;
@@ -759,23 +759,38 @@ fn meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
 /// Dark translucent "glass" body with a soft top highlight.
 fn glass(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
     let a = |v: f32| (v * opacity.clamp(0.0, 1.0)) as u8;
+    let corner = CornerRadius::same(radius as u8);
+    // Soft drop shadow so the panel floats above the page.
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 40,
+        spread: 0,
+        color: Color32::from_black_alpha(a(160.0)),
+    };
+    painter.add(shadow.as_shape(rect, corner));
+    // Nearly opaque dark glass, so the page doesn't show through sharply.
     painter.rect_filled(
         rect,
-        CornerRadius::same(radius as u8),
-        Color32::from_rgba_unmultiplied(11, 10, 18, a(225.0)),
+        corner,
+        Color32::from_rgba_unmultiplied(12, 11, 20, a(246.0)),
     );
-    let top = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height().min(120.0)));
-    painter.rect_filled(
-        top,
-        CornerRadius::same(radius as u8),
-        Color32::from_rgba_unmultiplied(255, 255, 255, a(8.0)),
+    // Thin light catch along the top edge, and a faint rim.
+    painter.line_segment(
+        [
+            pos2(rect.left() + radius, rect.top() + 1.0),
+            pos2(rect.right() - radius, rect.top() + 1.0),
+        ],
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, a(55.0)),
+        ),
     );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(radius as u8),
+        corner,
         Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, a(40.0)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, a(34.0)),
         ),
         StrokeKind::Inside,
     );

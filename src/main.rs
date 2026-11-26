@@ -55,6 +55,10 @@ use crate::shields::{Blocked, Shields};
 use crate::ui::{Chrome, Command, TabInfo};
 use crate::vault::Vault;
 
+// Ask Windows to run Lumox on the discrete (NVIDIA/AMD) GPU, which also
+// silences surfman's "could not find the GPU selection symbols" warning.
+surfman::declare_surfman!();
+
 /// Pixels scrolled per mouse-wheel "line" (same as servoshell).
 const LINE_HEIGHT: f32 = 76.0;
 const LINE_WIDTH: f32 = 76.0;
@@ -805,10 +809,20 @@ impl ApplicationHandler<WakerEvent> for App {
         };
 
         let attributes = Window::default_attributes()
+            .with_theme(Some(winit::window::Theme::Dark))
             .with_title("Lumox")
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(560.0, 360.0))
             .with_visible(false); // shown once the chrome is ready
+                                  // Windows 11: black title bar and a violet hairline border, to match Lumox.
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::{Color, WindowAttributesExtWindows};
+            attributes
+                .with_title_background_color(Some(Color::from_rgb(0, 0, 0)))
+                .with_title_text_color(Color::from_rgb(228, 228, 235))
+                .with_border_color(Some(Color::from_rgb(52, 38, 96)))
+        };
         let window = event_loop
             .create_window(attributes)
             .expect("Failed to create window");

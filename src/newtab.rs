@@ -23,7 +23,7 @@ const NEW_TAB_HTML: &str = r#"<!doctype html>
 <main>
   <div><h1>Lumox</h1><div class="sub">Rendered by Servo · built in Rust</div></div>
   <form action="https://duckduckgo.com/" method="get">
-    <div class="in"><input name="q" placeholder="Search the web" autofocus><button aria-label="Search">↑</button></div>
+    <div class="in"><input name="q" placeholder="Search the web"><button aria-label="Search">↑</button></div>
   </form>
 </main></body></html>"#;
 

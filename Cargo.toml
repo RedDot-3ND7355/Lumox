@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.4.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -29,6 +29,9 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Logging
 tracing = "0.1"
+
+# Same OpenGL surface library Servo uses; only needed for its GPU-selection macro.
+surfman = "0.14"
 
 # Shields: Brave's ad-block engine (ad/tracker blocking + crypto-mining protection).
 # Pinned to a reviewed commit of github.com/brave/adblock-rust.
