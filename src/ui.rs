@@ -246,15 +246,16 @@ impl Chrome {
             let content_rect = ctx.available_rect_before_wrap();
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
-                let wanted =
-                    Size2D::new(content_rect.width() * scale, content_rect.height() * scale);
+                // Size of the page area in device pixels.
+                let wanted_width: f32 = content_rect.width() * scale;
+                let wanted_height: f32 = content_rect.height() * scale;
                 let current = webview.size();
-                if (wanted.width - current.width).abs() > 0.5
-                    || (wanted.height - current.height).abs() > 0.5
+                if (wanted_width - current.width).abs() > 0.5
+                    || (wanted_height - current.height).abs() > 0.5
                 {
                     webview.resize(winit::dpi::PhysicalSize::new(
-                        wanted.width.max(1.0) as u32,
-                        wanted.height.max(1.0) as u32,
+                        wanted_width.max(1.0) as u32,
+                        wanted_height.max(1.0) as u32,
                     ));
                 }
                 webview.paint();
@@ -301,13 +302,13 @@ fn lumox_visuals() -> egui::Visuals {
     v.extreme_bg_color = SURFACE;
     v.override_text_color = Some(TEXT);
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(139, 92, 246, 110);
-    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(196, 181, 253));
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(196, 181, 253));
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.active.bg_stroke = Stroke::NONE;
     v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-    v.text_cursor.stroke = Stroke::new(2.0, Color32::from_rgb(196, 181, 253));
+    v.text_cursor.stroke = Stroke::new(2.0_f32, Color32::from_rgb(196, 181, 253));
     v
 }
 
@@ -426,7 +427,7 @@ fn address_bar(
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius as u8),
-        Stroke::new(1.0, EDGE),
+        Stroke::new(1.0_f32, EDGE),
         StrokeKind::Inside,
     );
     // Faster beam while a page is loading.
@@ -514,7 +515,7 @@ fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
         painter.rect_stroke(
             r,
             CornerRadius::same((radius + grow) as u8),
-            Stroke::new(2.5, with_alpha(color, (alpha * breathe) as u8)),
+            Stroke::new(2.5_f32, with_alpha(color, (alpha * breathe) as u8)),
             StrokeKind::Middle,
         );
     }
@@ -526,7 +527,7 @@ fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed:
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius as u8),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
         StrokeKind::Inside,
     );
     let head = (time * 0.16 * speed).rem_euclid(1.0);
