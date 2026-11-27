@@ -118,7 +118,7 @@ pub const EXTENSIONS: [(&str, &str, &str, Color32, &str); 5] = [
     ),
 ];
 
-fn ext_enabled(settings: &mut Settings, key: &str) -> &mut bool {
+fn ext_enabled<'a>(settings: &'a mut Settings, key: &str) -> &'a mut bool {
     match key {
         "ads" => &mut settings.block_ads,
         "miner" => &mut settings.block_miners,
