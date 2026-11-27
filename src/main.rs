@@ -774,14 +774,39 @@ impl Lumox {
         }
         self.last_housekeeping.set(now);
 
-        let (auto_freeze, idle, limit, low_priority) = {
+        let (auto_freeze, idle, limit, low_priority, never) = {
             let s = self.settings.borrow();
+            let minutes = if s.efficiency {
+                s.freeze_after_minutes.min(5)
+            } else {
+                s.freeze_after_minutes
+            };
+            let never: Vec<String> = s
+                .never_freeze
+                .split([',', ' ', ';'])
+                .map(|h| h.trim().trim_start_matches("www.").to_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
             (
-                s.auto_freeze,
-                Duration::from_secs(s.freeze_after_minutes as u64 * 60),
+                s.auto_freeze || s.efficiency,
+                Duration::from_secs(minutes as u64 * 60),
                 s.tab_limit_enabled.then_some(s.tab_limit.max(1) as usize),
-                s.low_cpu_priority,
+                s.low_cpu_priority || s.efficiency,
+                never,
             )
+        };
+        // Tabs that stay awake: pinned, the other half of split view, and sites
+        // on the "Never freeze" list.
+        let split_key = self.split.get().map(|s| s.key);
+        let awake = |t: &Tab| {
+            t.pinned
+                || Some(t.key) == split_key
+                || tab_host(t).is_some_and(|h| {
+                    let h = h.to_lowercase();
+                    never
+                        .iter()
+                        .any(|n| h == *n || h.ends_with(&format!(".{n}")))
+                })
         };
         let active = self.active.get();
 
@@ -793,7 +818,10 @@ impl Lumox {
                 .iter()
                 .enumerate()
                 .filter(|(i, t)| {
-                    *i != active && !t.is_frozen() && now.duration_since(t.last_active) >= idle
+                    *i != active
+                        && !t.is_frozen()
+                        && !awake(t)
+                        && now.duration_since(t.last_active) >= idle
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -813,7 +841,7 @@ impl Lumox {
                     } else {
                         tabs.iter()
                             .enumerate()
-                            .filter(|(i, t)| *i != active && !t.is_frozen())
+                            .filter(|(i, t)| *i != active && !t.is_frozen() && !awake(t))
                             .min_by_key(|(_, t)| t.last_active)
                             .map(|(i, _)| i)
                     }
@@ -1181,7 +1209,8 @@ impl Lumox {
             downloads.set_folder(&settings.download_dir);
             downloads.tick();
             // Appearance and search settings take effect immediately.
-            ui::apply_theme(settings.palette, settings.glow, settings.motion);
+            ui::apply_theme(settings.palette, settings.glow, settings.effective_motion());
+            newtab::set_motion(settings.effective_motion());
             newtab::set_engine(settings.search_engine);
             ui::set_glass(settings.glass_blur);
             ui::set_theme(settings.theme);
@@ -1226,10 +1255,18 @@ impl Lumox {
             } else if !self.window.is_minimized().unwrap_or(false) {
                 // Nothing urgent: keep the beams turning at a gentle frame rate
                 // (30 fps while focused, 8 fps in the background).
-                let fps = if self.window_focused.get() { 30.0 } else { 8.0 };
-                self.next_ambient.set(Some(
-                    std::time::Instant::now() + std::time::Duration::from_secs_f64(1.0 / fps),
-                ));
+                // Animations off: nothing moves, so no frames until something changes.
+                let motion = self.settings.borrow().effective_motion();
+                let fps = match (motion, self.window_focused.get()) {
+                    (2, _) => 0.0,
+                    (1, true) => 15.0,
+                    (1, false) => 4.0,
+                    (_, true) => 30.0,
+                    (_, false) => 8.0,
+                };
+                self.next_ambient.set((fps > 0.0).then(|| {
+                    std::time::Instant::now() + std::time::Duration::from_secs_f64(1.0 / fps)
+                }));
             }
             commands
         };

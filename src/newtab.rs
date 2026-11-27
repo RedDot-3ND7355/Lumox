@@ -86,10 +86,14 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
     shadows.push('0 0 ' + (focused ? 22 : 14) + 'px ' + hex('#8b5cf6', 0.45 * strength));
     rim.style.boxShadow = shadows.join(',');
     // ~24 fps is plenty for a slow glow, and far lighter on the GPU than every vsync.
-    setTimeout(function () { requestAnimationFrame(frame); }, focused ? 33 : 45);
+    if (__FRAME_MS__ > 0) setTimeout(function () { requestAnimationFrame(frame); }, focused ? __FRAME_MS__ : __FRAME_MS__ + 12);
   }
-  requestAnimationFrame(frame);
-  function sync() { rim.className = (focused ? 'rim focus' : 'rim') + (q.value ? ' filled' : ''); }
+  requestAnimationFrame(__FRAME_MS__ === 0 ? function () { frame(9000); } : frame);
+  // Motion off: the glow holds still, but still brightens on focus.
+  function sync() {
+    rim.className = (focused ? 'rim focus' : 'rim') + (q.value ? ' filled' : '');
+    if (__FRAME_MS__ === 0) requestAnimationFrame(function () { frame(9000); });
+  }
   q.addEventListener('focus', function () { focused = true; sync(); });
   q.addEventListener('blur', function () { focused = false; sync(); });
   q.addEventListener('input', sync);
@@ -120,6 +124,14 @@ fn engine() -> (&'static str, &'static str, &'static str) {
 static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Private and guest windows get their own new-tab page.
+static MOTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Settings › Appearance › Motion (0 Fluid, 1 Reduced, 2 Off) for the
+/// new-tab page's glow.
+pub fn set_motion(motion: u8) {
+    MOTION.store(motion, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn set_mode(mode: crate::storage::Mode) {
     let v = match mode {
         crate::storage::Mode::Normal => 0,
@@ -201,7 +213,13 @@ pub fn new_tab_url() -> Url {
     } else {
         private_html()
     };
+    let frame_ms = match MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => "33",
+        1 => "90",
+        _ => "0",
+    };
     let html = base
+        .replace("__FRAME_MS__", frame_ms)
         .replace("https://duckduckgo.com/", engine().1)
         .replace("</body></html>", &format!("{SUGGEST_JS}</body></html>"));
     Url::parse(&format!(

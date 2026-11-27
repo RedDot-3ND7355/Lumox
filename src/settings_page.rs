@@ -383,6 +383,29 @@ impl SettingsPage {
                 card(ui, |ui| {
                     toggle_row(
                         ui,
+                        "Efficiency mode",
+                        "Lightest Lumox: animations off, idle tabs freeze after 5 min, low CPU priority",
+                        "lumox_set_efficiency",
+                        &mut s.efficiency,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Never freeze these sites",
+                        "Comma-separated, e.g. music.youtube.com, discord.com · pinned tabs never freeze",
+                        false,
+                        |ui| {
+                            text_field(
+                                ui,
+                                "lumox_set_never_freeze",
+                                &mut s.never_freeze,
+                                "site.com, other.com",
+                                260.0,
+                            );
+                        },
+                    );
+                    toggle_row(
+                        ui,
                         "Freeze idle tabs",
                         "Unload background tabs to free memory; they reload when opened",
                         "lumox_set_freeze",

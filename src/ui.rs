@@ -2416,6 +2416,12 @@ pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: 
 /// A streak of spectrum light travelling around the edge of a rounded rect,
 /// like a conic-gradient border: bright at the head, fading to nothing at the tail.
 pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
+    // Motion: Reduced turns the beam slowly, Off holds it still.
+    let time = match MOTION.load(Ordering::Relaxed) {
+        0 => time,
+        1 => time * 0.4,
+        _ => 1.5,
+    };
     // The mockups' `.beam`: a faint resting rim, plus a conic gradient
     // (transparent → cyan → violet → pink → transparent) turning once every
     // 6 s, with a blurred copy behind it.

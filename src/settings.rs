@@ -100,6 +100,10 @@ pub struct Settings {
     /// Offer to save passwords from sign-in forms, and fill them in.
     pub offer_passwords: bool,
     pub autofill: bool,
+    /// Efficiency mode: no animations, tabs freeze after 5 minutes, low priority.
+    pub efficiency: bool,
+    /// Sites whose tabs never freeze (comma-separated hosts).
+    pub never_freeze: String,
 }
 
 impl Default for Settings {
@@ -150,11 +154,22 @@ impl Default for Settings {
             search_suggestions: true,
             offer_passwords: true,
             autofill: true,
+            efficiency: false,
+            never_freeze: String::new(),
         }
     }
 }
 
 impl Settings {
+    /// Motion as applied: Efficiency mode turns animations off.
+    pub fn effective_motion(&self) -> u8 {
+        if self.efficiency {
+            2
+        } else {
+            self.motion
+        }
+    }
+
     /// The saved settings, or the defaults on first run.
     pub fn load() -> Self {
         crate::storage::load_json(FILE).unwrap_or_default()
