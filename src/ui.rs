@@ -130,6 +130,12 @@ pub enum Command {
     ReopenClosed,
     /// Fill the saved login with this username into the page.
     FillLogin(String),
+    /// Card picker: confirm with Windows Hello, then fill card `n`.
+    CardHello(usize),
+    /// Card picker: check the PIN, then fill card `n`.
+    CardPin(usize, String),
+    /// Card picker: save a new PIN, then fill card `n`.
+    CardSetPin(usize, String),
     /// Save (or update) a login from a sign-in form: site, username, password.
     SavePassword(String, String, String),
     /// Find in page.
@@ -209,6 +215,7 @@ pub struct Chrome {
     /// Several saved logins for this site: (usernames, field in page coords).
     login_picker: Option<(Vec<String>, Rect)>,
     login_picker_rect: Rect,
+    card_picker: Option<crate::wallet::CardPicker>,
 }
 
 /// The second pane of split view, for drawing.
@@ -295,6 +302,7 @@ impl Chrome {
             find_focus: false,
             login_picker: None,
             login_picker_rect: Rect::NOTHING,
+            card_picker: None,
         }
     }
 
@@ -319,6 +327,7 @@ impl Chrome {
             || self.welcome_open
             || self.app_menu.is_open()
             || self.popovers.is_open()
+            || self.card_picker.is_some()
     }
 
     pub fn surrender_focus(&self) {
@@ -346,6 +355,10 @@ impl Chrome {
             || self.suggest.rect().is_some_and(|r| r.contains(p))
             || self.find_rect.contains(p)
             || self.login_picker_rect.contains(p)
+            || self
+                .card_picker
+                .as_ref()
+                .is_some_and(|c| c.rect.contains(p))
             || self
                 .egui
                 .egui_ctx
@@ -428,6 +441,35 @@ impl Chrome {
             anchor,
             time,
         );
+    }
+
+    /// A checkout form's card field: offer the saved cards.
+    pub fn offer_cards(
+        &mut self,
+        faces: Vec<(usize, crate::wallet::CardFace)>,
+        field: Rect,
+        has_pin: bool,
+    ) {
+        if self.card_picker.as_ref().is_some_and(|p| p.field == field) {
+            return;
+        }
+        self.card_picker = Some(crate::wallet::CardPicker::new(faces, field, has_pin));
+    }
+
+    pub fn card_need_pin(&mut self, message: Option<String>) {
+        if let Some(p) = self.card_picker.as_mut() {
+            p.need_pin(message);
+        }
+    }
+
+    pub fn card_pin_wrong(&mut self) {
+        if let Some(p) = self.card_picker.as_mut() {
+            p.pin_wrong();
+        }
+    }
+
+    pub fn close_cards(&mut self) {
+        self.card_picker = None;
     }
 
     /// The page has an empty sign-in field and several saved logins.
@@ -545,6 +587,7 @@ impl Chrome {
         self.app_menu.close();
         self.suggest.close();
         self.login_picker = None;
+        self.card_picker = None;
     }
 
     pub fn wants_repaint(&self) -> bool {
@@ -624,6 +667,7 @@ impl Chrome {
             find_focus,
             login_picker,
             login_picker_rect,
+            card_picker,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1101,6 +1145,17 @@ impl Chrome {
                     find_text.clear();
                     find_result.clear();
                     commands.push(Command::CloseFind);
+                }
+            }
+            // Saved cards for a checkout form.
+            if let Some(picker) = card_picker.as_mut() {
+                use crate::wallet::PickerOut;
+                match picker.show(ctx, content_rect.min.to_vec2()) {
+                    PickerOut::None => {}
+                    PickerOut::Close => *card_picker = None,
+                    PickerOut::Hello(i) => commands.push(Command::CardHello(i)),
+                    PickerOut::Pin(i, pin) => commands.push(Command::CardPin(i, pin)),
+                    PickerOut::SetPin(i, pin) => commands.push(Command::CardSetPin(i, pin)),
                 }
             }
             // Which saved login to fill (several for this site).

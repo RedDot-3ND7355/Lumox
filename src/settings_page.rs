@@ -290,9 +290,15 @@ impl SettingsPage {
                     row(
                         ui,
                         "Payment methods",
-                        "Cards for checkout forms",
+                        "Saved cards live in the password manager's Cards tab",
                         false,
-                        soon,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Password manager › Cards")
+                                    .size(12.5)
+                                    .color(egui::Color32::from_rgb(196, 181, 253)),
+                            );
+                        },
                     );
                     row(
                         ui,

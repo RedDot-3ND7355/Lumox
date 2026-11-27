@@ -203,3 +203,38 @@ pub fn refresh_power() {
 pub fn on_battery() -> bool {
     ON_BATTERY.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// How Windows Hello answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hello {
+    Verified,
+    Failed,
+    /// No Hello (face, fingerprint or Windows PIN) set up on this PC.
+    Unavailable,
+}
+
+/// Ask Windows Hello to confirm the user (blocks: call on a worker thread).
+pub fn windows_hello(message: &str) -> Hello {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Security::Credentials::UI::{
+            UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
+        };
+        let available = UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.get());
+        if !matches!(available, Ok(a) if a == UserConsentVerifierAvailability::Available) {
+            return Hello::Unavailable;
+        }
+        match UserConsentVerifier::RequestVerificationAsync(&HSTRING::from(message))
+            .and_then(|op| op.get())
+        {
+            Ok(r) if r == UserConsentVerificationResult::Verified => Hello::Verified,
+            _ => Hello::Failed,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = message;
+        Hello::Unavailable
+    }
+}

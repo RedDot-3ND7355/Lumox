@@ -16,7 +16,9 @@ use crate::ui::{
 };
 use crate::vault::{generate_password, Health, Login, Vault};
 
-const TABS: [&str; 4] = ["All", "Weak", "Reused", "Passkeys"];
+const TABS: [&str; 5] = ["All", "Weak", "Reused", "Passkeys", "Cards"];
+/// The Cards tab: saved payment cards (see wallet.rs).
+const CARDS_TAB: usize = 4;
 const WEAK: Color32 = Color32::from_rgb(251, 113, 133);
 const REUSED: Color32 = Color32::from_rgb(251, 191, 36);
 const GOOD: Color32 = Color32::from_rgb(52, 211, 153);
@@ -46,6 +48,7 @@ pub struct PasswordManager {
     copied: Option<(&'static str, f64)>,
     /// Result of the last CSV import, shown briefly under the header.
     import_note: Option<(String, f64)>,
+    wallet: crate::wallet::WalletView,
 }
 
 /// What the page asks the browser to do.
@@ -171,9 +174,15 @@ impl PasswordManager {
                 let strip_top = inner.top() + 38.0;
                 self.tabs(ui, &painter, inner, strip_top, vault, &health);
                 let list = Rect::from_min_max(pos2(inner.left(), strip_top + 66.0), inner.max);
-                self.list(ui, list, vault, &health, now);
+                if self.tab == CARDS_TAB {
+                    self.wallet.show(ui, list, vault, time, now);
+                } else {
+                    self.list(ui, list, vault, &health, now);
+                }
 
-                if !narrow {
+                if self.tab == CARDS_TAB {
+                    // No login detail beside the cards.
+                } else if !narrow {
                     let side = Rect::from_min_max(
                         pos2(main.right() + 24.0, main.top()),
                         pos2(page.right() - pad, main.bottom()),
@@ -410,7 +419,10 @@ impl PasswordManager {
         let tab_w = 120.0;
         let strip = Rect::from_min_size(
             pos2(inner.left(), top),
-            vec2(4.0 * tab_w + 3.0 * 4.0 + 8.0, 46.0),
+            vec2(
+                TABS.len() as f32 * tab_w + (TABS.len() - 1) as f32 * 4.0 + 8.0,
+                46.0,
+            ),
         );
         painter.rect_filled(strip, CornerRadius::same(23), Color32::from_black_alpha(56));
         painter.rect_stroke(
@@ -443,7 +455,6 @@ impl PasswordManager {
         painter.rect_filled(bridge, CornerRadius::same(11), bead);
         painter.rect_filled(small, CornerRadius::same(13), bead);
         painter.rect_filled(big, CornerRadius::same(19), bead);
-        let _ = vault;
         for (i, name) in TABS.iter().enumerate() {
             let r = Rect::from_min_size(
                 pos2(
@@ -458,7 +469,11 @@ impl PasswordManager {
             {
                 self.tab = i;
             }
-            let n = health.iter().filter(|h| in_tab(i, **h)).count();
+            let n = if i == CARDS_TAB {
+                vault.cards().len()
+            } else {
+                health.iter().filter(|h| in_tab(i, **h)).count()
+            };
             let fg = if self.tab == i {
                 Color32::from_rgb(11, 10, 20)
             } else {

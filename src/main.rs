@@ -41,12 +41,14 @@ mod system;
 mod tabs;
 mod ui;
 mod vault;
+mod wallet;
 mod welcome;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euclid::{Point2D, Rect, Scale};
@@ -245,6 +247,8 @@ struct Lumox {
     scroll_memory: Rc<RefCell<HashMap<u64, (f64, f64)>>>,
     /// Frozen tabs' scroll positions, put back when the page loads again.
     restore_scroll: RefCell<HashMap<u64, (f64, f64)>>,
+    /// Windows Hello's answer for a card fill: (card index, result).
+    hello_result: Arc<Mutex<Option<(usize, system::Hello)>>>,
     /// Find in page: the answer from the page ("3/12").
     find_result: Rc<RefCell<Option<String>>>,
     /// Sign-in forms that were submitted: (page, JSON with site/user/pass).
@@ -520,6 +524,14 @@ impl Lumox {
 
     /// Fill a saved login into the page's sign-in form (https only).
     fn autofill(&self, webview: &WebView) {
+        // Saved cards: watch for checkout fields getting focus.
+        if self.settings.borrow().autofill
+            && storage::mode() != storage::Mode::Guest
+            && !self.vault.borrow().cards().is_empty()
+            && webview.url().is_some_and(|u| u.scheme() == "https")
+        {
+            webview.evaluate_javascript(CARD_WATCH_JS, |_| {});
+        }
         // Logins exist for this site: watch the page for sign-in fields, now
         // and whenever new ones appear (pop-ups, two-step sign-ins).
         if !self.logins_for(webview).is_empty() {
@@ -551,6 +563,39 @@ impl Lumox {
             .filter(|l| host == l.site || host.ends_with(&format!(".{}", l.site)))
             .map(|l| (l.username.clone(), l.password.clone()))
             .collect()
+    }
+
+    /// Verified: fill saved card `index` into the page and close the picker.
+    fn fill_card(&self, index: usize) {
+        let card = self.vault.borrow().cards().get(index).cloned();
+        if let (Some(card), Some(webview)) = (card, self.focused_webview()) {
+            let args = [
+                serde_json::to_string(&card.name).unwrap_or_default(),
+                serde_json::to_string(&card.number).unwrap_or_default(),
+                serde_json::to_string(&format!("{:02}", card.exp_month)).unwrap_or_default(),
+                serde_json::to_string(&card.exp_year.to_string()).unwrap_or_default(),
+            ];
+            webview.evaluate_javascript(format!("{CARD_FILL_JS}({})", args.join(",")), |_| {});
+        }
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.close_cards();
+        }
+        self.window.request_redraw();
+    }
+
+    /// Windows Hello answered (see Command::CardHello).
+    fn drain_hello(&self) {
+        let answer = self.hello_result.lock().ok().and_then(|mut s| s.take());
+        let Some((index, answer)) = answer else {
+            return;
+        };
+        match answer {
+            system::Hello::Verified => self.fill_card(index),
+            system::Hello::Failed => self.chrome.borrow_mut().card_need_pin(Some(
+                "Windows Hello didn't confirm. Use your Lumox PIN.".into(),
+            )),
+            system::Hello::Unavailable => self.chrome.borrow_mut().card_need_pin(None),
+        }
     }
 
     /// Fill one login into the page's sign-in form.
@@ -1242,6 +1287,7 @@ impl Lumox {
         self.housekeeping();
         self.drain_cosmetic();
         self.drain_passwords();
+        self.drain_hello();
         self.sync_extensions(false);
         // Smooth scrolling: send this frame's share of the wheel animation.
         let step = self.smooth.borrow_mut().tick();
@@ -1501,6 +1547,28 @@ impl Lumox {
                     Some(i) => vault.update(i, login),
                     None => vault.add(login),
                 }
+            }
+            Command::CardHello(index) => {
+                let result = self.hello_result.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    let answer = system::windows_hello("Lumox wants to fill a saved card");
+                    if let Ok(mut slot) = result.lock() {
+                        *slot = Some((index, answer));
+                    }
+                    waker();
+                });
+            }
+            Command::CardPin(index, pin) => {
+                if self.vault.borrow().check_pin(&pin) {
+                    self.fill_card(index);
+                } else {
+                    self.chrome.borrow_mut().card_pin_wrong();
+                }
+            }
+            Command::CardSetPin(index, pin) => {
+                self.vault.borrow_mut().set_pin(&pin);
+                self.fill_card(index);
             }
             Command::FillLogin(user) => {
                 if let Some(webview) = self.focused_webview() {
@@ -2262,6 +2330,41 @@ impl WebViewDelegate for Lumox {
         // The new-tab search box talking to Lumox (see newtab::SUGGEST_JS).
         if request.url.as_url().host_str() == Some("lumox.internal") {
             // A sign-in form was sent: read the login from the page.
+            if request.url.as_url().path() == "/ccfield" {
+                let pairs: std::collections::HashMap<String, String> =
+                    request.url.as_url().query_pairs().into_owned().collect();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                let num = |k: &str| {
+                    pairs
+                        .get(k)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(0.0)
+                };
+                let field = egui::Rect::from_min_size(
+                    egui::pos2(num("x"), num("y")),
+                    egui::vec2(num("w"), num("h")),
+                );
+                let (faces, has_pin) = {
+                    let vault = self.vault.borrow();
+                    (
+                        vault
+                            .cards()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| (i, wallet::CardFace::of(c)))
+                            .collect::<Vec<_>>(),
+                        vault.has_pin(),
+                    )
+                };
+                if !faces.is_empty() {
+                    if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                        chrome.offer_cards(faces, field, has_pin);
+                    }
+                    self.window.request_redraw();
+                }
+                return;
+            }
             if request.url.as_url().path() == "/pwfield" {
                 let pairs: std::collections::HashMap<String, String> =
                     request.url.as_url().query_pairs().into_owned().collect();
@@ -2497,6 +2600,7 @@ impl ApplicationHandler<WakerEvent> for App {
             closed: RefCell::new(Vec::new()),
             saved_session: RefCell::new(Vec::new()),
             find_result: Rc::new(RefCell::new(None)),
+            hello_result: Arc::new(Mutex::new(None)),
             scroll_memory: Rc::new(RefCell::new(HashMap::new())),
             restore_scroll: RefCell::new(HashMap::new()),
             pw_queue: Rc::new(RefCell::new(Vec::new())),
@@ -2615,6 +2719,32 @@ else{user=document.querySelector('input[autocomplete~=username],input[type=email
 if(user&&!shown(user))user=null;}
 if(user&&!user.value&&u)put(user,u);
 if(pw&&!pw.value)put(pw,p);})"#;
+
+/// Tells Lumox when an empty card-number field (or a card-name field next to
+/// one) gets focus on a checkout page, and where it is.
+const CARD_WATCH_JS: &str = r#"(function(){if(window.__lumoxCards)return;window.__lumoxCards=1;
+var SEL='[autocomplete=cc-number],[autocomplete=cc-name],[name*=cardnumber i],[name*=card_number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i],[name*=cardholder i]';
+document.addEventListener('focusin',function(e){var f=e.target;if(!f||!f.matches||!f.matches(SEL)||f.value)return;
+var r=f.getBoundingClientRect();new Image().src='https://lumox.internal/ccfield?x='+r.left+'&y='+r.top+'&w='+r.width+'&h='+r.height+'&t='+Date.now();},true);})()"#;
+
+/// Fill a checkout form with a card: `(name, number, "MM", "YYYY")`. Handles one
+/// expiry field ("MM / YY") or month and year fields/menus. Never the CVC.
+const CARD_FILL_JS: &str = r#"(function(n,num,m,y){
+function put(el,v){if(!el||el.value&&el.tagName!=='SELECT')return;
+if(el.tagName==='SELECT'){for(var i=0;i<el.options.length;i++){var o=el.options[i];
+if(o.value==v||o.text.trim()==v||parseInt(o.value,10)==parseInt(v,10)||parseInt(o.text,10)==parseInt(v,10)){el.value=o.value;break;}}}
+else el.value=v;
+el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+el.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';}
+function q(s){return document.querySelector(s);}
+put(q('[autocomplete=cc-name],[name*=cardholder i],[name*=ccname i],[id*=cardholder i],[name*=nameoncard i]'),n);
+put(q('[autocomplete=cc-number],[name*=cardnumber i],[name*=card_number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i]'),num);
+var exp=q('[autocomplete=cc-exp],[name*=expiry i]:not([name*=month i]):not([name*=year i]),[name*=exp-date i],[id*=expiry i]');
+if(exp&&exp.tagName!=='SELECT'){put(exp,m+' / '+y.slice(-2));}
+else{put(q('[autocomplete=cc-exp-month],[name*=month i],[id*=month i]'),m);
+var ye=q('[autocomplete=cc-exp-year],[name*=year i],[id*=year i]');
+if(ye){var two=ye.maxLength===2||(ye.tagName==='SELECT'&&ye.options.length&&ye.options[ye.options.length-1].text.trim().length===2);put(ye,two?y.slice(-2):y);}}
+})"#;
 
 /// Watches the page for empty sign-in fields (also ones added later) and
 /// tells Lumox where they are, so it can fill them or offer a login picker.

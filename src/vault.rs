@@ -27,14 +27,94 @@ pub enum Health {
     Reused,
 }
 
+/// A saved payment card. The security code (CVC) is never stored.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Card {
+    pub name: String,
+    /// Digits only.
+    pub number: String,
+    pub exp_month: u8,
+    pub exp_year: u16,
+    #[serde(default)]
+    pub nickname: String,
+}
+
+impl Card {
+    pub fn last4(&self) -> &str {
+        let n = self.number.len();
+        &self.number[n.saturating_sub(4)..]
+    }
+
+    /// The card network, from the number's first digits.
+    pub fn network(&self) -> &'static str {
+        let n = &self.number;
+        let two: u32 = n.get(..2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let four: u32 = n.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        if n.starts_with('4') {
+            "Visa"
+        } else if (51..=55).contains(&two) || (2221..=2720).contains(&four) {
+            "Mastercard"
+        } else if two == 34 || two == 37 {
+            "Amex"
+        } else if n.starts_with("6011") || n.starts_with("65") || (644..=649).contains(&(four / 10))
+        {
+            "Discover"
+        } else {
+            "Card"
+        }
+    }
+
+    /// The masked number shown on Lumox's cards.
+    pub fn masked(&self) -> String {
+        format!("•••• {}", self.last4())
+    }
+
+    pub fn expiry(&self) -> String {
+        format!("{:02}/{:02}", self.exp_month, self.exp_year % 100)
+    }
+}
+
+/// Luhn check for a card number (digits only).
+pub fn card_number_ok(number: &str) -> bool {
+    let digits: Vec<u32> = number.chars().filter_map(|c| c.to_digit(10)).collect();
+    if digits.len() < 12 || digits.len() > 19 || digits.len() != number.len() {
+        return false;
+    }
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| {
+            if i % 2 == 1 {
+                let x = d * 2;
+                if x > 9 {
+                    x - 9
+                } else {
+                    x
+                }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum % 10 == 0
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct VaultFile {
     version: u32,
     logins: Vec<Login>,
+    #[serde(default)]
+    cards: Vec<Card>,
+    /// The Lumox PIN that unlocks card autofill (inside the encrypted file).
+    #[serde(default)]
+    pin: Option<String>,
 }
 
 pub struct Vault {
     logins: Vec<Login>,
+    cards: Vec<Card>,
+    pin: Option<String>,
     /// Why the vault couldn't be loaded or saved, shown in the manager.
     pub problem: Option<String>,
 }
@@ -43,6 +123,8 @@ impl Vault {
     pub fn load() -> Self {
         let mut vault = Self {
             logins: Vec::new(),
+            cards: Vec::new(),
+            pin: None,
             problem: None,
         };
         let Some(path) = vault_path() else {
@@ -56,6 +138,8 @@ impl Vault {
                 Ok(file) => {
                     info!("Loaded {} saved logins", file.logins.len());
                     vault.logins = file.logins;
+                    vault.cards = file.cards;
+                    vault.pin = file.pin;
                 }
                 Err(error) => {
                     warn!("Could not open the password vault: {error}");
@@ -148,6 +232,42 @@ impl Vault {
         Ok(added)
     }
 
+    pub fn cards(&self) -> &[Card] {
+        &self.cards
+    }
+
+    pub fn add_card(&mut self, card: Card) {
+        self.cards.push(card);
+        self.save();
+    }
+
+    pub fn remove_card(&mut self, index: usize) {
+        if index < self.cards.len() {
+            self.cards.remove(index);
+            self.save();
+        }
+    }
+
+    pub fn has_pin(&self) -> bool {
+        self.pin.is_some()
+    }
+
+    pub fn set_pin(&mut self, pin: &str) {
+        self.pin = Some(pin.to_string());
+        self.save();
+    }
+
+    /// Compare without stopping at the first wrong digit.
+    pub fn check_pin(&self, pin: &str) -> bool {
+        let Some(saved) = &self.pin else { return false };
+        saved.len() == pin.len()
+            && saved
+                .bytes()
+                .zip(pin.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    }
+
     pub fn update(&mut self, index: usize, login: Login) {
         if let Some(slot) = self.logins.get_mut(index) {
             *slot = login;
@@ -195,6 +315,8 @@ impl Vault {
         let file = VaultFile {
             version: 1,
             logins: self.logins.clone(),
+            cards: self.cards.clone(),
+            pin: self.pin.clone(),
         };
         let result = serde_json::to_vec(&file)
             .map_err(|e| e.to_string())
