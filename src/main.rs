@@ -172,6 +172,10 @@ struct Lumox {
     smooth_point: Cell<Point2D<f32, DevicePixel>>,
     /// An optional filter list is still downloading; check again later.
     lists_pending: Cell<bool>,
+    /// Last live-metrics sample: when, and Lumox's CPU seconds at that time.
+    last_metrics: Cell<Option<(Instant, f64)>>,
+    /// CPU cap currently applied (None = none), to notice changes.
+    applied_cpu_cap: Cell<Option<Option<u32>>>,
     /// The settings as last written to disk, to notice changes.
     saved_settings: RefCell<Settings>,
     /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
@@ -298,6 +302,26 @@ impl Lumox {
         }
     }
 
+    /// Reload a frozen tab in the background (it stays hidden).
+    fn wake(&self, index: usize) {
+        let url = {
+            let tabs = self.tabs.borrow();
+            match tabs.get(index) {
+                Some(tab) if tab.is_frozen() => tab.url.clone().unwrap_or_else(newtab::new_tab_url),
+                _ => return,
+            }
+        };
+        let webview = self.new_webview(url);
+        if index != self.active.get() {
+            webview.hide();
+            webview.set_focused(false);
+        }
+        let mut tabs = self.tabs.borrow_mut();
+        tabs[index].webview = Some(webview);
+        tabs[index].last_active = Instant::now();
+        info!("Woke tab {index} in the background");
+    }
+
     /// Unload a background tab, keeping its address and title.
     fn freeze(&self, index: usize) {
         if index == self.active.get() {
@@ -313,8 +337,44 @@ impl Lumox {
         }
     }
 
+    /// Live readings for Sidebar › Control (every second), and the limiters.
+    fn metrics(&self) {
+        let now = Instant::now();
+        let cpu = system::cpu_seconds();
+        if let Some((at, before)) = self.last_metrics.get() {
+            let dt = now.duration_since(at).as_secs_f64();
+            if dt < 1.0 {
+                return;
+            }
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1) as f64;
+            let mut stats = self.stats.borrow_mut();
+            stats.cpu_pct = (((cpu - before) / dt / cores) * 100.0).clamp(0.0, 100.0) as f32;
+            stats.ram_bytes = system::memory_bytes();
+            stats.net_bps = self.downloads.borrow().speed();
+            stats.history_count = self.history.borrow().visits().len();
+            stats.finished_downloads = self.downloads.borrow().finished_count();
+        }
+        self.last_metrics.set(Some((now, cpu)));
+
+        let (cap, net) = {
+            let s = self.settings.borrow();
+            (
+                s.cpu_limit.then_some(s.cpu_limit_pct),
+                s.net_limit.then_some(s.net_limit_mbps),
+            )
+        };
+        if self.applied_cpu_cap.get() != Some(cap) {
+            system::set_cpu_cap(cap);
+            self.applied_cpu_cap.set(Some(cap));
+        }
+        downloads::set_speed_limit(net.map(|m| m as u64 * 1_000_000).unwrap_or(0));
+    }
+
     /// Periodic work: freezer rules, cleaner counters, CPU priority.
     fn housekeeping(&self) {
+        self.metrics();
         let now = Instant::now();
         if now.duration_since(self.last_housekeeping.get()) < HOUSEKEEPING_INTERVAL {
             return;
@@ -388,6 +448,28 @@ impl Lumox {
         // Picks up filter lists that finished downloading.
         if self.lists_pending.get() {
             self.sync_extensions(true);
+        }
+
+        // RAM limiter: over the limit, freeze the least recently used background tab.
+        let ram_cap = {
+            let s = self.settings.borrow();
+            s.ram_limit.then_some(s.ram_limit_mb as u64 * 1024 * 1024)
+        };
+        if let Some(cap) = ram_cap {
+            if system::memory_bytes() > cap {
+                let candidate = {
+                    let tabs = self.tabs.borrow();
+                    tabs.iter()
+                        .enumerate()
+                        .filter(|(i, t)| *i != self.active.get() && !t.is_frozen())
+                        .min_by_key(|(_, t)| t.last_active)
+                        .map(|(i, _)| i)
+                };
+                if let Some(i) = candidate {
+                    info!("RAM limiter: over {} MB", cap / 1024 / 1024);
+                    self.freeze(i);
+                }
+            }
         }
 
         // CPU limiter.
@@ -762,7 +844,19 @@ impl Lumox {
                 cookies,
                 site_storage,
                 history,
-            } => self.clean(cache, cookies, site_storage, history),
+                downloads,
+            } => {
+                if downloads {
+                    self.downloads.borrow_mut().clear_completed();
+                }
+                self.clean(cache, cookies, site_storage, history);
+            }
+            Command::WakeTab(index) => self.wake(index),
+            Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
+            Command::OpenSettings(section) => {
+                let mut chrome = self.chrome.borrow_mut();
+                chrome.open_settings_section(section);
+            }
         }
         self.window.request_redraw();
     }
@@ -1211,6 +1305,8 @@ impl ApplicationHandler<WakerEvent> for App {
             smooth: RefCell::new(smooth_scroll::SmoothScroll::default()),
             smooth_point: Cell::new(Point2D::zero()),
             lists_pending: Cell::new(false),
+            last_metrics: Cell::new(None),
+            applied_cpu_cap: Cell::new(None),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
             vault: RefCell::new(Vault::load()),

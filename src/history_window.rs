@@ -172,8 +172,8 @@ impl HistoryWindow {
         );
 
         let field = Rect::from_min_max(
-            pos2(search.left() + 44.0, search.top() + 8.0),
-            pos2(search.right() - 16.0, search.bottom() - 8.0),
+            pos2(search.left() + 44.0, search.center().y - 10.0),
+            pos2(search.right() - 16.0, search.center().y + 10.0),
         );
         ui.scope(|ui| {
             let v = ui.visuals_mut();
@@ -188,6 +188,9 @@ impl HistoryWindow {
                     .id(id)
                     .hint_text("Search history")
                     .font(FontId::proportional(14.0))
+                    .margin(egui::Margin::ZERO)
+                    .vertical_align(egui::Align::Center)
+                    .min_size(field.size())
                     .desired_width(field.width()),
             );
         });

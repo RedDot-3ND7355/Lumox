@@ -74,6 +74,19 @@ pub struct Settings {
     pub clear_on_exit: bool,
     /// Bumped whenever custom filters are saved, so the ad engine rebuilds.
     pub custom_filters_rev: u32,
+
+    // ── Sidebar › Control (GX-style limiters) ──
+    /// RAM limiter: freeze background tabs while Lumox uses more than this.
+    pub ram_limit: bool,
+    pub ram_limit_mb: u32,
+    /// CPU limiter: hard cap on Lumox's share of the processor (Windows job object).
+    pub cpu_limit: bool,
+    pub cpu_limit_pct: u32,
+    /// Network limiter: cap on download speed, in MB/s.
+    pub net_limit: bool,
+    pub net_limit_mbps: u32,
+    /// Built-in extensions pinned to the sidebar ("ads", "miner", "popups", "smooth", "neon").
+    pub pinned_ext: Vec<String>,
 }
 
 impl Default for Settings {
@@ -110,6 +123,13 @@ impl Default for Settings {
             default_zoom: 100,
             clear_on_exit: false,
             custom_filters_rev: 0,
+            ram_limit: false,
+            ram_limit_mb: 3072,
+            cpu_limit: false,
+            cpu_limit_pct: 50,
+            net_limit: false,
+            net_limit_mbps: 10,
+            pinned_ext: vec!["ads".into()],
         }
     }
 }
@@ -135,4 +155,12 @@ pub struct Stats {
     pub last_clean: Option<String>,
     pub active_downloads: usize,
     pub blocked_popups: u64,
+    /// Lumox's memory use (working set), bytes.
+    pub ram_bytes: u64,
+    /// Lumox's CPU use, percent of the whole machine.
+    pub cpu_pct: f32,
+    /// Current download speed, bytes per second.
+    pub net_bps: f64,
+    pub history_count: usize,
+    pub finished_downloads: usize,
 }

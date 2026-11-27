@@ -17,6 +17,44 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 const FILE: &str = "downloads.json";
+
+/// Sidebar › Control › Network limiter: bytes per second for all downloads together (0 = no limit).
+static NET_LIMIT: AtomicU64 = AtomicU64::new(0);
+/// Bytes downloaded in the current one-second window, shared by all workers.
+static NET_WINDOW: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+
+pub fn set_speed_limit(bytes_per_second: u64) {
+    NET_LIMIT.store(bytes_per_second, Ordering::Relaxed);
+}
+
+/// Wait as needed so all downloads together stay under the network limit.
+fn throttle(bytes: u64) {
+    let limit = NET_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    loop {
+        let wait = {
+            let mut window = NET_WINDOW.lock().unwrap();
+            let now = Instant::now();
+            let (start, used) = window.get_or_insert((now, 0));
+            if now.duration_since(*start) >= Duration::from_secs(1) {
+                *start = now;
+                *used = 0;
+            }
+            if *used + bytes <= limit || *used == 0 {
+                *used += bytes;
+                None
+            } else {
+                Some(Duration::from_secs(1).saturating_sub(now.duration_since(*start)))
+            }
+        };
+        match wait {
+            None => return,
+            Some(d) => std::thread::sleep(d.max(Duration::from_millis(5))),
+        }
+    }
+}
 pub const PARALLEL: usize = 4;
 
 /// File types Lumox downloads instead of trying to display.
@@ -173,6 +211,22 @@ impl Downloads {
             crate::storage::save_json(FILE, self);
             self.dirty = false;
         }
+    }
+
+    /// Combined speed of everything downloading now, bytes per second.
+    pub fn speed(&self) -> f64 {
+        self.items
+            .iter()
+            .filter(|i| i.state == State::Active)
+            .map(|i| i.speed)
+            .sum()
+    }
+
+    pub fn finished_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.state, State::Done | State::Failed))
+            .count()
     }
 
     pub fn active_count(&self) -> usize {
@@ -530,6 +584,7 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         file.write_all(&buf[..n])
             .map_err(|e| format!("Can't write file: {e}"))?;
         shared.received.fetch_add(n as u64, Ordering::Relaxed);
+        throttle(n as u64);
     }
     file.flush().ok();
     drop(file);

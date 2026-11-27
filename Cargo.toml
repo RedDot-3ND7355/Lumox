@@ -48,7 +48,7 @@ getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects"] }
 
 [profile.dev]
 # Servo is huge; a little optimisation keeps debug builds usable.

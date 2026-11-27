@@ -31,3 +31,119 @@ pub fn set_low_priority(low: bool) {
         tracing::info!("CPU limiter is only available on Windows for now");
     }
 }
+
+/// How much memory Lumox is using (its working set), in bytes.
+pub fn memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: the counters struct is plain data sized by `cb`; the pseudo-handle is always valid.
+        unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+                return counters.WorkingSetSize as u64;
+            }
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Total CPU time Lumox has used so far (kernel + user), in seconds.
+pub fn cpu_seconds() -> f64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut a, mut b, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: four valid out-pointers to FILETIMEs and the always-valid pseudo-handle.
+        let ok =
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) };
+        if ok == 0 {
+            return 0.0;
+        }
+        let to_secs = |t: FILETIME| {
+            (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) as f64 / 10_000_000.0
+        };
+        to_secs(kernel) + to_secs(user)
+    }
+    #[cfg(not(windows))]
+    {
+        0.0
+    }
+}
+
+/// CPU limiter: cap Lumox at `percent` of the whole machine (None = no cap),
+/// using a Windows job object with a hard CPU-rate limit.
+pub fn set_cpu_cap(percent: Option<u32>) {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
+            SetInformationJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+            JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // One job for the life of the process (handles are pointers, so keep them as usize).
+        static JOB: OnceLock<usize> = OnceLock::new();
+        let job = *JOB.get_or_init(|| {
+            // SAFETY: creating an unnamed job with default security, then adding this process.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return 0;
+                }
+                if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                    tracing::warn!("CPU limiter: couldn't put Lumox in a job object");
+                }
+                job as usize
+            }
+        });
+        if job == 0 {
+            return;
+        }
+        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: match percent {
+                Some(_) => {
+                    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+                }
+                None => 0,
+            },
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+                // In 1/100ths of a percent.
+                CpuRate: percent.unwrap_or(100).clamp(5, 100) * 100,
+            },
+        };
+        // SAFETY: `info` is a valid JOBOBJECT_CPU_RATE_CONTROL_INFORMATION of the size passed.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job as _,
+                JobObjectCpuRateControlInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!("CPU limiter: couldn't set the CPU rate");
+        } else {
+            tracing::info!("CPU cap: {:?}", percent);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = percent;
+    }
+}

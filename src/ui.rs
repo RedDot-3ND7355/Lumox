@@ -33,7 +33,7 @@ use crate::passwords::PasswordManager;
 use crate::popovers::{Popover, Popovers, SiteSummary};
 use crate::settings::{Settings, Stats};
 use crate::settings_page::{SettingsAction, SettingsPage};
-use crate::sidebar::{Panel as SidePanel, Sidebar};
+use crate::sidebar::{Panel as SidePanel, Shortcut, Sidebar};
 use crate::vault::Vault;
 use crate::welcome::Welcome;
 use servo::{LoadStatus, OffscreenRenderingContext, RenderingContext, WebView};
@@ -90,7 +90,15 @@ pub enum Command {
         cookies: bool,
         site_storage: bool,
         history: bool,
+        /// Finished and failed entries in the download list (files stay).
+        downloads: bool,
     },
+    /// Reload a frozen background tab without switching to it.
+    WakeTab(usize),
+    /// Open Settings at a section ("Built-in extensions", …).
+    OpenSettings(&'static str),
+    /// Close the password manager and any full page.
+    CloseOverlays,
 }
 
 /// Snapshot of one tab for drawing.
@@ -244,6 +252,9 @@ impl Chrome {
     pub fn open_passwords(&mut self) {
         self.history_window.close();
         self.page = None;
+        self.popovers.close();
+        self.app_menu.close();
+        self.sidebar.close_panel();
         self.passwords.open();
     }
 
@@ -255,6 +266,8 @@ impl Chrome {
     pub fn open_page(&mut self, kind: PageKind) {
         self.passwords.close();
         self.popovers.close();
+        self.app_menu.close();
+        self.sidebar.close_panel();
         if kind == PageKind::History {
             self.page = None;
             self.history_window.open();
@@ -265,6 +278,16 @@ impl Chrome {
             self.bookmarks_page.on_open();
         }
         self.page = Some(kind);
+    }
+
+    pub fn open_settings_section(&mut self, section: &str) {
+        self.settings_page.open_section(section);
+        self.open_page(PageKind::Settings);
+    }
+
+    pub fn close_overlays(&mut self) {
+        self.passwords.close();
+        self.close_pages();
     }
 
     pub fn close_pages(&mut self) {
@@ -601,6 +624,17 @@ impl Chrome {
 
             // ── Sidebar (overlays the page; narrows it when pinned) ──────────
             let below_toolbar = ctx.available_rect_before_wrap();
+            let current = if passwords.is_open() {
+                Some(Shortcut::Passwords)
+            } else if history_window.is_open() {
+                Some(Shortcut::History)
+            } else {
+                match *page {
+                    Some(PageKind::Downloads) => Some(Shortcut::Downloads),
+                    Some(PageKind::Bookmarks) => Some(Shortcut::Bookmarks),
+                    _ => None,
+                }
+            };
             let reserved = sidebar.show(
                 ctx,
                 below_toolbar,
@@ -608,6 +642,7 @@ impl Chrome {
                 stats,
                 tabs,
                 active,
+                current,
                 &mut commands,
             );
 
@@ -617,8 +652,12 @@ impl Chrome {
             *content_rect_out = content_rect;
 
             // ── Password manager (modal glass window) ────────────────────────
-            let screen = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
-            passwords.show(ctx, screen, vault);
+            // The password manager is a page over the web content, like the mockup.
+            let pw = passwords.show(ctx, content_rect, vault);
+            if let Some(url) = pw.open_url {
+                commands.push(Command::OpenUrl(url));
+                passwords.close();
+            }
             // History is a page over the web content (the toolbar and sidebar stay usable).
             let history_out = history_window.show(ctx, content_rect, history, &mut commands);
             // Bookmarks / Extensions / Settings pages.

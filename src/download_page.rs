@@ -43,7 +43,7 @@ fn type_color(ext: &str) -> Color32 {
 }
 
 /// The mockup's `.g` glass: faint diagonal sheen, white rim, top highlight, deep shadow.
-fn glass(painter: &egui::Painter, rect: Rect, radius: u8, strong: bool) {
+pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: u8, strong: bool) {
     let shadow = egui::epaint::Shadow {
         offset: [0, 24],
         blur: 70,
@@ -88,7 +88,7 @@ fn glass(painter: &egui::Painter, rect: Rect, radius: u8, strong: bool) {
 }
 
 /// The mockup's `.act` pill button.
-fn act(
+pub(crate) fn act(
     ui: &mut egui::Ui,
     rect: Rect,
     id: impl std::hash::Hash,
@@ -142,7 +142,7 @@ fn act(
     enabled && r.clicked()
 }
 
-fn act_width(ui: &egui::Ui, label: &str) -> f32 {
+pub(crate) fn act_width(ui: &egui::Ui, label: &str) -> f32 {
     ui.painter()
         .layout_no_wrap(label.into(), FontId::proportional(12.5), Color32::WHITE)
         .size()
@@ -311,6 +311,7 @@ impl DownloadPage {
                                 .id(Id::new("lumox_dl_search"))
                                 .font(FontId::proportional(13.5))
                                 .margin(egui::Margin::ZERO)
+                                .vertical_align(egui::Align::Center)
                                 .hint_text("Search downloads"),
                         );
                     });

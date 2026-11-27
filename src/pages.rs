@@ -84,9 +84,10 @@ pub fn beam_search(ui: &mut egui::Ui, rect: Rect, id: &str, text: &mut String, h
         grey,
     );
 
+    // One line tall and centred, so text and placeholder sit in the middle.
     let field = Rect::from_min_max(
-        pos2(rect.left() + 44.0, rect.top() + 8.0),
-        pos2(rect.right() - 16.0, rect.bottom() - 8.0),
+        pos2(rect.left() + 44.0, rect.center().y - 10.0),
+        pos2(rect.right() - 16.0, rect.center().y + 10.0),
     );
     ui.scope(|ui| {
         let v = ui.visuals_mut();
@@ -99,8 +100,15 @@ pub fn beam_search(ui: &mut egui::Ui, rect: Rect, id: &str, text: &mut String, h
             field,
             egui::TextEdit::singleline(text)
                 .id(id)
-                .hint_text(hint)
+                .hint_text(
+                    egui::RichText::new(hint)
+                        .font(FontId::proportional(14.0))
+                        .color(Color32::from_rgb(113, 113, 122)),
+                )
                 .font(FontId::proportional(14.0))
+                .margin(egui::Margin::ZERO)
+                .vertical_align(egui::Align::Center)
+                .min_size(field.size())
                 .desired_width(field.width()),
         );
     });

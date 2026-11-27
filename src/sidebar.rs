@@ -1,34 +1,55 @@
-//! The Lumox liquid sidebar: an auto-hiding neon rail on the left edge with four
-//! panels (Control, Cleaner, Tab freezer, Shields).
+//! The Lumox liquid sidebar, built from the Sidebar mockup:
 //!
-//! Drawn as egui overlay areas on top of the page. When pinned, the page is
-//! narrowed so the rail never covers it.
+//! * a breathing neon line on the left edge (always there; brighter while the
+//!   rail is hidden) that reveals the rail on hover;
+//! * a 70 px glass rail that springs in from the left, with the panel icons
+//!   (Control, Cleaner, Tab freezer, Shields) and a gooey highlight that flows
+//!   between them, then the shortcuts (Downloads, Passwords, History,
+//!   Bookmarks), the pinned extensions, the "+" pin manager and the push-pin;
+//! * a 380 px glass panel with a travelling beam rim that slides in beside it.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText, Sense,
-    Shape, Stroke, StrokeKind, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Vec2,
 };
 
+use crate::pages::PageKind;
 use crate::settings::{Settings, Stats};
 use crate::ui::{
-    draw_beam, draw_glow, spectrum_at, truncate, with_alpha, Command, TabInfo, TEXT, TEXT_DIM,
+    draw_beam, draw_checkbox, gradient_capsule, motion_scale, semibold, truncate, with_alpha,
+    Command, TabInfo, TEXT,
 };
 
-/// Width of the icon rail in logical pixels.
-pub const RAIL_WIDTH: f32 = 72.0;
-/// Width of the invisible hover strip that reveals the rail when it is hidden.
-const EDGE_WIDTH: f32 = 8.0;
-const PANEL_WIDTH: f32 = 340.0;
-const ICON_SPACING: f32 = 56.0;
+/// Space the rail takes when pinned: 14 margin + 70 rail + 14 gap.
+pub const RAIL_WIDTH: f32 = 98.0;
+/// The invisible strip on the left edge that reveals the rail.
+const EDGE_WIDTH: f32 = 14.0;
+const RAIL_W: f32 = 70.0;
+const PANEL_W: f32 = 380.0;
+const ICON: f32 = 46.0;
+const GAP: f32 = 8.0;
 
-#[derive(Clone, Copy, PartialEq)]
+const LABEL: Color32 = Color32::from_rgba_premultiplied(153, 153, 153, 153);
+const DIM: Color32 = Color32::from_rgb(161, 161, 170);
+const BLOB: Color32 = Color32::from_rgb(42, 31, 77);
+const LILAC: Color32 = Color32::from_rgb(196, 181, 253);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Panel {
     Control,
     Cleaner,
     Freezer,
     Shields,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Open {
+    Panel(Panel),
+    /// A pinned built-in extension's quick panel.
+    Ext(usize),
+    PinManager,
 }
 
 const PANELS: [(Panel, &str, Color32); 4] = [
@@ -42,26 +63,90 @@ const PANELS: [(Panel, &str, Color32); 4] = [
     (Panel::Shields, "Shields", Color32::from_rgb(52, 211, 153)),
 ];
 
+/// The overlays the rail's shortcuts open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shortcut {
+    Downloads,
+    Passwords,
+    History,
+    Bookmarks,
+}
+
+const SHORTCUTS: [(Shortcut, &str); 4] = [
+    (Shortcut::Downloads, "Downloads (Ctrl+J)"),
+    (Shortcut::Passwords, "Passwords"),
+    (Shortcut::History, "History (Ctrl+H)"),
+    (Shortcut::Bookmarks, "Bookmarks (Ctrl+Shift+O)"),
+];
+
+/// Built-in extensions that can be pinned: key, name, letter, colour, what it does.
+pub const EXTENSIONS: [(&str, &str, &str, Color32, &str); 5] = [
+    (
+        "ads",
+        "Ad and tracker blocker",
+        "A",
+        Color32::from_rgb(52, 211, 153),
+        "EasyList and EasyPrivacy filters, applied before the page loads.",
+    ),
+    (
+        "miner",
+        "Crypto-mining protection",
+        "C",
+        Color32::from_rgb(251, 191, 36),
+        "Blocks scripts that use your CPU to mine cryptocurrency.",
+    ),
+    (
+        "popups",
+        "Pop-up blocker",
+        "P",
+        Color32::from_rgb(245, 158, 11),
+        "Stops pop-ups, pop-unders and redirect tabs.",
+    ),
+    (
+        "smooth",
+        "Smooth scroll",
+        "S",
+        Color32::from_rgb(34, 211, 238),
+        "Eased mouse-wheel scrolling on every page.",
+    ),
+    (
+        "neon",
+        "Neon controls",
+        "N",
+        Color32::from_rgb(232, 121, 249),
+        "Gives unstyled pages the liquid-glass controls.",
+    ),
+];
+
+fn ext_enabled(settings: &mut Settings, key: &str) -> &mut bool {
+    match key {
+        "ads" => &mut settings.block_ads,
+        "miner" => &mut settings.block_miners,
+        "popups" => &mut settings.block_popups,
+        "smooth" => &mut settings.smooth_scroll,
+        _ => &mut settings.neon_controls,
+    }
+}
+
 pub struct Sidebar {
-    panel: Option<Panel>,
+    open: Option<Open>,
+    /// Bumped on every panel change, to restart the slide-in.
+    opened_at: f64,
     /// Screen areas the sidebar covered last frame (logical px), for input routing.
     covered: Vec<Rect>,
     // Cleaner choices.
-    clean_cache: bool,
-    clean_cookies: bool,
-    clean_site_storage: bool,
-    clean_history: bool,
+    clean: [bool; 5],
+    cleaned_at: Option<f64>,
 }
 
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
-            panel: None,
+            open: None,
+            opened_at: 0.0,
             covered: Vec::new(),
-            clean_cache: true,
-            clean_cookies: false,
-            clean_site_storage: false,
-            clean_history: false,
+            clean: [true, false, false, false, false],
+            cleaned_at: None,
         }
     }
 }
@@ -73,15 +158,25 @@ impl Sidebar {
     }
 
     pub fn close_panel(&mut self) {
-        self.panel = None;
+        self.open = None;
     }
 
     pub fn open_panel(&mut self, panel: Panel) {
-        self.panel = Some(panel);
+        self.open = Some(Open::Panel(panel));
+        self.opened_at = f64::NEG_INFINITY;
+    }
+
+    fn set_open(&mut self, open: Option<Open>, time: f64) {
+        if open != self.open {
+            self.open = open;
+            self.opened_at = time;
+        }
     }
 
     /// Draw the sidebar. `area` is the region below the toolbar, in logical px.
-    /// Returns how much width the page should give up (non-zero only when pinned).
+    /// `current` is the overlay that's showing (so its shortcut lights up and
+    /// toggles it closed). Returns how much width the page should give up.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -90,413 +185,704 @@ impl Sidebar {
         stats: &Stats,
         tabs: &[TabInfo],
         active: usize,
+        current: Option<Shortcut>,
         commands: &mut Vec<Command>,
     ) -> f32 {
-        let time = ctx.input(|i| i.time) as f32;
+        let now = ctx.input(|i| i.time);
+        let time = now as f32;
         let pointer = ctx.pointer_hover_pos();
-        let active_downloads = stats.active_downloads;
+        let motion = motion_scale();
 
         // ── Open / auto-hide ────────────────────────────────────────────────
         let edge = Rect::from_min_size(area.min, vec2(EDGE_WIDTH, area.height()));
         let hovering = pointer.is_some_and(|p| edge.contains(p) || self.covers(p));
-        let open = settings.sidebar_pinned || self.panel.is_some() || hovering;
-        let linear = ctx.animate_bool_with_time(Id::new("lumox_rail_open"), open, 0.38);
-        let t = back_out(linear);
+        let open = settings.sidebar_pinned || self.open.is_some() || hovering;
+        // translateX(-110 → 0) over .7 s with cubic-bezier(.34,1.35,.5,1).
+        let linear =
+            ctx.animate_bool_with_time(Id::new("lumox_rail_open"), open, 0.7 * motion.max(0.01));
+        let slide = spring(linear);
+        let fade =
+            ctx.animate_bool_with_time(Id::new("lumox_rail_fade"), open, 0.4 * motion.max(0.01));
 
         self.covered.clear();
         if !settings.sidebar_pinned {
             self.covered.push(edge);
         }
 
-        // Breathing neon line on the edge while the rail is hidden.
-        let fade = (1.0 - linear).clamp(0.0, 1.0);
-        if fade > 0.01 {
+        // ── The breathing edge line (always visible; dim while open) ────────
+        {
             let painter =
                 ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("lumox_edge")));
-            let breathe = 0.6 + 0.4 * (time * TAU / 3.0).sin();
-            let h = area.height() * 0.4 * (0.85 + 0.15 * breathe);
+            let opacity = 1.0 - 0.65 * fade;
+            let t = time * motion;
+            let breathe = 0.5 + 0.5 * (t * TAU / 3.0).sin(); // 0..1
+            let scale = 0.85 + 0.15 * breathe;
+            let alpha = (0.5 + 0.5 * breathe) * opacity;
+            let full_h = area.height() * 0.4;
+            let h = full_h * scale;
             let top = area.center().y - h / 2.0;
-            let steps = 64;
+            let x = area.left() + 4.5;
+            let colors = [
+                Color32::from_rgb(34, 211, 238),
+                Color32::from_rgb(139, 92, 246),
+                Color32::from_rgb(236, 72, 153),
+                Color32::from_rgb(34, 211, 238),
+            ];
+            let flow = (t / 4.0).fract();
+            // Glow: 0 0 12px violet, 0 0 26px cyan.
+            for (w, a, c) in [(26.0_f32, 0.10_f32, colors[0]), (12.0, 0.22, colors[1])] {
+                painter.line_segment(
+                    [pos2(x, top), pos2(x, top + h)],
+                    Stroke::new(w, with_alpha(c, (255.0 * a * alpha) as u8)),
+                );
+            }
+            let steps = 48;
             for k in 0..steps {
                 let y0 = top + h * k as f32 / steps as f32;
                 let y1 = top + h * (k + 1) as f32 / steps as f32;
-                let c = spectrum_at(k as f32 / steps as f32 + time * 0.12);
-                let x = area.left() + 3.5;
+                let f = (k as f32 / steps as f32 * 0.5 + flow).fract();
+                let c = crate::ui::gradient_at(&colors, f);
                 painter.line_segment(
                     [pos2(x, y0), pos2(x, y1)],
-                    Stroke::new(6.0_f32, with_alpha(c, (40.0 * fade * breathe) as u8)),
-                );
-                painter.line_segment(
-                    [pos2(x, y0), pos2(x, y1)],
-                    Stroke::new(2.5_f32, with_alpha(c, (230.0 * fade) as u8)),
+                    Stroke::new(3.0_f32, with_alpha(c, (255.0 * alpha) as u8)),
                 );
             }
         }
 
-        if linear <= 0.01 {
+        if fade <= 0.01 && linear <= 0.01 {
             return 0.0;
         }
 
         // ── Icon rail ───────────────────────────────────────────────────────
-        let rail_rect = Rect::from_min_size(
+        let rail = Rect::from_min_size(
             pos2(
-                area.left() + 8.0 - (RAIL_WIDTH + 12.0) * (1.0 - t),
-                area.top() + 8.0,
+                area.left() + 14.0 - 110.0 * (1.0 - slide),
+                area.top() + 16.0,
             ),
-            vec2(RAIL_WIDTH - 8.0, area.height() - 16.0),
+            vec2(RAIL_W, area.height() - 32.0),
         );
-        self.covered.push(rail_rect.expand(4.0));
+        self.covered.push(rail.expand(4.0));
+        let current_open = self.open;
 
         egui::Area::new(Id::new("lumox_rail"))
             .order(Order::Foreground)
-            .fixed_pos(rail_rect.min)
+            .fixed_pos(rail.min)
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(rail_rect.size(), Sense::hover());
-                let painter = ui.painter();
-                glass(painter, rect, 22.0, linear);
+                ui.set_opacity(fade);
+                let (rect, _) = ui.allocate_exact_size(rail.size(), Sense::hover());
+                let painter = ui.painter().clone();
+                glass(
+                    &painter,
+                    rect,
+                    24.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                );
+                let cx = rect.center().x;
+                let mut y = rect.top() + 14.0;
 
-                // Liquid selection blob: a fast head and a slow tail, drawn as one stretched shape.
-                let first = rect.top() + 14.0;
-                let index = self
-                    .panel
-                    .and_then(|p| PANELS.iter().position(|(q, _, _)| *q == p));
-                let target = first + index.unwrap_or(0) as f32 * ICON_SPACING;
-                let head = ctx.animate_value_with_time(Id::new("lumox_blob_head"), target, 0.22);
-                let tail = ctx.animate_value_with_time(Id::new("lumox_blob_tail"), target, 0.6);
-                let blob_alpha =
-                    ctx.animate_bool_with_time(Id::new("lumox_blob_on"), index.is_some(), 0.25);
-                if blob_alpha > 0.01 {
-                    let color = index.map(|i| PANELS[i].2).unwrap_or(TEXT);
-                    let x = rect.center().x;
-                    let top = head.min(tail);
-                    let bottom = head.max(tail) + 46.0;
-                    let stretch = (head - tail).abs();
-                    let waist = (46.0 - stretch * 0.25).clamp(30.0, 46.0);
-                    let blob = Rect::from_min_max(
-                        pos2(x - waist / 2.0, top),
-                        pos2(x + waist / 2.0, bottom),
+                // Gooey highlight behind the selected panel icon: a fast 46 px
+                // blob and a slow 32 px one, joined like the mockup's goo filter.
+                let selected = match current_open {
+                    Some(Open::Panel(p)) => PANELS.iter().position(|(q, _, _)| *q == p),
+                    _ => None,
+                };
+                let target = selected.unwrap_or(0) as f32 * (ICON + GAP);
+                let fast = ctx.animate_value_with_time(
+                    Id::new("lumox_blob_fast"),
+                    target,
+                    0.45 * motion.max(0.01),
+                );
+                let slow = ctx.animate_value_with_time(
+                    Id::new("lumox_blob_slow"),
+                    target,
+                    0.95 * motion.max(0.01),
+                );
+                let blob_on =
+                    ctx.animate_bool_with_time(Id::new("lumox_blob_on"), selected.is_some(), 0.3);
+                if blob_on > 0.01 {
+                    let c = with_alpha(BLOB, (255.0 * blob_on) as u8);
+                    let big =
+                        Rect::from_min_size(pos2(cx - ICON / 2.0, y + fast), Vec2::splat(ICON));
+                    let small =
+                        Rect::from_center_size(pos2(cx, y + slow + ICON / 2.0), Vec2::splat(32.0));
+                    let bridge = Rect::from_min_max(
+                        pos2(cx - 12.0, big.center().y.min(small.center().y)),
+                        pos2(cx + 12.0, big.center().y.max(small.center().y)),
                     );
-                    painter.rect_filled(
-                        blob,
-                        CornerRadius::same(15),
-                        with_alpha(Color32::from_rgb(42, 31, 77), (255.0 * blob_alpha) as u8),
-                    );
-                    let core = Rect::from_center_size(pos2(x, head + 23.0), Vec2::splat(46.0));
-                    painter.rect_filled(
-                        core,
-                        CornerRadius::same(15),
-                        with_alpha(Color32::from_rgb(52, 38, 96), (255.0 * blob_alpha) as u8),
-                    );
-                    for (grow, a) in [(6.0, 18.0), (3.0, 36.0)] {
-                        painter.rect_stroke(
-                            core.expand(grow),
-                            CornerRadius::same((15.0 + grow) as u8),
-                            Stroke::new(2.0_f32, with_alpha(color, (a * blob_alpha) as u8)),
-                            StrokeKind::Middle,
-                        );
-                    }
+                    painter.rect_filled(bridge, CornerRadius::same(10), c);
+                    painter.rect_filled(small, CornerRadius::same(12), c);
+                    painter.rect_filled(big, CornerRadius::same(15), c);
                 }
 
                 for (i, (panel, name, color)) in PANELS.iter().enumerate() {
-                    let center = pos2(rect.center().x, first + 23.0 + i as f32 * ICON_SPACING);
-                    let hit = Rect::from_center_size(center, Vec2::splat(46.0));
+                    let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
                     let response = ui
-                        .interact(hit, Id::new(("lumox_rail_icon", i)), Sense::click())
+                        .interact(r, Id::new(("lumox_rail_icon", i)), Sense::click())
                         .on_hover_text(*name);
-                    let selected = self.panel == Some(*panel);
-                    let lift = if response.hovered() { 1.12 } else { 1.0 };
-                    let stroke_color = if selected {
-                        *color
-                    } else if response.hovered() {
-                        TEXT
-                    } else {
-                        TEXT_DIM
-                    };
-                    if selected {
-                        for (w, a) in [(7.0_f32, 30u8), (4.0_f32, 70)] {
-                            draw_icon(
-                                painter,
+                    let on = selected == Some(i);
+                    let grow = hover_grow(ui, response.id, response.hovered());
+                    let stroke_color = if on { *color } else { DIM };
+                    if on {
+                        // drop-shadow(0 0 6px c) drop-shadow(0 0 14px c)
+                        for (w, a) in [(9.0_f32, 34u8), (5.0, 70)] {
+                            panel_icon(
+                                &painter,
                                 *panel,
-                                center,
-                                11.0 * lift,
+                                r.center(),
+                                22.0 * grow,
                                 Stroke::new(w, with_alpha(*color, a)),
                             );
                         }
                     }
-                    draw_icon(
-                        painter,
+                    panel_icon(
+                        &painter,
                         *panel,
-                        center,
-                        11.0 * lift,
+                        r.center(),
+                        22.0 * grow,
                         Stroke::new(1.9_f32, stroke_color),
                     );
                     if response.clicked() {
-                        self.panel = if selected { None } else { Some(*panel) };
+                        let next = if on { None } else { Some(Open::Panel(*panel)) };
+                        self.set_open(next, now);
                     }
+                    y += ICON + GAP;
                 }
 
-                // Password manager shortcut, under the panel icons.
-                let key_center = pos2(
-                    rect.center().x,
-                    first + 23.0 + PANELS.len() as f32 * ICON_SPACING + 14.0,
+                divider(&painter, cx, &mut y);
+
+                for (shortcut, name) in SHORTCUTS {
+                    let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
+                    let response = ui
+                        .interact(r, Id::new(("lumox_rail_shortcut", name)), Sense::click())
+                        .on_hover_text(name);
+                    let on = current == Some(shortcut);
+                    let grow = hover_grow(ui, response.id, response.hovered());
+                    if on {
+                        painter.rect_filled(r, CornerRadius::same(15), BLOB);
+                    }
+                    let color = if on {
+                        LILAC
+                    } else if response.hovered() {
+                        TEXT
+                    } else {
+                        DIM
+                    };
+                    if on {
+                        shortcut_icon(
+                            &painter,
+                            shortcut,
+                            r.center(),
+                            20.0 * grow,
+                            Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 60)),
+                        );
+                    }
+                    shortcut_icon(
+                        &painter,
+                        shortcut,
+                        r.center(),
+                        20.0 * grow,
+                        Stroke::new(1.9_f32, color),
+                    );
+                    if shortcut == Shortcut::Downloads && stats.active_downloads > 0 {
+                        let dot = pos2(r.right() - 11.0, r.top() + 11.0);
+                        painter.circle_filled(
+                            dot,
+                            6.0,
+                            with_alpha(Color32::from_rgb(34, 211, 238), 60),
+                        );
+                        painter.circle_filled(dot, 3.5, Color32::from_rgb(34, 211, 238));
+                    }
+                    if response.clicked() {
+                        // Shortcuts replace whatever was open; clicking the open one closes it.
+                        self.set_open(None, now);
+                        commands.push(if on {
+                            Command::CloseOverlays
+                        } else {
+                            match shortcut {
+                                Shortcut::Downloads => Command::OpenPage(PageKind::Downloads),
+                                Shortcut::Passwords => Command::OpenPasswords,
+                                Shortcut::History => Command::OpenHistory,
+                                Shortcut::Bookmarks => Command::OpenPage(PageKind::Bookmarks),
+                            }
+                        });
+                    }
+                    y += ICON + GAP;
+                }
+
+                divider(&painter, cx, &mut y);
+
+                // Pinned extensions: glowing letter tiles.
+                for (k, (key, name, letter, color, _)) in EXTENSIONS.iter().enumerate() {
+                    if !settings.pinned_ext.iter().any(|p| p == key) {
+                        continue;
+                    }
+                    let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
+                    let response = ui
+                        .interact(r, Id::new(("lumox_rail_ext", k)), Sense::click())
+                        .on_hover_text(*name);
+                    let on = current_open == Some(Open::Ext(k));
+                    let grow = hover_grow(ui, response.id, response.hovered());
+                    if on {
+                        // box-shadow: 0 0 0 1.5px c, 0 0 18px c88; background c1f.
+                        let g = egui::epaint::Shadow {
+                            offset: [0, 0],
+                            blur: 18,
+                            spread: 0,
+                            color: with_alpha(*color, 136),
+                        };
+                        painter.add(g.as_shape(r, 15u8));
+                        painter.rect_filled(r, CornerRadius::same(15), with_alpha(*color, 31));
+                        painter.rect_stroke(
+                            r,
+                            CornerRadius::same(15),
+                            Stroke::new(1.5_f32, *color),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    let tile = Rect::from_center_size(r.center(), Vec2::splat(26.0 * grow));
+                    let g = egui::epaint::Shadow {
+                        offset: [0, 0],
+                        blur: 14,
+                        spread: 0,
+                        color: with_alpha(*color, 136),
+                    };
+                    painter.add(g.as_shape(tile, 8u8));
+                    let enabled = *ext_enabled(settings, key);
+                    painter.rect_filled(
+                        tile,
+                        CornerRadius::same(8),
+                        if enabled {
+                            *color
+                        } else {
+                            with_alpha(*color, 110)
+                        },
+                    );
+                    painter.text(
+                        tile.center(),
+                        Align2::CENTER_CENTER,
+                        *letter,
+                        FontId::new(12.0, semibold()),
+                        Color32::BLACK,
+                    );
+                    if response.clicked() {
+                        let next = if on { None } else { Some(Open::Ext(k)) };
+                        self.set_open(next, now);
+                    }
+                    y += ICON + GAP;
+                }
+
+                // "+" pin manager: dashed 40 px tile.
+                let r = Rect::from_center_size(pos2(cx, y + 20.0), Vec2::splat(40.0));
+                let response = ui
+                    .interact(r, Id::new("lumox_rail_pins"), Sense::click())
+                    .on_hover_text("Pin extensions");
+                let on = current_open == Some(Open::PinManager);
+                let grow = hover_grow(ui, response.id, response.hovered());
+                let r = Rect::from_center_size(r.center(), r.size() * grow);
+                dashed_rect(
+                    &painter,
+                    r,
+                    13.0,
+                    if on {
+                        LILAC
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 64)
+                    },
                 );
-                painter.line_segment(
-                    [
-                        pos2(rect.center().x - 14.0, key_center.y - 30.0),
-                        pos2(rect.center().x + 14.0, key_center.y - 30.0),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    FontId::proportional(20.0),
+                    LILAC,
                 );
-                let key = ui
-                    .interact(
-                        Rect::from_center_size(key_center, Vec2::splat(46.0)),
-                        Id::new("lumox_rail_passwords"),
-                        Sense::click(),
-                    )
-                    .on_hover_text("Password manager");
-                let key_color = if key.hovered() {
-                    Color32::from_rgb(196, 181, 253)
-                } else {
-                    TEXT_DIM
-                };
-                if key.hovered() {
-                    draw_key(
-                        painter,
-                        key_center,
-                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
-                    );
-                }
-                draw_key(painter, key_center, Stroke::new(1.9_f32, key_color));
-                if key.clicked() {
-                    commands.push(Command::OpenPasswords);
+                if response.clicked() {
+                    let next = if on { None } else { Some(Open::PinManager) };
+                    self.set_open(next, now);
                 }
 
-                // History shortcut, under the key.
-                let clock_center = pos2(key_center.x, key_center.y + ICON_SPACING);
-                let clock = ui
-                    .interact(
-                        Rect::from_center_size(clock_center, Vec2::splat(46.0)),
-                        Id::new("lumox_rail_history"),
-                        Sense::click(),
-                    )
-                    .on_hover_text("History (Ctrl+H)");
-                let clock_color = if clock.hovered() {
-                    Color32::from_rgb(196, 181, 253)
-                } else {
-                    TEXT_DIM
-                };
-                if clock.hovered() {
-                    draw_clock(
-                        painter,
-                        clock_center,
-                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
-                    );
-                }
-                draw_clock(painter, clock_center, Stroke::new(1.9_f32, clock_color));
-                if clock.clicked() {
-                    commands.push(Command::OpenHistory);
-                }
-
-                // Download manager shortcut, under the clock.
-                let dl_center = pos2(clock_center.x, clock_center.y + ICON_SPACING);
-                let dl = ui
-                    .interact(
-                        Rect::from_center_size(dl_center, Vec2::splat(46.0)),
-                        Id::new("lumox_rail_downloads"),
-                        Sense::click(),
-                    )
-                    .on_hover_text("Downloads (Ctrl+J)");
-                let dl_color = if dl.hovered() {
-                    Color32::from_rgb(196, 181, 253)
-                } else {
-                    TEXT_DIM
-                };
-                if dl.hovered() {
-                    draw_download(
-                        painter,
-                        dl_center,
-                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
-                    );
-                }
-                draw_download(painter, dl_center, Stroke::new(1.9_f32, dl_color));
-                // A small glowing dot while something is downloading.
-                if active_downloads > 0 {
-                    let dot = pos2(dl_center.x + 9.0, dl_center.y - 9.0);
-                    painter.circle_filled(
-                        dot,
-                        6.0,
-                        with_alpha(Color32::from_rgb(34, 211, 238), 60),
-                    );
-                    painter.circle_filled(dot, 3.5, Color32::from_rgb(34, 211, 238));
-                }
-                if dl.clicked() {
-                    commands.push(Command::OpenPage(crate::pages::PageKind::Downloads));
-                }
-
-                // Pin (auto-hide on/off) at the bottom.
-                let pin_center = pos2(rect.center().x, rect.bottom() - 30.0);
-                let pin = ui
-                    .interact(
-                        Rect::from_center_size(pin_center, Vec2::splat(40.0)),
-                        Id::new("lumox_pin"),
-                        Sense::click(),
-                    )
+                // Push-pin at the bottom: keep the sidebar open.
+                let r = Rect::from_center_size(
+                    pos2(cx, rect.bottom() - 14.0 - ICON / 2.0),
+                    Vec2::splat(ICON),
+                );
+                let response = ui
+                    .interact(r, Id::new("lumox_pin"), Sense::click())
                     .on_hover_text(if settings.sidebar_pinned {
                         "Auto-hide sidebar"
                     } else {
                         "Keep sidebar open"
                     });
-                let pin_color = if settings.sidebar_pinned {
-                    Color32::from_rgb(196, 181, 253)
+                let grow = hover_grow(ui, response.id, response.hovered());
+                let pinned = settings.sidebar_pinned;
+                let color = if pinned {
+                    LILAC
                 } else {
-                    TEXT_DIM
+                    Color32::from_rgb(113, 113, 122)
                 };
-                if settings.sidebar_pinned {
-                    painter.circle_filled(
-                        pin_center,
-                        16.0,
-                        with_alpha(Color32::from_rgb(139, 92, 246), 40),
+                if pinned {
+                    pin_icon(
+                        &painter,
+                        r.center(),
+                        19.0 * grow,
+                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 70)),
                     );
                 }
-                draw_pin(painter, pin_center, Stroke::new(1.9_f32, pin_color));
-                if pin.clicked() {
+                pin_icon(
+                    &painter,
+                    r.center(),
+                    19.0 * grow,
+                    Stroke::new(1.9_f32, color),
+                );
+                if response.clicked() {
                     settings.sidebar_pinned = !settings.sidebar_pinned;
                 }
             });
 
         // ── Panel ───────────────────────────────────────────────────────────
-        if let Some(panel) = self.panel {
+        if let Some(open) = self.open {
             let panel_rect = Rect::from_min_size(
-                pos2(rail_rect.right() + 12.0, rail_rect.top()),
-                vec2(PANEL_WIDTH, rail_rect.height()),
+                pos2(rail.left() + 84.0, rail.top()),
+                vec2(PANEL_W, rail.height()),
             );
             self.covered.push(panel_rect.expand(6.0));
-            let appear =
-                ctx.animate_bool_with_time(Id::new(("lumox_panel", panel as u8)), true, 0.3);
-
+            // inA: from translateX(-24px) scale(.97), blurred and transparent, over .6 s.
+            let p = (((now - self.opened_at) as f32) / (0.6 * motion.max(0.01))).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - p).powi(3);
+            let scale = 0.97 + 0.03 * e;
+            let shown = Rect::from_center_size(
+                panel_rect.center() - vec2(24.0 * (1.0 - e), 0.0),
+                panel_rect.size() * scale,
+            );
+            if p < 1.0 {
+                ctx.request_repaint();
+            }
             egui::Area::new(Id::new("lumox_panel_area"))
                 .order(Order::Foreground)
-                .fixed_pos(panel_rect.min - vec2(18.0 * (1.0 - appear), 0.0))
+                .fixed_pos(shown.min)
                 .show(ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(panel_rect.size(), Sense::hover());
+                    ui.set_opacity(e.max(0.05) * fade);
+                    let (rect, _) = ui.allocate_exact_size(shown.size(), Sense::click());
                     let painter = ui.painter().clone();
-                    draw_glow(&painter, rect, 24.0, time);
-                    glass(&painter, rect, 24.0, appear);
-                    draw_beam(&painter, rect, 24.0, time, 1.0);
+                    // .beam rim around a dark glass body.
+                    glass(&painter, rect, 26.0, Color32::TRANSPARENT);
+                    draw_beam(&painter, rect, 26.0, time, 1.0);
 
-                    let inner = rect.shrink(20.0);
+                    let inner = rect.shrink(22.0);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         ui.set_width(inner.width());
-                        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-                        match panel {
-                            Panel::Control => control_panel(ui, settings, tabs),
-                            Panel::Cleaner => self.cleaner_panel(ui, stats, commands),
-                            Panel::Freezer => freezer_panel(ui, settings, tabs, active, commands),
-                            Panel::Shields => shields_panel(ui, settings, stats),
+                        ui.spacing_mut().item_spacing = vec2(8.0, 14.0);
+                        match open {
+                            Open::Panel(Panel::Control) => control_panel(ui, settings, stats),
+                            Open::Panel(Panel::Cleaner) => {
+                                self.cleaner_panel(ui, stats, commands, now)
+                            }
+                            Open::Panel(Panel::Freezer) => {
+                                freezer_panel(ui, settings, tabs, active, commands)
+                            }
+                            Open::Panel(Panel::Shields) => {
+                                shields_panel(ui, settings, stats, commands)
+                            }
+                            Open::Ext(k) => {
+                                if ext_panel(ui, settings, k, commands) {
+                                    self.open = None;
+                                }
+                            }
+                            Open::PinManager => pin_manager(ui, settings),
                         }
                     });
                 });
         }
 
         if settings.sidebar_pinned {
-            RAIL_WIDTH + 4.0
+            RAIL_WIDTH
         } else {
             0.0
         }
     }
 
-    fn cleaner_panel(&mut self, ui: &mut egui::Ui, stats: &Stats, commands: &mut Vec<Command>) {
-        heading(ui, "Cleaner", "Clear what you pick");
-        let cache_note = format!("{} cached responses", stats.http_cache_entries);
-        let sites_note = format!("{} sites with saved data", stats.sites_with_data);
-        neon_check(ui, &mut self.clean_cache, "Cache", &cache_note);
-        neon_check(
-            ui,
-            &mut self.clean_cookies,
-            "Cookies",
-            "Signs you out of most sites",
+    fn cleaner_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        stats: &Stats,
+        commands: &mut Vec<Command>,
+        now: f64,
+    ) {
+        let items: [(&str, String); 5] = [
+            ("Cache", format!("{} items", stats.http_cache_entries)),
+            ("Cookies", "signs you out".into()),
+            ("Site storage", format!("{} sites", stats.sites_with_data)),
+            ("Browsing history", format!("{} pages", stats.history_count)),
+            (
+                "Finished downloads list",
+                format!("{} entries", stats.finished_downloads),
+            ),
+        ];
+        let count = self.clean.iter().filter(|c| **c).count();
+        header(ui, "Cleaner", &format!("{count} selected"));
+        panel_card(ui, None, 6.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            for (i, (name, size)) in items.iter().enumerate() {
+                let (r, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                if response.hovered() {
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(12),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                    );
+                }
+                let cb =
+                    Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), Vec2::splat(20.0));
+                draw_checkbox(ui.ctx(), ui.painter(), cb, response.id, self.clean[i]);
+                ui.painter().text(
+                    pos2(cb.right() + 12.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    *name,
+                    FontId::proportional(13.5),
+                    Color32::from_rgb(244, 244, 245),
+                );
+                ui.painter().text(
+                    pos2(r.right() - 12.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    size,
+                    FontId::monospace(12.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+                );
+                if response.clicked() {
+                    self.clean[i] = !self.clean[i];
+                    self.cleaned_at = None;
+                }
+            }
+        });
+        // Meter that fills when cleaning is done.
+        let target = if self.cleaned_at.is_some() { 1.0 } else { 0.0 };
+        let fill = ui
+            .ctx()
+            .animate_value_with_time(Id::new("lumox_clean_meter"), target, 0.6);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
         );
-        neon_check(
-            ui,
-            &mut self.clean_site_storage,
-            "Site storage",
-            &sites_note,
-        );
-        neon_check(
-            ui,
-            &mut self.clean_history,
-            "Browsing history",
-            "Every page in the History window",
-        );
-        ui.add_space(6.0);
-        let any =
-            self.clean_cache || self.clean_cookies || self.clean_site_storage || self.clean_history;
-        if neon_button(ui, "Clean selected", any).clicked() {
-            commands.push(Command::Clean {
-                cache: self.clean_cache,
-                cookies: self.clean_cookies,
-                site_storage: self.clean_site_storage,
-                history: self.clean_history,
-            });
-        }
-        if let Some(done) = &stats.last_clean {
-            ui.label(
-                RichText::new(done)
-                    .size(12.5)
-                    .color(Color32::from_rgb(110, 231, 183)),
+        if fill > 0.01 {
+            let bar = Rect::from_min_size(r.min, vec2(r.width() * fill, r.height()));
+            let g = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(139, 92, 246, 200),
+            };
+            ui.painter().add(g.as_shape(bar, 4u8));
+            gradient_capsule(
+                ui.painter(),
+                bar,
+                &[
+                    Color32::from_rgb(34, 211, 238),
+                    Color32::from_rgb(139, 92, 246),
+                    Color32::from_rgb(236, 72, 153),
+                ],
             );
         }
-        ui.add_space(4.0);
-        note(ui, "Download cleanup arrives with the Downloads page.");
+        let label = if self.cleaned_at.is_some() {
+            "Cleaned ✓"
+        } else {
+            "Clean selected"
+        };
+        if beam_button(ui, label, count > 0).clicked() {
+            commands.push(Command::Clean {
+                cache: self.clean[0],
+                cookies: self.clean[1],
+                site_storage: self.clean[2],
+                history: self.clean[3],
+                downloads: self.clean[4],
+            });
+            self.cleaned_at = Some(now);
+        }
     }
 }
 
-fn control_panel(ui: &mut egui::Ui, settings: &mut Settings, tabs: &[TabInfo]) {
-    heading(ui, "Control", "Limiters");
-    let loaded = tabs.iter().filter(|t| !t.frozen).count();
+// ── Panels ───────────────────────────────────────────────────────────────────
 
-    card(ui, |ui| {
-        neon_switch(
-            ui,
-            &mut settings.tab_limit_enabled,
-            "RAM saver",
-            "Freeze the least-used tabs beyond a limit",
-        );
-        ui.add_enabled_ui(settings.tab_limit_enabled, |ui| {
+fn control_panel(ui: &mut egui::Ui, settings: &mut Settings, stats: &Stats) {
+    header(ui, "Control", "Limiters");
+    let cyan = Color32::from_rgb(34, 211, 238);
+    let amber = Color32::from_rgb(245, 158, 11);
+    let green = Color32::from_rgb(52, 211, 153);
+
+    // RAM limiter.
+    let used_gb = stats.ram_bytes as f32 / 1_073_741_824.0;
+    let limit_gb = settings.ram_limit_mb as f32 / 1024.0;
+    let on = settings.ram_limit;
+    limiter_card(
+        ui,
+        LimitIcon::Ram,
+        "RAM limiter",
+        cyan,
+        &mut settings.ram_limit,
+        &format!("{used_gb:.1} GB"),
+        &if on {
+            format!("{limit_gb:.1} GB")
+        } else {
+            "off".into()
+        },
+        if limit_gb > 0.0 {
+            used_gb / limit_gb
+        } else {
+            0.0
+        },
+        |ui| {
+            let mut mb = settings.ram_limit_mb;
+            if crate::pages::neon_slider_u32(
+                ui,
+                "lumox_sb_ram",
+                &mut mb,
+                512,
+                16384,
+                ui.available_width(),
+                "",
+            ) {
+                settings.ram_limit_mb = (mb / 256).max(2) * 256;
+            }
+        },
+    );
+    // CPU limiter.
+    let on = settings.cpu_limit;
+    let pct = settings.cpu_limit_pct;
+    limiter_card(
+        ui,
+        LimitIcon::Cpu,
+        "CPU limiter",
+        amber,
+        &mut settings.cpu_limit,
+        &format!("{:.0}%", stats.cpu_pct),
+        &if on { format!("{pct}%") } else { "off".into() },
+        stats.cpu_pct / pct.max(1) as f32,
+        |ui| {
             crate::pages::neon_slider_u32(
                 ui,
-                "lumox_sb_tablimit",
-                &mut settings.tab_limit,
-                2,
-                30,
-                220.0,
-                " tabs",
+                "lumox_sb_cpu",
+                &mut settings.cpu_limit_pct,
+                10,
+                100,
+                ui.available_width(),
+                "",
             );
-        });
-        meter(
-            ui,
-            loaded as f32 / settings.tab_limit.max(1) as f32,
-            Color32::from_rgb(34, 211, 238),
+        },
+    );
+    // Network limiter (downloads).
+    let on = settings.net_limit;
+    let mbps = settings.net_limit_mbps;
+    let speed = stats.net_bps / 1_000_000.0;
+    limiter_card(
+        ui,
+        LimitIcon::Net,
+        "Network limiter",
+        green,
+        &mut settings.net_limit,
+        &format!("{speed:.1} MB/s"),
+        &if on {
+            format!("{mbps} MB/s")
+        } else {
+            "none".into()
+        },
+        (speed / mbps.max(1) as f64) as f32,
+        |ui| {
+            crate::pages::neon_slider_u32(
+                ui,
+                "lumox_sb_net",
+                &mut settings.net_limit_mbps,
+                1,
+                100,
+                ui.available_width(),
+                "",
+            );
+        },
+    );
+    footnote(ui, "Live readings for Lumox. RAM over the limit freezes background tabs; the CPU limit is a hard cap; the network limit applies to downloads.");
+}
+
+#[derive(Clone, Copy)]
+enum LimitIcon {
+    Ram,
+    Cpu,
+    Net,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn limiter_card(
+    ui: &mut egui::Ui,
+    icon: LimitIcon,
+    name: &str,
+    color: Color32,
+    on: &mut bool,
+    using: &str,
+    limit: &str,
+    fraction: f32,
+    slider: impl FnOnce(&mut egui::Ui),
+) {
+    let border = if *on { Some(color) } else { None };
+    panel_card(ui, border, 14.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let painter = ui.painter();
+        let ic = pos2(r.left() + 9.0, r.center().y);
+        for (w, a) in [(6.0_f32, 50u8), (2.0, 255)] {
+            limit_icon(painter, icon, ic, Stroke::new(w, with_alpha(color, a)));
+        }
+        painter.text(
+            pos2(r.left() + 28.0, r.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(14.5, semibold()),
+            Color32::from_rgb(244, 244, 245),
         );
-        ui.label(
-            RichText::new(format!("{loaded} of {} tabs loaded", tabs.len()))
-                .size(12.5)
-                .color(TEXT_DIM),
+        let tg = Rect::from_min_size(pos2(r.right() - 44.0, r.top()), vec2(44.0, 26.0));
+        if crate::extensions_page::toggle(ui, tg, &format!("lumox_lim_{name}"), *on).clicked() {
+            *on = !*on;
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+        let soft = Color32::from_rgba_unmultiplied(255, 255, 255, 176);
+        ui.painter().text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            format!("Using {using}"),
+            FontId::proportional(12.5),
+            soft,
         );
-    });
-    card(ui, |ui| {
-        neon_switch(
-            ui,
-            &mut settings.low_cpu_priority,
-            "CPU limiter",
-            "Run Lumox at lower priority so games and apps come first",
+        ui.painter().text(
+            r.right_center(),
+            Align2::RIGHT_CENTER,
+            format!("Limit {limit}"),
+            FontId::proportional(12.5),
+            soft,
         );
-    });
-    card(ui, |ui| {
-        let mut off = false;
-        ui.add_enabled_ui(false, |ui| {
-            neon_switch(ui, &mut off, "Network limiter", "Coming in a later build");
-        });
+        // Meter: 6 px, colour → violet with a glow.
+        let shown = ui.ctx().animate_value_with_time(
+            Id::new(("lumox_lim_meter", name)),
+            fraction.clamp(0.0, 1.0),
+            0.6,
+        );
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+        );
+        if shown > 0.005 {
+            let bar = Rect::from_min_size(r.min, vec2(r.width() * shown, 6.0));
+            let g = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 10,
+                spread: 0,
+                color: with_alpha(color, 200),
+            };
+            ui.painter().add(g.as_shape(bar, 3u8));
+            gradient_capsule(ui.painter(), bar, &[color, Color32::from_rgb(139, 92, 246)]);
+        }
+        let enabled = *on;
+        ui.add_enabled_ui(enabled, slider);
     });
 }
 
@@ -508,236 +894,561 @@ fn freezer_panel(
     commands: &mut Vec<Command>,
 ) {
     let frozen = tabs.iter().filter(|t| t.frozen).count();
-    heading(ui, "Tab freezer", &format!("{frozen} frozen"));
-    card(ui, |ui| {
-        neon_switch(
-            ui,
-            &mut settings.auto_freeze,
+    header(ui, "Tab freezer", &format!("{frozen} frozen"));
+    panel_card(ui, None, 14.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        ui.painter().text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
             "Freeze idle tabs",
-            "Unloads background tabs to free memory. They reload when opened.",
+            FontId::proportional(14.0),
+            Color32::from_rgb(244, 244, 245),
         );
-        ui.add_enabled_ui(settings.auto_freeze, |ui| {
+        let tg = Rect::from_min_size(pos2(r.right() - 44.0, r.top()), vec2(44.0, 26.0));
+        if crate::extensions_page::toggle(ui, tg, "lumox_frz_auto", settings.auto_freeze).clicked()
+        {
+            settings.auto_freeze = !settings.auto_freeze;
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "Background tabs idle for {} minutes are frozen. They wake up when you open them.",
+                settings.freeze_after_minutes
+            ))
+            .size(12.5)
+            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+        );
+        let on = settings.auto_freeze;
+        ui.add_enabled_ui(on, |ui| {
             crate::pages::neon_slider_u32(
                 ui,
                 "lumox_sb_freeze",
                 &mut settings.freeze_after_minutes,
                 1,
                 60,
-                220.0,
+                ui.available_width() - 64.0,
                 " min",
             );
         });
     });
+    let ice = Color32::from_rgb(125, 211, 252);
     egui::ScrollArea::vertical()
-        .max_height(ui.available_height() - 10.0)
+        .max_height(ui.available_height() - 30.0)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
             for (i, tab) in tabs.iter().enumerate() {
-                let ice = Color32::from_rgb(125, 211, 252);
-                let fill = if tab.frozen {
-                    with_alpha(ice, 20)
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                let t = ui.ctx().animate_bool_with_time(
+                    Id::new(("lumox_frz_t", tab.key)),
+                    tab.frozen,
+                    0.5,
+                );
+                let painter = ui.painter();
+                if t > 0.01 {
+                    let g = egui::epaint::Shadow {
+                        offset: [0, 0],
+                        blur: 18,
+                        spread: 0,
+                        color: with_alpha(ice, (51.0 * t) as u8),
+                    };
+                    painter.add(g.as_shape(r, 14u8));
+                }
+                painter.rect_filled(
+                    r,
+                    CornerRadius::same(14),
+                    crate::ui::lerp_color(Color32::from_black_alpha(51), with_alpha(ice, 20), t),
+                );
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::same(14),
+                    Stroke::new(
+                        1.0_f32,
+                        crate::ui::lerp_color(
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                            with_alpha(ice, 85),
+                            t,
+                        ),
+                    ),
+                    StrokeKind::Inside,
+                );
+                // Colour square (greyed when frozen).
+                let seed = tab.host.as_deref().unwrap_or(&tab.title);
+                let hash = seed
+                    .bytes()
+                    .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+                let mut c = crate::ui::spectrum_at((hash % 1000) as f32 / 1000.0);
+                if tab.frozen {
+                    c = crate::ui::lerp_color(c, Color32::from_rgb(200, 220, 235), 0.7);
+                }
+                painter.rect_filled(
+                    Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), Vec2::splat(18.0)),
+                    CornerRadius::same(5),
+                    c,
+                );
+                let fg = if tab.frozen {
+                    Color32::from_rgb(186, 230, 253)
                 } else {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 70)
+                    Color32::from_rgb(244, 244, 245)
                 };
-                let stroke = if tab.frozen {
-                    with_alpha(ice, 90)
+                painter.text(
+                    pos2(r.left() + 42.0, r.top() + 12.0),
+                    Align2::LEFT_TOP,
+                    truncate(&tab.title, 30),
+                    FontId::proportional(13.5),
+                    fg,
+                );
+                let state = if i == active {
+                    "Active tab"
+                } else if tab.frozen {
+                    "Frozen"
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                    "Loaded"
                 };
-                egui::Frame::default()
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, stroke))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let state = if i == active {
-                                "Active"
-                            } else if tab.frozen {
-                                "Frozen"
+                painter.text(
+                    pos2(r.left() + 42.0, r.top() + 31.0),
+                    Align2::LEFT_TOP,
+                    state,
+                    FontId::monospace(11.5),
+                    if tab.frozen {
+                        ice
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 153)
+                    },
+                );
+                if i != active {
+                    let label = if tab.frozen { "Wake" } else { "Freeze" };
+                    let w = 64.0;
+                    let b = Rect::from_min_size(
+                        pos2(r.right() - 12.0 - w, r.center().y - 15.0),
+                        vec2(w, 30.0),
+                    );
+                    let resp = ui.interact(b, Id::new(("lumox_frz_btn", tab.key)), Sense::click());
+                    let painter = ui.painter();
+                    if tab.frozen {
+                        let g = egui::epaint::Shadow {
+                            offset: [0, 0],
+                            blur: 12,
+                            spread: 0,
+                            color: with_alpha(ice, 85),
+                        };
+                        painter.add(g.as_shape(b, 15u8));
+                    }
+                    painter.rect_filled(
+                        b,
+                        CornerRadius::same(15),
+                        if tab.frozen {
+                            with_alpha(ice, 26)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if resp.hovered() { 26 } else { 13 },
+                            )
+                        },
+                    );
+                    painter.rect_stroke(
+                        b,
+                        CornerRadius::same(15),
+                        Stroke::new(
+                            1.0_f32,
+                            if tab.frozen {
+                                with_alpha(ice, 102)
                             } else {
-                                "Loaded"
-                            };
-                            let color = if tab.frozen { ice } else { TEXT };
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(truncate(&tab.title, 28))
-                                        .size(13.5)
-                                        .color(color),
-                                );
-                                ui.label(
-                                    RichText::new(state).size(11.5).monospace().color(TEXT_DIM),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if i != active {
-                                        let label = if tab.frozen { "Wake" } else { "Freeze" };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(RichText::new(label).size(12.0))
-                                                    .corner_radius(CornerRadius::same(12)),
-                                            )
-                                            .clicked()
-                                        {
-                                            commands.push(if tab.frozen {
-                                                Command::ActivateTab(i)
-                                            } else {
-                                                Command::FreezeTab(i)
-                                            });
-                                        }
-                                    }
-                                },
-                            );
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        b.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(12.0),
+                        if tab.frozen {
+                            Color32::from_rgb(224, 242, 254)
+                        } else {
+                            Color32::from_rgb(228, 228, 231)
+                        },
+                    );
+                    if resp.clicked() {
+                        commands.push(if tab.frozen {
+                            Command::WakeTab(i)
+                        } else {
+                            Command::FreezeTab(i)
                         });
-                    });
+                    }
+                }
             }
         });
 }
 
-fn shields_panel(ui: &mut egui::Ui, settings: &mut Settings, stats: &Stats) {
-    heading(ui, "Shields", "Built in");
-    card(ui, |ui| {
-        neon_switch(
-            ui,
-            &mut settings.block_ads,
+fn shields_panel(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    stats: &Stats,
+    commands: &mut Vec<Command>,
+) {
+    let total = stats.blocked_ads + stats.blocked_miners;
+    header(ui, "Shields", &format!("{total} blocked"));
+    let rows: [(&str, &str, Color32, String); 3] = [
+        (
+            "ads",
             "Ad and tracker blocking",
-            "EasyList and EasyPrivacy filters",
-        );
-        ui.label(
-            RichText::new(format!("{} blocked this session", stats.blocked_ads))
-                .size(12.5)
-                .monospace()
-                .color(TEXT_DIM),
-        );
-    });
-    card(ui, |ui| {
-        neon_switch(
-            ui,
-            &mut settings.block_miners,
+            Color32::from_rgb(52, 211, 153),
+            format!("{} blocked this session", stats.blocked_ads),
+        ),
+        (
+            "miner",
             "Crypto-mining protection",
-            "Stops scripts that mine cryptocurrency with your CPU",
-        );
-        ui.label(
-            RichText::new(format!(
-                "{} miners blocked this session",
-                stats.blocked_miners
-            ))
-            .size(12.5)
-            .monospace()
-            .color(TEXT_DIM),
-        );
-    });
-    note(
+            Color32::from_rgb(251, 191, 36),
+            format!("{} miners blocked this session", stats.blocked_miners),
+        ),
+        (
+            "popups",
+            "Pop-up blocking",
+            Color32::from_rgb(245, 158, 11),
+            if settings.popup_level == 1 {
+                "Strict: no script pop-ups".into()
+            } else {
+                "Standard: pop-ups need a click".into()
+            },
+        ),
+    ];
+    for (key, name, color, line) in rows {
+        let on = *ext_enabled(settings, key);
+        panel_card(ui, on.then_some(color), 14.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            let painter = ui.painter();
+            let c = pos2(r.left() + 9.0, r.center().y);
+            for (w, a) in [(6.0_f32, 50u8), (2.0, 255)] {
+                shield_glyph(painter, c, 18.0, Stroke::new(w, with_alpha(color, a)));
+            }
+            painter.text(
+                pos2(r.left() + 28.0, r.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::new(14.5, semibold()),
+                Color32::from_rgb(244, 244, 245),
+            );
+            let tg = Rect::from_min_size(pos2(r.right() - 44.0, r.top()), vec2(44.0, 26.0));
+            if crate::extensions_page::toggle(ui, tg, &format!("lumox_sh_{key}"), on).clicked() {
+                let v = ext_enabled(settings, key);
+                *v = !*v;
+            }
+            ui.label(
+                egui::RichText::new(line)
+                    .size(12.5)
+                    .monospace()
+                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+            );
+            if key == "popups" {
+                let enabled = settings.block_popups;
+                ui.add_enabled_ui(enabled, |ui| {
+                    if let Some(i) = crate::pages::segmented(
+                        ui,
+                        "lumox_sh_poplevel",
+                        &["Standard", "Strict"],
+                        settings.popup_level as usize,
+                        &[true, true],
+                    ) {
+                        settings.popup_level = i as u8;
+                    }
+                });
+            }
+        });
+    }
+    if pill_button(ui, "Filter lists and more…") {
+        commands.push(Command::OpenSettings("Built-in extensions"));
+    }
+    footnote(
         ui,
         "Changes apply to new requests; reload a page to apply them everywhere on it.",
     );
 }
 
-// ── Small neon widgets ───────────────────────────────────────────────────────
+/// A pinned built-in's quick panel. Returns true when it was unpinned.
+fn ext_panel(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    k: usize,
+    commands: &mut Vec<Command>,
+) -> bool {
+    let (key, name, letter, color, desc) = EXTENSIONS[k];
+    let mut unpinned = false;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let painter = ui.painter().clone();
+    let tile = Rect::from_min_size(pos2(r.left(), r.top() + 2.0), Vec2::splat(34.0));
+    let g = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 18,
+        spread: 0,
+        color: with_alpha(color, 136),
+    };
+    painter.add(g.as_shape(tile, 10u8));
+    painter.rect_filled(tile, CornerRadius::same(10), color);
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        letter,
+        FontId::new(14.0, semibold()),
+        Color32::BLACK,
+    );
+    painter.text(
+        pos2(tile.right() + 12.0, tile.top() + 1.0),
+        Align2::LEFT_TOP,
+        name,
+        FontId::new(17.0, semibold()),
+        Color32::from_rgb(244, 244, 245),
+    );
+    painter.text(
+        pos2(tile.right() + 12.0, tile.top() + 23.0),
+        Align2::LEFT_TOP,
+        "PINNED EXTENSION",
+        FontId::monospace(10.5),
+        LABEL,
+    );
+    let unpin = Rect::from_min_size(
+        pos2(r.right() - 64.0, r.center().y - 15.0),
+        vec2(64.0, 30.0),
+    );
+    let resp = ui.interact(unpin, Id::new("lumox_ext_unpin"), Sense::click());
+    painter.rect_filled(
+        unpin,
+        CornerRadius::same(15),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 26 } else { 13 }),
+    );
+    painter.rect_stroke(
+        unpin,
+        CornerRadius::same(15),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        unpin.center(),
+        Align2::CENTER_CENTER,
+        "Unpin",
+        FontId::proportional(12.0),
+        Color32::from_rgb(228, 228, 231),
+    );
+    if resp.clicked() {
+        settings.pinned_ext.retain(|p| p != key);
+        unpinned = true;
+    }
 
-pub(crate) fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(20.0)
-                .family(crate::ui::semibold())
-                .color(TEXT),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(sub.to_uppercase())
-                    .size(11.0)
-                    .monospace()
-                    .color(TEXT_DIM),
-            );
-        });
-    });
+    // Body: a dark well with the extension's big tile, its switch and settings.
+    let (well, _) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            (ui.available_height() - 4.0).max(220.0),
+        ),
+        Sense::hover(),
+    );
+    painter.rect_filled(well, CornerRadius::same(18), Color32::from_black_alpha(85));
+    painter.rect_stroke(
+        well,
+        CornerRadius::same(18),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        StrokeKind::Inside,
+    );
+    let c = pos2(well.center().x, well.center().y - 60.0);
+    let big = Rect::from_center_size(c, Vec2::splat(56.0));
+    let g = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 30,
+        spread: 0,
+        color: with_alpha(color, 136),
+    };
+    painter.add(g.as_shape(big, 16u8));
+    painter.rect_filled(big, CornerRadius::same(16), color);
+    painter.text(
+        big.center(),
+        Align2::CENTER_CENTER,
+        letter,
+        FontId::new(22.0, semibold()),
+        Color32::BLACK,
+    );
+    let on = *ext_enabled(settings, key);
+    painter.text(
+        pos2(c.x, big.bottom() + 16.0),
+        Align2::CENTER_TOP,
+        if on { "On" } else { "Off" },
+        FontId::new(14.0, semibold()),
+        Color32::from_rgb(244, 244, 245),
+    );
+    let desc_g = painter.layout(
+        desc.to_string(),
+        FontId::proportional(12.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 144),
+        260.0,
+    );
+    let desc_w = desc_g.size().x;
+    painter.galley(
+        pos2(c.x - desc_w / 2.0, big.bottom() + 40.0),
+        desc_g,
+        Color32::WHITE,
+    );
+    let tg = Rect::from_center_size(pos2(c.x, big.bottom() + 100.0), vec2(44.0, 26.0));
+    if crate::extensions_page::toggle(ui, tg, &format!("lumox_ext_tg_{key}"), on).clicked() {
+        let v = ext_enabled(settings, key);
+        *v = !*v;
+    }
+    let s = Rect::from_center_size(pos2(c.x, big.bottom() + 148.0), vec2(110.0, 32.0));
+    let resp = ui.interact(s, Id::new("lumox_ext_settings"), Sense::click());
+    painter.rect_filled(
+        s,
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 26 } else { 13 }),
+    );
+    painter.rect_stroke(
+        s,
+        CornerRadius::same(16),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        s.center(),
+        Align2::CENTER_CENTER,
+        "Settings",
+        FontId::proportional(12.5),
+        Color32::from_rgb(228, 228, 231),
+    );
+    if resp.clicked() {
+        commands.push(Command::OpenSettings("Built-in extensions"));
+    }
+    unpinned
 }
 
-pub(crate) fn note(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(12.0)
-            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+fn pin_manager(ui: &mut egui::Ui, settings: &mut Settings) {
+    let count = settings.pinned_ext.len();
+    header(ui, "Pin extensions", &format!("{count} pinned"));
+    panel_card(ui, None, 6.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for (key, name, letter, color, _) in EXTENSIONS {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+            let painter = ui.painter();
+            let tile =
+                Rect::from_center_size(pos2(r.left() + 26.0, r.center().y), Vec2::splat(28.0));
+            painter.rect_filled(tile, CornerRadius::same(9), color);
+            painter.text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::new(12.0, semibold()),
+                Color32::BLACK,
+            );
+            painter.text(
+                pos2(tile.right() + 12.0, r.center().y - 8.0),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.5),
+                Color32::from_rgb(244, 244, 245),
+            );
+            painter.text(
+                pos2(tile.right() + 12.0, r.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                "Built in",
+                FontId::proportional(11.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+            );
+            let pinned = settings.pinned_ext.iter().any(|p| p == key);
+            let tg = Rect::from_min_size(
+                pos2(r.right() - 12.0 - 44.0, r.center().y - 13.0),
+                vec2(44.0, 26.0),
+            );
+            if crate::extensions_page::toggle(ui, tg, &format!("lumox_pin_{key}"), pinned).clicked()
+            {
+                if pinned {
+                    settings.pinned_ext.retain(|p| p != key);
+                } else {
+                    settings.pinned_ext.push(key.to_string());
+                }
+            }
+        }
+    });
+    footnote(ui, "Built-ins can be pinned now; store extensions join them once Servo supports WebExtensions.");
+}
+
+// ── Building blocks ──────────────────────────────────────────────────────────
+
+/// Panel title (20 px SemiBold) with a small mono label on the right.
+fn header(ui: &mut egui::Ui, title: &str, label: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(
+        r.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(20.0, semibold()),
+        Color32::from_rgb(244, 244, 245),
+    );
+    ui.painter().text(
+        r.right_center() + vec2(0.0, 2.0),
+        Align2::RIGHT_CENTER,
+        spaced(&label.to_uppercase()),
+        FontId::monospace(11.0),
+        LABEL,
     );
 }
 
-pub(crate) fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::default()
-        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 80))
+fn spaced(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| [c, '\u{200A}'])
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+fn footnote(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(12.0)
+            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 128)),
+    );
+}
+
+/// The mockup's `.card` (radius 16, black 25 %, faint border); a coloured
+/// border and glow when `accent` is set.
+fn panel_card(
+    ui: &mut egui::Ui,
+    accent: Option<Color32>,
+    pad: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let response = egui::Frame::default()
+        .fill(Color32::from_black_alpha(64))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            accent
+                .map(|c| with_alpha(c, 102))
+                .unwrap_or(Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
         ))
         .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::same(14))
+        .inner_margin(egui::Margin::symmetric(
+            if pad > 10.0 { 16 } else { pad as i8 },
+            pad as i8,
+        ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
-        });
-}
-
-/// A glowing on/off switch with a title and a one-line description.
-pub(crate) fn neon_switch(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width() - 56.0);
-            ui.label(
-                RichText::new(title)
-                    .size(14.5)
-                    .family(crate::ui::semibold())
-                    .color(TEXT),
-            );
-            ui.label(RichText::new(sub).size(12.0).color(TEXT_DIM));
-        });
-        let (rect, response) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());
-        if response.clicked() {
-            *on = !*on;
-        }
-        let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.3);
-        let painter = ui.painter();
-        let enabled = ui.is_enabled();
-        let track = if *on && enabled {
-            Color32::from_rgb(124, 92, 246)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 40)
-        };
-        if *on && enabled {
-            painter.rect_filled(
-                rect.expand(3.0),
-                CornerRadius::same(16),
-                with_alpha(Color32::from_rgb(139, 92, 246), 50),
-            );
-        }
-        painter.rect_filled(rect, CornerRadius::same(13), track);
-        let x = rect.left() + 13.0 + back_out(t) * 18.0;
-        painter.circle_filled(pos2(x, rect.center().y), 10.0, Color32::WHITE);
-    });
-}
-
-pub(crate) fn neon_check(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
-    let response = ui
-        .horizontal(|ui| {
-            let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-            crate::ui::draw_checkbox(ui.ctx(), ui.painter(), rect, response.id, *on);
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(14.0).color(TEXT));
-                ui.label(RichText::new(sub).size(12.0).color(TEXT_DIM));
-            });
-            response
         })
-        .inner;
-    if response.clicked() {
-        *on = !*on;
+        .response;
+    if let Some(c) = accent {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 24,
+            spread: 0,
+            color: with_alpha(c, 34),
+        };
+        ui.painter().add(g.as_shape(response.rect, 16u8));
     }
 }
 
-/// A pill button with a travelling beam around it.
-pub(crate) fn neon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+/// A 48 px pill with the travelling beam (the Cleaner's button).
+fn beam_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 46.0),
+        vec2(ui.available_width(), 48.0),
         if enabled {
             Sense::click()
         } else {
@@ -746,85 +1457,168 @@ pub(crate) fn neon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui
     );
     let painter = ui.painter();
     let time = ui.input(|i| i.time) as f32;
-    painter.rect_filled(rect, CornerRadius::same(23), Color32::from_rgb(10, 10, 13));
-    if enabled {
-        draw_beam(
-            painter,
-            rect,
-            23.0,
-            time,
-            if response.hovered() { 2.2 } else { 1.0 },
-        );
-    }
-    let color = if enabled { TEXT } else { TEXT_DIM };
+    painter.rect_filled(rect, CornerRadius::same(24), Color32::from_rgb(10, 10, 13));
+    draw_beam(
+        painter,
+        rect,
+        24.0,
+        time,
+        if response.hovered() && enabled {
+            2.2
+        } else {
+            1.0
+        },
+    );
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(14.5),
-        color,
+        FontId::new(14.5, semibold()),
+        if enabled { Color32::WHITE } else { DIM },
     );
     response
 }
 
-pub(crate) fn meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+fn pill_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let painter = ui.painter();
     painter.rect_filled(
         rect,
-        CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        CornerRadius::same(18),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if response.hovered() { 26 } else { 13 }),
     );
-    let fill = Rect::from_min_size(
-        rect.min,
-        vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(18),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        StrokeKind::Inside,
     );
-    painter.rect_filled(
-        fill.expand(2.0),
-        CornerRadius::same(5),
-        with_alpha(color, 40),
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        Color32::from_rgb(228, 228, 231),
     );
-    painter.rect_filled(fill, CornerRadius::same(3), color);
+    response.clicked()
 }
 
-/// Dark translucent "glass" body with a soft top highlight.
-fn glass(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
-    let a = |v: f32| (v * opacity.clamp(0.0, 1.0)) as u8;
+/// The mockup's `.glass`: dark translucent body with a diagonal sheen, a
+/// bright top edge, a hairline border and a deep shadow.
+fn glass(painter: &egui::Painter, rect: Rect, radius: f32, border: Color32) {
     let corner = CornerRadius::same(radius as u8);
-    // Soft drop shadow so the panel floats above the page.
     let shadow = egui::epaint::Shadow {
-        offset: [0, 10],
-        blur: 40,
+        offset: [0, 24],
+        blur: 70,
         spread: 0,
-        color: Color32::from_black_alpha(a(160.0)),
+        color: Color32::from_black_alpha(176),
     };
     painter.add(shadow.as_shape(rect, corner));
-    // Nearly opaque dark glass, so the page doesn't show through sharply.
     painter.rect_filled(
         rect,
         corner,
-        Color32::from_rgba_unmultiplied(12, 11, 20, a(246.0)),
+        Color32::from_rgba_unmultiplied(11, 10, 18, crate::ui::glass_alpha().max(214)),
     );
-    // Thin light catch along the top edge, and a faint rim.
+    crate::ui::gradient_rect(
+        painter,
+        rect,
+        radius,
+        160.0,
+        &[
+            Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 4),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        ],
+    );
     painter.line_segment(
         [
             pos2(rect.left() + radius, rect.top() + 1.0),
             pos2(rect.right() - radius, rect.top() + 1.0),
         ],
-        Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, a(55.0)),
-        ),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 68)),
     );
-    painter.rect_stroke(
-        rect,
-        corner,
-        Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, a(34.0)),
-        ),
-        StrokeKind::Inside,
+    if border.a() > 0 {
+        painter.rect_stroke(
+            rect,
+            corner,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn divider(painter: &egui::Painter, cx: f32, y: &mut f32) {
+    *y += 6.0 - GAP + 4.0;
+    painter.line_segment(
+        [pos2(cx - 15.0, *y), pos2(cx + 15.0, *y)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 31)),
     );
+    *y += 6.0 + GAP;
+}
+
+fn dashed_rect(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    // Sample the rounded outline and draw every other short segment.
+    let n = 40;
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|k| rounded_point(rect, radius, k as f32 / n as f32))
+        .collect();
+    for k in (0..n).step_by(2) {
+        painter.line_segment([pts[k], pts[k + 1]], Stroke::new(1.0_f32, color));
+    }
+}
+
+fn rounded_point(rect: Rect, r: f32, s: f32) -> Pos2 {
+    let w = rect.width() - 2.0 * r;
+    let h = rect.height() - 2.0 * r;
+    let arc = PI * r / 2.0;
+    let total = 2.0 * (w + h) + 4.0 * arc;
+    let mut d = s.rem_euclid(1.0) * total;
+    let corner = |c: Pos2, a0: f32, d: f32| {
+        let a = a0 + d / r;
+        pos2(c.x + r * a.cos(), c.y + r * a.sin())
+    };
+    let segs: [(f32, &dyn Fn(f32) -> Pos2); 8] = [
+        (w, &|d: f32| pos2(rect.left() + r + d, rect.top())),
+        (arc, &|d: f32| {
+            corner(pos2(rect.right() - r, rect.top() + r), -PI / 2.0, d)
+        }),
+        (h, &|d: f32| pos2(rect.right(), rect.top() + r + d)),
+        (arc, &|d: f32| {
+            corner(pos2(rect.right() - r, rect.bottom() - r), 0.0, d)
+        }),
+        (w, &|d: f32| pos2(rect.right() - r - d, rect.bottom())),
+        (arc, &|d: f32| {
+            corner(pos2(rect.left() + r, rect.bottom() - r), PI / 2.0, d)
+        }),
+        (h, &|d: f32| pos2(rect.left(), rect.bottom() - r - d)),
+        (arc, &|d: f32| {
+            corner(pos2(rect.left() + r, rect.top() + r), PI, d)
+        }),
+    ];
+    for (len, f) in segs {
+        if d <= len {
+            return f(d);
+        }
+        d -= len;
+    }
+    pos2(rect.left() + r, rect.top())
+}
+
+/// .ico:hover — scale 1.1 with a springy cubic-bezier(.3,1.6,.4,1).
+fn hover_grow(ui: &egui::Ui, id: Id, hovered: bool) -> f32 {
+    let t =
+        ui.ctx()
+            .animate_bool_with_time(id.with("grow"), hovered, 0.5 * motion_scale().max(0.01));
+    1.0 + 0.1 * back_out(t)
+}
+
+/// cubic-bezier(.34,1.35,.5,1)-like spring: overshoots a little, then settles.
+fn spring(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.1;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
 /// Overshooting ease for the springy "liquid" feel.
@@ -835,115 +1629,193 @@ pub(crate) fn back_out(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
-// ── Icons (vector, so they glow cleanly) ─────────────────────────────────────
+// ── Icons: the mockup's 24-unit SVG paths, drawn at `size` px ────────────────
 
-fn draw_icon(painter: &egui::Painter, panel: Panel, c: Pos2, r: f32, stroke: Stroke) {
+fn grid(c: Pos2, size: f32) -> impl Fn(f32, f32) -> Pos2 {
+    let k = size / 24.0;
+    move |x, y| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k)
+}
+
+fn arc_pts(
+    p: &impl Fn(f32, f32) -> Pos2,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    a0: f32,
+    a1: f32,
+    n: usize,
+) -> Vec<Pos2> {
+    (0..=n)
+        .map(|i| {
+            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
+            p(cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+fn panel_icon(painter: &egui::Painter, panel: Panel, c: Pos2, size: f32, s: Stroke) {
+    let p = grid(c, size);
     match panel {
         Panel::Control => {
-            // Gauge: a 240° arc with a needle.
-            let arc: Vec<Pos2> = (0..=24)
-                .map(|k| {
-                    let a = TAU * (0.375 + 0.75 * k as f32 / 24.0) / 1.0 * 1.0;
-                    pos2(c.x + r * a.cos(), c.y + r * a.sin())
-                })
-                .collect();
-            painter.add(Shape::line(arc, stroke));
-            painter.line_segment([c, pos2(c.x + r * 0.55, c.y - r * 0.55)], stroke);
-            painter.circle_filled(c, stroke.width * 0.9, stroke.color);
-        }
-        Panel::Cleaner => {
-            // Four-pointed sparkle plus a small one.
-            let star = |cx: f32, cy: f32, s: f32| -> Vec<Pos2> {
-                (0..8)
-                    .map(|k| {
-                        let a = TAU * k as f32 / 8.0 - TAU / 4.0;
-                        let rr = if k % 2 == 0 { s } else { s * 0.32 };
-                        pos2(cx + rr * a.cos(), cy + rr * a.sin())
-                    })
-                    .collect()
-            };
-            painter.add(Shape::closed_line(star(c.x - 2.0, c.y + 1.0, r), stroke));
-            painter.add(Shape::closed_line(
-                star(c.x + r * 0.75, c.y - r * 0.7, r * 0.42),
-                stroke,
+            // M12 14l4-4  M4 18a8 8 0 1 1 16 0
+            painter.line_segment([p(12.0, 14.0), p(16.0, 10.0)], s);
+            painter.add(Shape::line(
+                arc_pts(&p, 12.0, 18.0, 8.0, 180.0, 360.0, 24),
+                s,
             ));
         }
-        Panel::Freezer => {
-            // Snowflake: three crossing lines with little branches.
-            for k in 0..3 {
-                let a = TAU * k as f32 / 6.0 + TAU / 4.0;
-                let d = vec2(a.cos(), a.sin()) * r;
-                painter.line_segment([c - d, c + d], stroke);
-                for end in [c + d * 0.72, c - d * 0.72] {
-                    let n = vec2(-d.y, d.x).normalized() * r * 0.28;
-                    let back = (end - c).normalized() * r * 0.25;
-                    painter.line_segment([end, end + back + n], stroke);
-                    painter.line_segment([end, end + back - n], stroke);
-                }
-            }
+        Panel::Cleaner => {
+            let star = |cx: f32, cy: f32, r: f32, w: f32| {
+                vec![
+                    p(cx, cy - r),
+                    p(cx + w, cy - w),
+                    p(cx + r, cy),
+                    p(cx + w, cy + w),
+                    p(cx, cy + r),
+                    p(cx - w, cy + w),
+                    p(cx - r, cy),
+                    p(cx - w, cy - w),
+                ]
+            };
+            painter.add(Shape::closed_line(star(12.0, 9.0, 6.0, 1.8), s));
+            painter.add(Shape::closed_line(star(18.0, 18.0, 3.0, 0.9), s));
         }
-        Panel::Shields => {
-            // Shield outline with a check.
-            let pts = vec![
-                pos2(c.x, c.y - r),
-                pos2(c.x + r * 0.85, c.y - r * 0.62),
-                pos2(c.x + r * 0.78, c.y + r * 0.15),
-                pos2(c.x, c.y + r),
-                pos2(c.x - r * 0.78, c.y + r * 0.15),
-                pos2(c.x - r * 0.85, c.y - r * 0.62),
-            ];
-            painter.add(Shape::closed_line(pts, stroke));
+        Panel::Freezer => {
+            painter.line_segment([p(12.0, 2.0), p(12.0, 22.0)], s);
+            painter.line_segment([p(4.0, 6.0), p(20.0, 18.0)], s);
+            painter.line_segment([p(20.0, 6.0), p(4.0, 18.0)], s);
+            painter.line(vec![p(9.0, 3.0), p(12.0, 6.0), p(15.0, 3.0)], s);
+            painter.line(vec![p(9.0, 21.0), p(12.0, 18.0), p(15.0, 21.0)], s);
+        }
+        Panel::Shields => shield_glyph(painter, c, size, s),
+    }
+}
+
+fn shield_glyph(painter: &egui::Painter, c: Pos2, size: f32, s: Stroke) {
+    let p = grid(c, size);
+    let mut pts = vec![p(12.0, 3.0), p(20.0, 6.0), p(20.0, 12.0)];
+    pts.extend(crate::ui::cubic(
+        p(20.0, 12.0),
+        p(20.0, 16.5),
+        p(16.6, 20.2),
+        p(12.0, 21.0),
+        12,
+    ));
+    pts.extend(crate::ui::cubic(
+        p(12.0, 21.0),
+        p(7.4, 20.2),
+        p(4.0, 16.5),
+        p(4.0, 12.0),
+        12,
+    ));
+    pts.push(p(4.0, 6.0));
+    painter.add(Shape::closed_line(pts, s));
+}
+
+fn shortcut_icon(painter: &egui::Painter, shortcut: Shortcut, c: Pos2, size: f32, s: Stroke) {
+    let p = grid(c, size);
+    match shortcut {
+        Shortcut::Downloads => {
+            painter.line_segment([p(12.0, 4.0), p(12.0, 15.0)], s);
+            painter.line(vec![p(7.0, 10.0), p(12.0, 15.0), p(17.0, 10.0)], s);
+            painter.line_segment([p(5.0, 20.0), p(19.0, 20.0)], s);
+        }
+        Shortcut::Passwords => {
+            // Key: a ring and a toothed shaft.
+            painter.add(Shape::closed_line(
+                arc_pts(&p, 15.0, 11.0, 4.0, 0.0, 360.0, 24),
+                s,
+            ));
             painter.line(
                 vec![
-                    pos2(c.x - r * 0.35, c.y),
-                    pos2(c.x - r * 0.05, c.y + r * 0.3),
-                    pos2(c.x + r * 0.4, c.y - r * 0.25),
+                    p(11.1, 12.0),
+                    p(3.0, 12.0),
+                    p(3.0, 15.0),
+                    p(6.0, 15.0),
+                    p(6.0, 18.0),
+                    p(9.0, 18.0),
+                    p(9.0, 15.0),
+                    p(11.5, 15.0),
                 ],
-                stroke,
+                s,
             );
+            painter.circle_filled(p(16.0, 10.0), s.width.min(2.0) * 0.6, s.color);
+        }
+        Shortcut::History => {
+            // M12 7v5l3 2  M3 12a9 9 0 1 0 3-6.7  M3 4v4h4
+            painter.line(vec![p(12.0, 7.0), p(12.0, 12.0), p(15.0, 14.0)], s);
+            painter.add(Shape::line(
+                arc_pts(&p, 12.0, 12.0, 9.0, 180.0, -131.8, 36),
+                s,
+            ));
+            painter.line(vec![p(3.0, 4.0), p(3.0, 8.0), p(7.0, 8.0)], s);
+        }
+        Shortcut::Bookmarks => {
+            painter.add(Shape::closed_line(
+                vec![
+                    p(6.0, 3.0),
+                    p(18.0, 3.0),
+                    p(18.0, 21.0),
+                    p(12.0, 17.0),
+                    p(6.0, 21.0),
+                ],
+                s,
+            ));
         }
     }
 }
 
-fn draw_pin(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
-    let pts = vec![
-        pos2(c.x - 5.0, c.y - 9.0),
-        pos2(c.x + 5.0, c.y - 9.0),
-        pos2(c.x + 4.0, c.y - 1.0),
-        pos2(c.x + 8.0, c.y + 2.0),
-        pos2(c.x - 8.0, c.y + 2.0),
-        pos2(c.x - 4.0, c.y - 1.0),
-    ];
-    painter.add(Shape::closed_line(pts, stroke));
-    painter.line_segment([pos2(c.x, c.y + 2.0), pos2(c.x, c.y + 10.0)], stroke);
-}
-
-fn draw_key(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
-    // Ring on the left, blade with two teeth to the right.
-    painter.circle_stroke(pos2(c.x - 5.0, c.y), 5.0, stroke);
-    painter.line_segment([pos2(c.x, c.y), pos2(c.x + 10.0, c.y)], stroke);
-    painter.line_segment([pos2(c.x + 7.0, c.y), pos2(c.x + 7.0, c.y + 4.0)], stroke);
-    painter.line_segment([pos2(c.x + 10.0, c.y), pos2(c.x + 10.0, c.y + 4.0)], stroke);
-}
-
-fn draw_download(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
-    painter.line_segment([pos2(c.x, c.y - 8.0), pos2(c.x, c.y + 3.0)], stroke);
-    painter.line(
+fn pin_icon(painter: &egui::Painter, c: Pos2, size: f32, s: Stroke) {
+    // M9 4h6l-1 6 4 3H6l4-3z  M12 13v7
+    let p = grid(c, size);
+    painter.add(Shape::closed_line(
         vec![
-            pos2(c.x - 5.0, c.y - 2.0),
-            pos2(c.x, c.y + 3.0),
-            pos2(c.x + 5.0, c.y - 2.0),
+            p(9.0, 4.0),
+            p(15.0, 4.0),
+            p(14.0, 10.0),
+            p(18.0, 13.0),
+            p(6.0, 13.0),
+            p(10.0, 10.0),
         ],
-        stroke,
-    );
-    painter.line_segment(
-        [pos2(c.x - 7.0, c.y + 8.0), pos2(c.x + 7.0, c.y + 8.0)],
-        stroke,
-    );
+        s,
+    ));
+    painter.line_segment([p(12.0, 13.0), p(12.0, 20.0)], s);
 }
 
-fn draw_clock(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
-    painter.circle_stroke(c, 9.0, stroke);
-    painter.line_segment([c, pos2(c.x, c.y - 5.5)], stroke);
-    painter.line_segment([c, pos2(c.x + 4.0, c.y + 2.5)], stroke);
+fn limit_icon(painter: &egui::Painter, icon: LimitIcon, c: Pos2, s: Stroke) {
+    let p = grid(c, 18.0);
+    match icon {
+        LimitIcon::Ram => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 8.0), p(20.0, 16.0)),
+                CornerRadius::same(1),
+                s,
+                StrokeKind::Middle,
+            );
+            for x in [8.0, 12.0, 16.0] {
+                painter.line_segment([p(x, 8.0), p(x, 16.0)], s);
+            }
+        }
+        LimitIcon::Cpu => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(7.0, 7.0), p(17.0, 17.0)),
+                CornerRadius::same(1),
+                s,
+                StrokeKind::Middle,
+            );
+            for x in [9.0, 15.0] {
+                painter.line_segment([p(x, 3.0), p(x, 7.0)], s);
+                painter.line_segment([p(x, 17.0), p(x, 21.0)], s);
+            }
+            for y in [9.0, 15.0] {
+                painter.line_segment([p(3.0, y), p(7.0, y)], s);
+                painter.line_segment([p(17.0, y), p(21.0, y)], s);
+            }
+        }
+        LimitIcon::Net => {
+            painter.line_segment([p(12.0, 20.0), p(12.0, 8.0)], s);
+            painter.line(vec![p(7.0, 13.0), p(12.0, 8.0), p(17.0, 13.0)], s);
+            painter.line_segment([p(4.0, 4.0), p(20.0, 4.0)], s);
+        }
+    }
 }

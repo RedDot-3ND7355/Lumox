@@ -1275,6 +1275,7 @@ fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width:
                 .id(id)
                 .font(FontId::monospace(12.5))
                 .margin(egui::Margin::ZERO)
+                .vertical_align(egui::Align::Center)
                 .hint_text(crate::ui::truncate(hint, 40)),
         );
     });
