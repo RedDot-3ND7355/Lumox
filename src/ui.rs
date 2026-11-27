@@ -649,7 +649,14 @@ impl Chrome {
                             crate::ui::brand(ui);
                         }
                         // Empty strip: drag to move the window, double-click to maximize.
-                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0 + 118.0;
+                        // The window buttons sit flush right: reserve exactly their
+                        // width (plus the Private/Guest badge in those windows).
+                        let pill_w = if crate::storage::mode() != crate::storage::Mode::Normal {
+                            mode_pill_width(ui) + 6.0 + 2.0 * ui.spacing().item_spacing.x
+                        } else {
+                            0.0
+                        };
+                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0 + pill_w;
                         let free = (ui.available_width() - controls_w - 8.0).max(0.0);
                         let (_, drag) =
                             ui.allocate_exact_size(vec2(free, 38.0), Sense::click_and_drag());
@@ -1863,6 +1870,21 @@ pub fn mark_popup(ui: &egui::Ui) {
 
 /// "Private" (or "Guest") pill from the Private mockup. In a normal window it's
 /// a button that opens a private window.
+/// Width of the Private/Guest badge: 34 px icon + label + 14 px.
+fn mode_pill_width(ui: &egui::Ui) -> f32 {
+    let label = if crate::storage::mode() == crate::storage::Mode::Guest {
+        "Guest"
+    } else {
+        "Private"
+    };
+    34.0 + ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::new(12.5, semibold()), TEXT)
+        .size()
+        .x
+        + 14.0
+}
+
 fn mode_pill(ui: &mut egui::Ui, commands: &mut Vec<Command>) {
     let mode = crate::storage::mode();
     let (label, accent, fg) = match mode {
@@ -2603,17 +2625,48 @@ pub(crate) fn gradient_rect(
     let len = (rect.width() * a.sin()).abs() + (rect.height() * a.cos()).abs();
     let c = rect.center();
     let color = |p: Pos2| gradient_at(colors, ((p - c).dot(dir) / len.max(0.001)) + 0.5);
+    // Meshes aren't anti-aliased: keep the outline half a pixel inside the
+    // (anti-aliased) fill and trace every corner closely, so no hard pixels
+    // poke out at the rounded corners.
+    let outline = rounded_outline(rect.shrink(0.5), (radius - 0.5).max(0.0));
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(c, color(c));
-    const N: usize = 64;
-    for k in 0..=N {
-        let p = point_on_rounded_rect(rect, radius, k as f32 / N as f32);
-        mesh.colored_vertex(p, color(p));
-        if k > 0 {
-            mesh.add_triangle(0, k as u32, k as u32 + 1);
-        }
+    for (k, p) in outline.iter().enumerate() {
+        mesh.colored_vertex(*p, color(*p));
+        let next = (k + 1) % outline.len();
+        mesh.add_triangle(0, k as u32 + 1, next as u32 + 1);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The outline of a rounded rectangle, clockwise from the top-left corner,
+/// with each corner traced in small steps.
+pub(crate) fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let r = radius
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0)
+        .max(0.0);
+    let steps = ((r / 2.0).ceil() as usize).clamp(1, 24);
+    let centres = [
+        (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI),
+        (
+            pos2(rect.right() - r, rect.top() + r),
+            1.5 * std::f32::consts::PI,
+        ),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (
+            pos2(rect.left() + r, rect.bottom() - r),
+            0.5 * std::f32::consts::PI,
+        ),
+    ];
+    let mut out = Vec::with_capacity(4 * (steps + 1));
+    for (c, start) in centres {
+        for k in 0..=steps {
+            let a = start + (k as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+            out.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+        }
+    }
+    out
 }
 
 /// The mockups' `.cb` checkbox (20 px, radius 6). Ticked: a 135° violet→cyan

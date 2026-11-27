@@ -134,8 +134,7 @@ const PRIVATE_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>New Tab</title>
 <style>
   html,body{margin:0;height:100%;background:#050409;color:#e4e4e7;font-family:Inter,'Segoe UI Variable','Segoe UI',system-ui,sans-serif}
-  @keyframes drift{0%,100%{transform:translate(-50%,0) scale(1)}50%{transform:translate(-46%,-16px) scale(1.1)}}
-  .glow{position:fixed;left:50%;top:60px;width:700px;height:320px;border-radius:50%;background:radial-gradient(closest-side,__G1__,__G2__ 55%,#05040900);animation:drift 16s ease-in-out infinite}
+  .glow{position:fixed;left:50%;top:60px;width:700px;height:320px;border-radius:50%;background:radial-gradient(closest-side,__G1__,__G2__ 55%,#05040900);transform:translate(-50%,0)}
   main{position:relative;max-width:720px;margin:0 auto;padding:110px 24px;display:flex;flex-direction:column;gap:30px}
   .icon{width:72px;height:72px;border-radius:22px;display:grid;place-items:center;background:__A__1f;border:1px solid __A__55;box-shadow:0 0 40px __A__55}
   h1{margin:0;font-size:40px;font-weight:600;letter-spacing:-.03em;color:#fafafa}

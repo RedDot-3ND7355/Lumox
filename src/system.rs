@@ -106,6 +106,19 @@ pub fn set_cpu_cap(percent: Option<u32>) {
                 if job.is_null() {
                     return 0;
                 }
+                // Windows Lumox opens (private, guest, other profiles) are their
+                // own processes: let them leave this job, so they don't share
+                // (and fight over) this window's CPU limit.
+                let mut limits: windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+                    std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags =
+                    windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+                SetInformationJobObject(
+                    job,
+                    windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const _,
+                    std::mem::size_of_val(&limits) as u32,
+                );
                 if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
                     tracing::warn!("CPU limiter: couldn't put Lumox in a job object");
                 }
