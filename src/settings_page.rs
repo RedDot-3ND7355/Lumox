@@ -271,6 +271,22 @@ impl SettingsPage {
                             }
                         },
                     );
+                    toggle_row(
+                        ui,
+                        "Offer to save passwords",
+                        "Asks after you sign in on a site",
+                        "lumox_set_offerpw",
+                        &mut s.offer_passwords,
+                        false,
+                    );
+                    toggle_row(
+                        ui,
+                        "Fill in saved passwords",
+                        "On https sign-in pages",
+                        "lumox_set_autofill",
+                        &mut s.autofill,
+                        false,
+                    );
                     row(
                         ui,
                         "Payment methods",

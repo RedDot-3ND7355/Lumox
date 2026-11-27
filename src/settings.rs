@@ -97,6 +97,9 @@ pub struct Settings {
     pub ask_download: bool,
     /// Ask the search engine for suggestions while typing.
     pub search_suggestions: bool,
+    /// Offer to save passwords from sign-in forms, and fill them in.
+    pub offer_passwords: bool,
+    pub autofill: bool,
 }
 
 impl Default for Settings {
@@ -145,6 +148,8 @@ impl Default for Settings {
             theme: 0,
             ask_download: false,
             search_suggestions: true,
+            offer_passwords: true,
+            autofill: true,
         }
     }
 }

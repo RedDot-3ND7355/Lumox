@@ -589,7 +589,8 @@ pub fn neon_scroll<R>(
     };
     if wheel != 0.0 {
         offset -= wheel;
-        ctx.data_mut(|d| d.insert_temp(id.with("active"), ctx.input(|i| i.time)));
+        let t = ctx.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(id.with("active"), t));
         if max_prev > 0.0 {
             ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         }
@@ -619,7 +620,8 @@ pub fn neon_scroll<R>(
         let response = ui.interact(track, id.with("bar"), Sense::click_and_drag());
         if response.dragged() {
             offset += response.drag_delta().y * max / travel;
-            ctx.data_mut(|d| d.insert_temp(id.with("active"), ctx.input(|i| i.time)));
+            let t = ctx.input(|i| i.time);
+            ctx.data_mut(|d| d.insert_temp(id.with("active"), t));
         } else if response.clicked() {
             if let Some(p) = response.interact_pointer_pos() {
                 offset = ((p.y - track.top() - thumb_h / 2.0) / travel) * max;

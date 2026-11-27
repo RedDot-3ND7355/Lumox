@@ -43,7 +43,20 @@ fn ease(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
-/// The horizontal tab strip. Returns the x where the strip ended.
+/// Width of a pinned tab (icon only).
+const PIN_W: f32 = 44.0;
+
+/// A stable neon colour for a site (tab groups).
+pub fn site_color(host: &str) -> Color32 {
+    let hash = host
+        .bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    spectrum_at((hash % 1000) as f32 / 1000.0)
+}
+
+/// The horizontal tab strip: pinned tabs first (icon only), tabs shrink to
+/// fit, drag to reorder (the others spring out of the way), and neighbouring
+/// tabs from the same site are joined by a glowing group line in its colour.
 pub fn horizontal(
     ui: &mut egui::Ui,
     tabs: &[TabInfo],
@@ -54,34 +67,197 @@ pub fn horizontal(
     let ctx = ui.ctx().clone();
     let start = ui.cursor().min;
     let time = ui.input(|i| i.time) as f32;
+    let pinned_n = tabs.iter().filter(|t| t.pinned).count();
+    let normal_n = tabs.len() - pinned_n;
+    // Leave room for "+", the drag area and the window buttons.
+    let avail = (ui.available_width() - 300.0).max(200.0);
+    let normal_w = if normal_n == 0 {
+        TAB_W
+    } else {
+        ((avail - pinned_n as f32 * (PIN_W + GAP)) / normal_n as f32 - GAP).clamp(72.0, TAB_W)
+    };
+    let target_w = |t: &TabInfo| if t.pinned { PIN_W } else { normal_w };
     // Widths grow in from 0 for new tabs.
     let widths: Vec<f32> = tabs
         .iter()
-        .map(|t| spring_value(&ctx, Id::new(("lumox_tab_w", t.key)), TAB_W, 0.45, 0.0).max(0.0))
+        .map(|t| {
+            spring_value(
+                &ctx,
+                Id::new(("lumox_tab_w", t.key)),
+                target_w(t),
+                0.45,
+                0.0,
+            )
+            .max(0.0)
+        })
         .collect();
-    let mut lefts = Vec::with_capacity(tabs.len());
-    let mut x = start.x;
-    for w in &widths {
-        lefts.push(x);
-        x += w + GAP;
+
+    // Dragging: (tab key, pointer x minus the tab's left edge when grabbed).
+    let drag_id = Id::new("lumox_tab_drag");
+    let drag: Option<(u64, f32)> = ctx.data(|d| d.get_temp(drag_id));
+    let pointer_x = ctx
+        .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+        .map(|p| p.x);
+    let dragged_index = drag.and_then(|(k, _)| tabs.iter().position(|t| t.key == k));
+    // Display order: the dragged tab moves to the slot its centre is over
+    // (within its own section: pinned or not).
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    let mut drop_slot = None;
+    if let (Some(di), Some((_, grab)), Some(px)) = (dragged_index, drag, pointer_x) {
+        let centre = px - grab + widths[di] / 2.0;
+        let rest: Vec<usize> = order.iter().copied().filter(|&i| i != di).collect();
+        let mut x = start.x;
+        let mut slot = 0;
+        for (k, &i) in rest.iter().enumerate() {
+            if tabs[i].pinned != tabs[di].pinned {
+                if tabs[i].pinned {
+                    slot = k + 1;
+                }
+                x += widths[i] + GAP;
+                continue;
+            }
+            if x + widths[i] / 2.0 < centre {
+                slot = k + 1;
+            }
+            x += widths[i] + GAP;
+        }
+        // Keep pinned tabs in front of the others.
+        let first_normal = rest
+            .iter()
+            .position(|&i| !tabs[i].pinned)
+            .unwrap_or(rest.len());
+        let slot = if tabs[di].pinned {
+            slot.min(first_normal)
+        } else {
+            slot.max(first_normal)
+        };
+        order = rest;
+        order.insert(slot, di);
+        drop_slot = Some(slot);
     }
+    // Where each tab should be, then sprung there.
+    let mut slot_left = vec![0.0; tabs.len()];
+    let mut x = start.x;
+    for &i in &order {
+        slot_left[i] = x;
+        x += widths[i] + GAP;
+    }
+    let strip_w = (x - start.x - GAP).max(0.0);
+    let (strip, _) = ui.allocate_exact_size(vec2(strip_w, TAB_H), Sense::hover());
+    let lefts: Vec<f32> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if Some(i) == dragged_index {
+                let (_, grab) = drag.unwrap_or_default();
+                pointer_x
+                    .map(|px| px - grab)
+                    .unwrap_or(slot_left[i])
+                    .clamp(start.x - 20.0, strip.right() - widths[i] + 20.0)
+            } else {
+                spring_value(
+                    &ctx,
+                    Id::new(("lumox_tab_x", t.key)),
+                    slot_left[i],
+                    0.45,
+                    slot_left[i],
+                )
+            }
+        })
+        .collect();
+    if let Some(di) = dragged_index {
+        // Keep the dragged tab's spring where it is, so it settles from there.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(("lumox_tab_x", tabs[di].key)),
+                (lefts[di], lefts[di], 0.0_f64),
+            )
+        });
+    }
+
+    let painter = ui.painter().clone();
+    // Same-site groups: a glowing line under neighbouring tabs from one site.
+    let mut k = 0;
+    while k < order.len() {
+        let i = order[k];
+        let host = tabs[i].host.clone().filter(|_| !tabs[i].pinned);
+        let mut end = k;
+        if let Some(h) = &host {
+            while end + 1 < order.len()
+                && !tabs[order[end + 1]].pinned
+                && tabs[order[end + 1]].host.as_deref() == Some(h.as_str())
+            {
+                end += 1;
+            }
+        }
+        if let (Some(h), true) = (&host, end > k) {
+            let left = (k..=end).map(|j| lefts[order[j]]).fold(f32::MAX, f32::min);
+            let right = (k..=end)
+                .map(|j| lefts[order[j]] + widths[order[j]])
+                .fold(f32::MIN, f32::max);
+            let c = site_color(h);
+            let band = Rect::from_min_max(pos2(left, start.y), pos2(right, start.y + TAB_H));
+            painter.rect_filled(band, CornerRadius::same(14), crate::ui::with_alpha(c, 14));
+            let line = Rect::from_min_max(
+                pos2(left + 10.0, start.y + TAB_H + 1.0),
+                pos2(right - 10.0, start.y + TAB_H + 3.5),
+            );
+            let breathe = 0.75 + 0.25 * (time * 1.7).sin().abs();
+            let glow = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 10,
+                spread: 0,
+                color: crate::ui::with_alpha(c, (130.0 * breathe) as u8),
+            };
+            painter.add(glow.as_shape(line, 2u8));
+            painter.rect_filled(line, CornerRadius::same(2), c);
+        }
+        k = end + 1;
+    }
+
     // The sliding indicator under the active tab.
     if let (Some(&l), Some(&w)) = (lefts.get(active), widths.get(active)) {
-        let ix = spring_value(&ctx, Id::new("lumox_tab_indicator_x"), l, 0.6, l);
+        let ix = if dragged_index == Some(active) {
+            l
+        } else {
+            spring_value(&ctx, Id::new("lumox_tab_indicator_x"), l, 0.6, l)
+        };
         let iw = spring_value(&ctx, Id::new("lumox_tab_indicator_w"), w, 0.6, w);
         let r = Rect::from_min_size(pos2(ix, start.y), vec2(iw.max(0.0), TAB_H));
-        let painter = ui.painter();
         painter.rect_filled(r, CornerRadius::same(13), INDICATOR);
-        draw_beam(painter, r, 13.0, time, 1.0);
+        draw_beam(&painter, r, 13.0, time, 1.0);
     }
-    for (index, tab) in tabs.iter().enumerate() {
-        let (rect, response) = ui.allocate_exact_size(vec2(widths[index], TAB_H), Sense::click());
-        if rect.width() < 40.0 {
+    // Draw the dragged tab last, on top, lifted with a glow.
+    let mut draw_order: Vec<usize> = (0..tabs.len()).collect();
+    if let Some(di) = dragged_index {
+        draw_order.retain(|&i| i != di);
+        draw_order.push(di);
+    }
+    for index in draw_order {
+        let tab = &tabs[index];
+        let rect = Rect::from_min_size(pos2(lefts[index], start.y), vec2(widths[index], TAB_H));
+        if rect.width() < 24.0 {
             continue;
         }
+        let response = ui.interact(
+            rect,
+            Id::new(("lumox_tab", tab.key)),
+            Sense::click_and_drag(),
+        );
         let active_tab = index == active;
-        if response.hovered() && !active_tab {
-            ui.painter().rect_filled(
+        let lifted = dragged_index == Some(index);
+        if lifted {
+            let g = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(139, 92, 246, 90),
+            };
+            painter.add(g.as_shape(rect, 13u8));
+            painter.rect_filled(rect, CornerRadius::same(13), Color32::from_rgb(22, 18, 40));
+            draw_beam(&painter, rect, 13.0, time, 2.0);
+        } else if response.hovered() && !active_tab {
+            painter.rect_filled(
                 rect,
                 CornerRadius::same(13),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 10),
@@ -89,18 +265,45 @@ pub fn horizontal(
         }
         let favicon = favicons.get(&tab.key).map(|t| t.id());
         tab_body(
-            ui, rect, index, tab, active_tab, favicon, time, commands, true,
+            ui,
+            rect,
+            index,
+            tab,
+            active_tab,
+            favicon,
+            time,
+            commands,
+            !tab.pinned && rect.width() > 110.0,
         );
+        if response.drag_started() {
+            if let Some(px) = pointer_x {
+                ctx.data_mut(|d| d.insert_temp(drag_id, (tab.key, px - rect.left())));
+            }
+        }
+        if response.dragged() {
+            ctx.request_repaint();
+        }
+        if response.drag_stopped() {
+            ctx.data_mut(|d| d.remove::<(u64, f32)>(drag_id));
+            if let (Some(slot), Some(di)) = (drop_slot, dragged_index) {
+                if slot != di {
+                    commands.push(Command::MoveTab(di, slot));
+                }
+            }
+        }
         if response.clicked() {
             commands.push(Command::ActivateTab(index));
         }
         if response.middle_clicked() {
             commands.push(Command::CloseTab(index));
         }
-        if response.hovered() {
+        if response.hovered() && !lifted {
             tab_tooltip(ui.ctx(), rect, tab, false);
         }
-        response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
+        response.context_menu(|ui| {
+            tab_menu(ui, index, tabs.len(), tab, tabs, commands);
+            crate::ui::mark_popup(ui);
+        });
     }
 }
 
@@ -257,7 +460,10 @@ pub fn vertical(
             if response.hovered() {
                 tab_tooltip(ui.ctx(), rect, tab, true);
             }
-            response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
+            response.context_menu(|ui| {
+                tab_menu(ui, index, tabs.len(), tab, tabs, commands);
+                crate::ui::mark_popup(ui);
+            });
         }
     });
     let (r, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
@@ -294,6 +500,18 @@ fn tab_body(
     show_close: bool,
 ) {
     let painter = ui.painter().clone();
+    if rect.width() < 60.0 {
+        let tile = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+        tab_icon(&painter, tile, tab, favicon, time);
+        if tab.frozen {
+            painter.circle_filled(
+                pos2(tile.right() + 1.0, tile.top() + 1.0),
+                3.5,
+                Color32::from_rgb(125, 211, 252),
+            );
+        }
+        return;
+    }
     let tile = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(18.0));
     tab_icon(&painter, tile, tab, favicon, time);
     let title_color = if active { TEXT } else { TEXT_DIM };
@@ -412,6 +630,7 @@ fn tab_menu(
     index: usize,
     count: usize,
     tab: &TabInfo,
+    all: &[TabInfo],
     commands: &mut Vec<Command>,
 ) {
     ui.set_min_width(240.0);
@@ -430,6 +649,25 @@ fn tab_menu(
     );
     separator(ui);
     item(ui, "Reload", "Ctrl R", true, Command::ReloadTab(index));
+    item(
+        ui,
+        if tab.pinned { "Unpin" } else { "Pin" },
+        "",
+        true,
+        Command::TogglePin(index),
+    );
+    let same_site = tab
+        .host
+        .as_ref()
+        .map(|h| all.iter().filter(|t| t.host.as_ref() == Some(h)).count())
+        .unwrap_or(0);
+    item(
+        ui,
+        "Group tabs from this site",
+        "",
+        same_site > 1,
+        Command::GroupSite(index),
+    );
     item(ui, "Duplicate", "", true, Command::DuplicateTab(index));
     item(
         ui,
@@ -444,6 +682,13 @@ fn tab_menu(
         item(ui, "Freeze tab", "", true, Command::FreezeTab(index));
     }
     separator(ui);
+    item(
+        ui,
+        "Reopen closed tab",
+        "Ctrl ⇧ T",
+        true,
+        Command::ReopenClosed,
+    );
     item(ui, "Close", "Ctrl W", true, Command::CloseTab(index));
     item(
         ui,

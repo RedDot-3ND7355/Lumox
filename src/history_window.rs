@@ -32,6 +32,8 @@ pub struct HistoryWindow {
     search: String,
     /// Selected visits, by (time, url), so selections survive list changes.
     selected: HashSet<(u64, String)>,
+    /// "By group": visits grouped by site instead of by day.
+    by_site: bool,
 }
 
 impl HistoryWindow {
@@ -201,7 +203,7 @@ impl HistoryWindow {
     fn pills(&mut self, ui: &mut egui::Ui) -> bool {
         const PILLS: [(&str, bool); 4] = [
             ("List", true),
-            ("By group", false),
+            ("By group", true),
             ("Tabs from other devices", false),
             ("Clear browsing data", true),
         ];
@@ -244,7 +246,8 @@ impl HistoryWindow {
             } else {
                 response.on_hover_text("Coming soon")
             };
-            let color = if i == 0 {
+            let chosen = (i == 0 && !self.by_site) || (i == 1 && self.by_site);
+            let color = if chosen {
                 painter.rect_filled(
                     pill,
                     CornerRadius::same(18),
@@ -272,6 +275,9 @@ impl HistoryWindow {
             );
             if i == 3 && response.clicked() {
                 clear = true;
+            }
+            if i < 2 && response.clicked() {
+                self.by_site = i == 1;
             }
         }
         clear
@@ -443,13 +449,40 @@ impl HistoryWindow {
             return;
         }
 
-        // Split into days.
+        // Split into days, or (By group) into sites, busiest first.
         let mut groups: Vec<(i64, String, Vec<usize>)> = Vec::new();
-        for i in visible {
-            let t = local_time(history.visits()[i].time);
-            match groups.last_mut() {
-                Some((day, _, rows)) if *day == t.day => rows.push(i),
-                _ => groups.push((t.day, day_label(&t, today), vec![i])),
+        if self.by_site {
+            let mut sites: Vec<(String, Vec<usize>)> = Vec::new();
+            for i in visible {
+                let url = &history.visits()[i].url;
+                let host = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| {
+                        u.host_str()
+                            .map(|h| h.trim_start_matches("www.").to_string())
+                    })
+                    .unwrap_or_else(|| url.clone());
+                match sites.iter_mut().find(|(h, _)| *h == host) {
+                    Some((_, rows)) => rows.push(i),
+                    None => sites.push((host, vec![i])),
+                }
+            }
+            sites.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            for (k, (host, rows)) in sites.into_iter().enumerate() {
+                let label = format!(
+                    "{host} · {} visit{}",
+                    rows.len(),
+                    if rows.len() == 1 { "" } else { "s" }
+                );
+                groups.push((k as i64, label, rows));
+            }
+        } else {
+            for i in visible {
+                let t = local_time(history.visits()[i].time);
+                match groups.last_mut() {
+                    Some((day, _, rows)) if *day == t.day => rows.push(i),
+                    _ => groups.push((t.day, day_label(&t, today), vec![i])),
+                }
             }
         }
 

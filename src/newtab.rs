@@ -85,7 +85,8 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
     }
     shadows.push('0 0 ' + (focused ? 22 : 14) + 'px ' + hex('#8b5cf6', 0.45 * strength));
     rim.style.boxShadow = shadows.join(',');
-    requestAnimationFrame(frame);
+    // ~24 fps is plenty for a slow glow, and far lighter on the GPU than every vsync.
+    setTimeout(function () { requestAnimationFrame(frame); }, focused ? 33 : 45);
   }
   requestAnimationFrame(frame);
   function sync() { rim.className = (focused ? 'rim focus' : 'rim') + (q.value ? ' filled' : ''); }

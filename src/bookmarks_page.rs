@@ -178,7 +178,10 @@ impl BookmarksPage {
                     FontId::proportional(13.0),
                     MUTED,
                 );
-                for (k, source) in [Source::Chrome, Source::Edge].into_iter().enumerate() {
+                for (k, source) in [Source::Chrome, Source::Edge, Source::Firefox]
+                    .into_iter()
+                    .enumerate()
+                {
                     let row = Rect::from_min_size(
                         pos2(menu.left() + 8.0, menu.top() + 40.0 + k as f32 * 38.0),
                         vec2(menu.width() - 16.0, 34.0),

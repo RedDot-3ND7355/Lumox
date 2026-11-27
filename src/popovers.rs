@@ -35,6 +35,14 @@ pub enum Popover {
     Profile {
         adding: Option<String>,
     },
+    /// "Save password?" after a sign-in form was sent.
+    SavePassword {
+        site: String,
+        username: String,
+        password: String,
+        /// An existing login for this site and user gets the new password.
+        update: bool,
+    },
 }
 
 #[derive(Default)]
@@ -67,6 +75,7 @@ impl Popovers {
             Popover::SiteInfo(_) => 290.0,
             Popover::Bookmark { .. } => 250.0,
             Popover::Downloads => 300.0,
+            Popover::SavePassword { .. } => 214.0,
             Popover::Profile { adding } => {
                 let n = crate::storage::profiles().len() as f32;
                 200.0 + n * 46.0 + if adding.is_some() { 52.0 } else { 0.0 } + 40.0
@@ -482,6 +491,104 @@ impl Popovers {
                         }
                         if open_manager {
                             commands.push(Command::OpenPage(crate::pages::PageKind::Downloads));
+                            close = true;
+                        }
+                    }
+                    Some(Popover::SavePassword {
+                        site,
+                        username,
+                        password,
+                        update,
+                    }) => {
+                        // Key badge in a violet glow.
+                        let badge = Rect::from_min_size(inner.min, vec2(40.0, 40.0));
+                        let violet = Color32::from_rgb(139, 92, 246);
+                        let g = egui::epaint::Shadow {
+                            offset: [0, 0],
+                            blur: 18,
+                            spread: 0,
+                            color: crate::ui::with_alpha(violet, 90),
+                        };
+                        painter.add(g.as_shape(badge, 12u8));
+                        painter.rect_filled(
+                            badge,
+                            CornerRadius::same(12),
+                            crate::ui::with_alpha(violet, 40),
+                        );
+                        painter.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            "⚿",
+                            FontId::proportional(20.0),
+                            Color32::from_rgb(221, 214, 254),
+                        );
+                        painter.text(
+                            pos2(badge.right() + 14.0, badge.top() + 2.0),
+                            Align2::LEFT_TOP,
+                            if *update {
+                                "Update password?"
+                            } else {
+                                "Save password?"
+                            },
+                            FontId::new(15.0, semibold()),
+                            PAGE_TEXT,
+                        );
+                        painter.text(
+                            pos2(badge.right() + 14.0, badge.top() + 24.0),
+                            Align2::LEFT_TOP,
+                            crate::ui::truncate(site, 34),
+                            FontId::monospace(11.5),
+                            MUTED,
+                        );
+                        let row = |y: f32, label: &str, value: &str| {
+                            painter.text(
+                                pos2(inner.left(), y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::monospace(11.0),
+                                LABEL,
+                            );
+                            painter.text(
+                                pos2(inner.left() + 90.0, y),
+                                Align2::LEFT_CENTER,
+                                value,
+                                FontId::proportional(13.5),
+                                PAGE_TEXT,
+                            );
+                        };
+                        row(
+                            inner.top() + 66.0,
+                            "USERNAME",
+                            if username.is_empty() {
+                                "(none)"
+                            } else {
+                                username.as_str()
+                            },
+                        );
+                        let dots: String = "•".repeat(password.chars().count().min(16));
+                        row(inner.top() + 94.0, "PASSWORD", &dots);
+                        let y = inner.bottom() - 38.0;
+                        let save =
+                            Rect::from_min_size(pos2(inner.right() - 96.0, y), vec2(96.0, 38.0));
+                        let never =
+                            Rect::from_min_size(pos2(save.left() - 106.0, y), vec2(96.0, 38.0));
+                        if pages::white_pill(
+                            ui,
+                            save,
+                            "lumox_pw_save",
+                            if *update { "Update" } else { "Save" },
+                        )
+                        .clicked()
+                        {
+                            commands.push(Command::SavePassword(
+                                site.clone(),
+                                username.clone(),
+                                password.clone(),
+                            ));
+                            close = true;
+                        }
+                        if pages::ghost_pill(ui, never, "lumox_pw_never", "Not now", true).clicked()
+                        {
                             close = true;
                         }
                     }

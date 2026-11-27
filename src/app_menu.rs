@@ -55,7 +55,7 @@ const ITEMS: [Item; 21] = [
     Item::Zoom,
     Item::Sep,
     Item::Row("Print…", "Ctrl P", true),
-    Item::Row("Find and edit", "Ctrl F", false),
+    Item::Row("Find and edit", "Ctrl F", true),
     Item::Row("Cast, save and share", "", false),
     Item::Row("More tools", "›", true),
     Item::Sep,
@@ -239,6 +239,7 @@ impl AppMenu {
                                         commands.push(Command::NewWindow("private".into()))
                                     }
                                     "Split view" => commands.push(Command::ToggleSplit),
+                                    "Find and edit" => commands.push(Command::OpenFind),
                                     "Print…" => commands.push(Command::OpenPrint),
                                     "Help" => commands.push(Command::OpenUrl(
                                         "https://github.com/RedDot-3ND7355/Lumox".into(),

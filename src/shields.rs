@@ -101,6 +101,55 @@ impl Shields {
     }
 }
 
+/// Element hiding ("cosmetic filtering"): the CSS that hides ad slots on a page,
+/// so blocked ads don't leave empty banners behind.
+impl Shields {
+    /// Selectors for this page from the lists' `##` rules (site-specific and
+    /// generic), plus whether generic class/id hiding is allowed, plus exceptions.
+    pub fn cosmetic_for_url(
+        &self,
+        url: &str,
+    ) -> (Vec<String>, bool, std::collections::HashSet<String>) {
+        let resources = self.ads.borrow().url_cosmetic_resources(url);
+        let mut selectors: Vec<String> = resources.hide_selectors.into_iter().collect();
+        selectors.extend(BUILTIN_HIDE.iter().map(|s| s.to_string()));
+        (selectors, !resources.generichide, resources.exceptions)
+    }
+
+    /// Generic selectors matching the classes and ids present on the page.
+    pub fn cosmetic_for_classes(
+        &self,
+        classes: &[String],
+        ids: &[String],
+        exceptions: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        self.ads
+            .borrow()
+            .hidden_class_id_selectors(classes, ids, exceptions)
+    }
+}
+
+/// Common ad slots, hidden even before the lists answer.
+const BUILTIN_HIDE: [&str; 6] = [
+    "ins.adsbygoogle",
+    "[id^=\"google_ads_iframe\"]",
+    "[id^=\"div-gpt-ad\"]",
+    "iframe[src*=\"doubleclick.net\"]",
+    "iframe[src*=\"googlesyndication.com\"]",
+    "[data-ad-slot]",
+];
+
+/// One `<style>` worth of rules that hide `selectors` (in chunks, so one bad
+/// selector only voids its own chunk).
+pub fn hide_css(selectors: &[String]) -> String {
+    let mut css = String::new();
+    for chunk in selectors.chunks(40) {
+        css.push_str(&chunk.join(",\n"));
+        css.push_str("{display:none!important}\n");
+    }
+    css
+}
+
 fn build_ads(choice: &ListChoice) -> Engine {
     let mut lists: Vec<&str> = Vec::new();
     if choice.easylist {

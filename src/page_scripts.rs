@@ -5,8 +5,13 @@
 use crate::settings::Settings;
 
 /// Everything that decides which scripts are needed, to notice changes.
-pub fn signature(s: &Settings) -> (bool, u8, bool) {
-    (s.block_popups, s.popup_level, s.neon_controls)
+pub fn signature(s: &Settings) -> (bool, u8, bool, bool) {
+    (
+        s.block_popups,
+        s.popup_level,
+        s.neon_controls,
+        s.offer_passwords,
+    )
 }
 
 /// The scripts for the current settings.
@@ -18,8 +23,39 @@ pub fn scripts(s: &Settings) -> Vec<String> {
     if s.neon_controls {
         out.push(NEON_CONTROLS.to_string());
     }
+    if s.offer_passwords && crate::storage::mode() == crate::storage::Mode::Normal {
+        out.push(PASSWORD_CAPTURE.to_string());
+    }
     out
 }
+
+/// Sign-in forms: when one is sent, keep its username and password in the
+/// page and tell Lumox (the request carries nothing; Lumox reads the page).
+const PASSWORD_CAPTURE: &str = r#"(function () {
+  if (window.__lumoxPw) return;
+  window.__lumoxPw = true;
+  function grab(scope) {
+    scope = scope || document;
+    var pw = scope.querySelector ? scope.querySelector('input[type=password]') : null;
+    if (!pw || !pw.value) return;
+    var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
+    var user = '';
+    for (var i = inputs.indexOf(pw) - 1; i >= 0; i--) {
+      var t = (inputs[i].type || 'text').toLowerCase();
+      if ((t === 'text' || t === 'email' || t === 'tel') && inputs[i].value) { user = inputs[i].value; break; }
+    }
+    window.__lumoxPending = JSON.stringify({ site: location.hostname, user: user, pass: pw.value });
+    new Image().src = 'https://lumox.internal/pw?t=' + Date.now();
+  }
+  document.addEventListener('submit', function (e) { grab(e.target); }, true);
+  document.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest && e.target.closest('button, input[type=submit]');
+    if (b) grab(b.form || b.closest('form') || document);
+  }, true);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target && e.target.type === 'password') grab(e.target.form || document);
+  }, true);
+})();"#;
 
 /// Pop-up blocker. Standard: `window.open` only works within a second of a
 /// real click or key press. Strict: scripts can't open windows at all.

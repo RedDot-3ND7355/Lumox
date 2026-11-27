@@ -121,6 +121,20 @@ pub enum Command {
     CloseSplit,
     /// Split the active tab with its neighbour (or a new tab), or leave split view.
     ToggleSplit,
+    /// Move a tab from one index to another (drag to reorder).
+    MoveTab(usize, usize),
+    TogglePin(usize),
+    /// Bring every tab from this tab's site next to it.
+    GroupSite(usize),
+    /// Reopen the last closed tab (Ctrl+Shift+T).
+    ReopenClosed,
+    /// Save (or update) a login from a sign-in form: site, username, password.
+    SavePassword(String, String, String),
+    /// Find in page.
+    OpenFind,
+    /// (query, direction: 0 = new search from the top, 1 = next, -1 = previous).
+    FindNext(String, i32),
+    CloseFind,
     /// Split view: send keys and toolbar actions to the right (true) or left pane.
     FocusPane(bool),
 }
@@ -135,6 +149,7 @@ pub struct TabInfo {
     pub host: Option<String>,
     /// Key of this tab's favicon texture (see `Chrome::set_favicon`).
     pub key: u64,
+    pub pinned: bool,
 }
 
 pub struct Chrome {
@@ -183,6 +198,12 @@ pub struct Chrome {
     pub suggest: crate::suggest::Suggest,
     /// The new-tab search box sent an event: (event, text, box in page px).
     page_suggest: Vec<(String, String, Rect)>,
+    /// Find in page (Ctrl+F): open, text, the page's "3/12", where the bar is.
+    find_open: bool,
+    find_text: String,
+    find_result: String,
+    find_rect: Rect,
+    find_focus: bool,
 }
 
 /// The second pane of split view, for drawing.
@@ -262,6 +283,11 @@ impl Chrome {
             pdf: None,
             suggest: Default::default(),
             page_suggest: Vec::new(),
+            find_open: false,
+            find_text: String::new(),
+            find_result: String::new(),
+            find_rect: Rect::NOTHING,
+            find_focus: false,
         }
     }
 
@@ -269,8 +295,23 @@ impl Chrome {
         self.egui.on_window_event(window, event)
     }
 
+    /// Reload from a shortcut: give the reload button its spin.
+    pub fn kick_reload(&self) {
+        let ctx = &self.egui.egui_ctx;
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(Id::new("lumox_reload_kick"), now));
+    }
+
     pub fn has_keyboard_focus(&self) -> bool {
         self.egui.egui_ctx.memory(|m| m.focused().is_some())
+            || self.passwords.is_open()
+            || self.history_window.is_open()
+            || self.page.is_some()
+            || self.print.is_some()
+            || self.pdf.is_some()
+            || self.welcome_open
+            || self.app_menu.is_open()
+            || self.popovers.is_open()
     }
 
     pub fn surrender_focus(&self) {
@@ -296,6 +337,12 @@ impl Chrome {
             || self.page.is_some()
             || self.popovers.rect().is_some_and(|r| r.contains(p))
             || self.suggest.rect().is_some_and(|r| r.contains(p))
+            || self.find_rect.contains(p)
+            || self
+                .egui
+                .egui_ctx
+                .data(|d| d.get_temp::<Rect>(Id::new("lumox_popup_rect")))
+                .is_some_and(|r| r.expand(8.0).contains(p))
             || self.app_menu.rect().is_some_and(|r| r.contains(p))
             || (self.window_screen.is_positive() && resize_edge(self.window_screen, p).is_some())
             || self.history_window.is_open()
@@ -351,6 +398,38 @@ impl Chrome {
         if let Some(p) = &mut self.print {
             p.set_image(image);
         }
+    }
+
+    /// A sign-in form was sent: offer to save (or update) its password.
+    pub fn offer_password(
+        &mut self,
+        site: String,
+        username: String,
+        password: String,
+        update: bool,
+        time: f64,
+    ) {
+        let anchor = pos2(self.star_anchor.x - 340.0, self.star_anchor.y);
+        self.popovers.open(
+            Popover::SavePassword {
+                site,
+                username,
+                password,
+                update,
+            },
+            anchor,
+            time,
+        );
+    }
+
+    /// Ctrl+F: show the find bar (or focus it again).
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_focus = true;
+    }
+
+    pub fn set_find_result(&mut self, result: String) {
+        self.find_result = result;
     }
 
     /// An event from the new-tab page's search box (see `newtab::SUGGEST_JS`).
@@ -524,6 +603,11 @@ impl Chrome {
             pdf,
             suggest,
             page_suggest,
+            find_open,
+            find_text,
+            find_result,
+            find_rect,
+            find_focus,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -537,6 +621,9 @@ impl Chrome {
         let remote_suggest =
             settings.search_suggestions && crate::storage::mode() != crate::storage::Mode::Guest;
 
+        // Right-click menus report where they are each frame (see `mark_popup`).
+        egui.egui_ctx
+            .data_mut(|d| d.remove::<Rect>(Id::new("lumox_popup_rect")));
         egui.run(window, |ctx| {
             // ── Tab strip ────────────────────────────────────────────────────
             let strip = egui::Frame::default()
@@ -974,6 +1061,25 @@ impl Chrome {
                     );
                 }
             }
+            // Find in page.
+            *find_rect = Rect::NOTHING;
+            if *find_open {
+                if let Some(r) = find_bar(
+                    ctx,
+                    content_rect,
+                    find_text,
+                    find_result,
+                    find_focus,
+                    &mut commands,
+                ) {
+                    *find_rect = r;
+                } else {
+                    *find_open = false;
+                    find_text.clear();
+                    find_result.clear();
+                    commands.push(Command::CloseFind);
+                }
+            }
             // Typing in the new-tab search box (sent over from the page).
             for (ev, text, boxed) in page_suggest.drain(..) {
                 use crate::suggest::Source;
@@ -1225,8 +1331,8 @@ impl Chrome {
                 }
             }
 
-            // Keep the beams moving.
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            // The beams keep moving at an ambient frame rate paced by the app
+            // (see `next_ambient` in main.rs) rather than every vsync.
         });
 
         commands
@@ -1460,7 +1566,12 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
             d.get_temp::<bool>(Id::new("lumox_loading"))
                 .unwrap_or(false)
         });
-        let started = ui.data(|d| d.get_temp::<f64>(key));
+        // Ctrl+R / F5 spin it too (see `Chrome::kick_reload`).
+        let kicked = ui.data(|d| d.get_temp::<f64>(Id::new("lumox_reload_kick")));
+        let started = match (ui.data(|d| d.get_temp::<f64>(key)), kicked) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let motion = motion_scale();
         let mut energy = 0.0_f32;
         if let Some(t0) = started {
@@ -1618,6 +1729,136 @@ pub(crate) fn brand(ui: &mut egui::Ui) {
         FontId::new(14.0, semibold()),
         TEXT,
     );
+}
+
+/// The find-in-page bar: a glass capsule with a neon rim at the top right of
+/// the page. Returns None when it was closed.
+fn find_bar(
+    ctx: &egui::Context,
+    content: Rect,
+    text: &mut String,
+    result: &mut String,
+    focus: &mut bool,
+    commands: &mut Vec<Command>,
+) -> Option<Rect> {
+    let rect = Rect::from_min_size(
+        pos2(content.right() - 400.0, content.top() + 14.0),
+        vec2(380.0, 46.0),
+    );
+    let mut open = true;
+    let id = Id::new("lumox_find_field");
+    egui::Area::new(Id::new("lumox_find_bar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            let time = ui.input(|i| i.time) as f32;
+            let painter = ui.painter().clone();
+            crate::passwords::glass(&painter, r, 23.0);
+            let focused = ui.memory(|m| m.has_focus(id));
+            if focused {
+                draw_glow(&painter, r, 23.0, time);
+            }
+            draw_beam(&painter, r, 23.0, time, 1.0);
+            let field = Rect::from_min_max(
+                pos2(r.left() + 20.0, r.center().y - 10.0),
+                pos2(r.right() - 150.0, r.center().y + 10.0),
+            );
+            if text.is_empty() {
+                painter.text(
+                    field.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Find in page",
+                    FontId::proportional(14.0),
+                    Color32::from_rgb(113, 113, 122),
+                );
+            }
+            let before = text.clone();
+            let resp = crate::page_controls::bare_edit(
+                ui,
+                field,
+                "lumox_find_field",
+                text,
+                FontId::proportional(14.0),
+            );
+            if *focus {
+                resp.request_focus();
+                *focus = false;
+            }
+            if *text != before {
+                commands.push(Command::FindNext(text.clone(), 0));
+                if text.is_empty() {
+                    result.clear();
+                }
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                let back = ui.input(|i| i.modifiers.shift);
+                commands.push(Command::FindNext(text.clone(), if back { -1 } else { 1 }));
+                resp.request_focus();
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                open = false;
+            }
+            let count = if text.is_empty() {
+                String::new()
+            } else {
+                result.clone()
+            };
+            let none = count.starts_with("0/");
+            painter.text(
+                pos2(r.right() - 140.0, r.center().y),
+                Align2::LEFT_CENTER,
+                &count,
+                FontId::monospace(12.0),
+                if none {
+                    Color32::from_rgb(244, 114, 182)
+                } else {
+                    Color32::from_rgb(196, 181, 253)
+                },
+            );
+            for (k, (glyph, dir)) in [("↑", -1), ("↓", 1), ("×", 0)].into_iter().enumerate() {
+                let b = Rect::from_center_size(
+                    pos2(r.right() - 82.0 + k as f32 * 30.0, r.center().y),
+                    vec2(28.0, 28.0),
+                );
+                let br = ui.interact(b, Id::new(("lumox_find_btn", k)), Sense::click());
+                if br.hovered() {
+                    painter.circle_filled(
+                        b.center(),
+                        14.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    );
+                }
+                painter.text(
+                    b.center(),
+                    Align2::CENTER_CENTER,
+                    glyph,
+                    FontId::proportional(15.0),
+                    TEXT,
+                );
+                if br.clicked() {
+                    if dir == 0 {
+                        open = false;
+                    } else if !text.is_empty() {
+                        commands.push(Command::FindNext(text.clone(), dir));
+                    }
+                }
+            }
+        });
+    open.then_some(rect)
+}
+
+/// Call at the end of a right-click menu's contents: the menu's area then
+/// counts as chrome, so clicks on it reach egui instead of the web page.
+pub fn mark_popup(ui: &egui::Ui) {
+    let rect = ui.min_rect();
+    let id = Id::new("lumox_popup_rect");
+    let merged = ui
+        .ctx()
+        .data(|d| d.get_temp::<Rect>(id))
+        .map_or(rect, |r| r.union(rect));
+    ui.ctx().data_mut(|d| d.insert_temp(id, merged));
 }
 
 /// "Private" (or "Guest") pill from the Private mockup. In a normal window it's
@@ -2108,13 +2349,24 @@ pub(crate) fn spectrum_at(t: f32) -> Color32 {
     lerp_color(colors[i], colors[(i + 1).min(colors.len() - 1)], f)
 }
 
+/// Blend two colours, alpha included. Color32 is premultiplied, so mixing the
+/// raw channels fades correctly (a colour → transparent fades its light, rather
+/// than passing through opaque black, which drew dark fringes on rims and glass).
 pub(crate) fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+    let f = f.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    Color32::from_rgba_premultiplied(
+        l(a.r(), b.r()),
+        l(a.g(), b.g()),
+        l(a.b(), b.b()),
+        l(a.a(), b.a()),
+    )
 }
 
+/// The same colour at another opacity (works for translucent inputs too).
 pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 /// A soft, breathing halo of spectrum light around a rounded rect.

@@ -25,7 +25,7 @@ const STEPS: [(&str, &str, &str); 5] = [
 /// Import choices, in the mockup's order.
 const IMPORTS: [(&str, &str); 4] = [
     ("Chrome", "Bookmarks from your profile"),
-    ("Firefox", "Coming in a later build"),
+    ("Firefox", "Bookmarks from your profile"),
     ("Edge", "Bookmarks from your profile"),
     ("Start fresh", "Skip importing"),
 ];
@@ -230,6 +230,7 @@ impl Welcome {
                         if self.step == 1 {
                             let source = match self.import {
                                 0 => Some(Source::Chrome),
+                                1 => Some(Source::Firefox),
                                 2 => Some(Source::Edge),
                                 _ => None,
                             };
@@ -329,11 +330,11 @@ impl Welcome {
             );
             let enabled = match i {
                 0 => Source::Chrome.is_available(),
-                1 => false,
+                1 => Source::Firefox.is_available(),
                 2 => Source::Edge.is_available(),
                 _ => true,
             };
-            let desc: &str = if enabled || i == 1 {
+            let desc: &str = if enabled {
                 desc
             } else {
                 "Not found on this PC"

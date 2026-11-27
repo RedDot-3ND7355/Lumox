@@ -1060,6 +1060,7 @@ pub fn text_menu(
             set_cursor(&ctx, id, 0, text.chars().count());
             ui.close();
         }
+        crate::ui::mark_popup(ui);
     });
     choice
 }

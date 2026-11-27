@@ -152,6 +152,8 @@ struct Tab {
     key: u64,
     /// When the current page started loading (cleared when it completes).
     load_started: Option<Instant>,
+    /// Pinned tabs sit first in the strip, icon only.
+    pinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +161,19 @@ struct SplitState {
     key: u64,
     ratio: f32,
     focus_right: bool,
+}
+
+/// The site a tab is on (for grouping).
+fn tab_host(tab: &Tab) -> Option<String> {
+    tab.webview
+        .as_ref()
+        .and_then(|w| w.url())
+        .or_else(|| tab.url.clone())
+        .filter(|u| !newtab::is_new_tab(u))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_string())
+        })
 }
 
 static NEXT_TAB_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -172,6 +187,7 @@ impl Tab {
             last_active: Instant::now(),
             key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             load_started: None,
+            pinned: false,
         }
     }
 
@@ -216,6 +232,19 @@ struct Lumox {
     split_ctx: RefCell<Option<Rc<OffscreenRenderingContext>>>,
     /// Smooth scrolling goes to the right pane (split view).
     smooth_right: Cell<bool>,
+    /// When the next frame for the chrome's ambient animations (beams) is due.
+    next_ambient: Cell<Option<std::time::Instant>>,
+    /// Class/id lists pages sent back for generic element hiding: (page, JSON).
+    cosmetic_queue: Rc<RefCell<Vec<(WebView, String, String)>>>,
+    /// Recently closed tabs, newest last (Ctrl+Shift+T).
+    closed: RefCell<Vec<Url>>,
+    /// The tab list last written to session.json.
+    saved_session: RefCell<Vec<String>>,
+    /// Find in page: the answer from the page ("3/12").
+    find_result: Rc<RefCell<Option<String>>>,
+    /// Sign-in forms that were submitted: (page, JSON with site/user/pass).
+    pw_queue: Rc<RefCell<Vec<(WebView, String)>>>,
+    window_focused: Cell<bool>,
     /// The page capture for print preview, filled in by Servo.
     print_shot: Rc<RefCell<Option<servo::RgbaImage>>>,
     /// Scripts Servo injects into pages (pop-up blocker, neon controls).
@@ -351,7 +380,20 @@ impl Lumox {
         let now_empty = {
             let mut tabs = self.tabs.borrow_mut();
             if index < tabs.len() {
-                tabs.remove(index); // dropping the last handle closes the WebView
+                let tab = tabs.remove(index); // dropping the last handle closes the WebView
+                let url = tab
+                    .webview
+                    .as_ref()
+                    .and_then(|w| w.url())
+                    .or_else(|| tab.url.clone())
+                    .filter(|u| !newtab::is_new_tab(u));
+                if let Some(url) = url {
+                    let mut closed = self.closed.borrow_mut();
+                    closed.push(url);
+                    if closed.len() > 25 {
+                        closed.remove(0);
+                    }
+                }
             }
             tabs.is_empty()
         };
@@ -407,6 +449,155 @@ impl Lumox {
     }
 
     /// Show tab `index` in the right pane beside the active tab.
+    /// Element hiding: inject CSS that hides ad slots (so blocked ads don't
+    /// leave empty boxes). Site rules go in as soon as the head is parsed; once
+    /// the page is complete its classes and ids are matched against the lists.
+    fn apply_cosmetic(&self, webview: &WebView, complete: bool) {
+        if !self.settings.borrow().block_ads {
+            return;
+        }
+        let Some(url) = webview.url() else { return };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let (selectors, generic, _) = self.shields.cosmetic_for_url(url.as_str());
+        if !complete {
+            inject_css(webview, &shields::hide_css(&selectors));
+            return;
+        }
+        if !generic {
+            return;
+        }
+        let queue = self.cosmetic_queue.clone();
+        let page = webview.clone();
+        let page_url = url.to_string();
+        webview.evaluate_javascript(
+            COLLECT_CLASSES_JS,
+            move |result: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                if let Ok(servo::JSValue::String(json)) = result {
+                    queue.borrow_mut().push((page, page_url, json));
+                }
+            },
+        );
+    }
+
+    /// Sign-in forms that were sent: offer to save or update the password.
+    fn drain_passwords(&self) {
+        let items: Vec<_> = self.pw_queue.borrow_mut().drain(..).collect();
+        for (_, json) in items {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) else {
+                continue;
+            };
+            let get = |k: &str| v.get(k).and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let site = get("site").trim_start_matches("www.").to_string();
+            let (user, pass) = (get("user"), get("pass"));
+            if site.is_empty() || pass.is_empty() {
+                continue;
+            }
+            let (known, update) = {
+                let vault = self.vault.borrow();
+                let same = vault
+                    .logins()
+                    .iter()
+                    .find(|l| l.site == site && l.username == user);
+                (same.is_some_and(|l| l.password == pass), same.is_some())
+            };
+            if known {
+                continue;
+            }
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                let time = chrome.time();
+                chrome.offer_password(site, user, pass, update, time);
+            }
+            self.window.request_redraw();
+        }
+    }
+
+    /// Fill a saved login into the page's sign-in form (https only).
+    fn autofill(&self, webview: &WebView) {
+        if !self.settings.borrow().autofill {
+            return;
+        }
+        let Some(url) = webview.url() else { return };
+        if url.scheme() != "https" {
+            return;
+        }
+        let Some(host) = url
+            .host_str()
+            .map(|h| h.trim_start_matches("www.").to_string())
+        else {
+            return;
+        };
+        let login = {
+            let vault = self.vault.borrow();
+            vault
+                .logins()
+                .iter()
+                .find(|l| host == l.site || host.ends_with(&format!(".{}", l.site)))
+                .map(|l| (l.username.clone(), l.password.clone()))
+        };
+        let Some((user, pass)) = login else { return };
+        let (u, p) = (
+            serde_json::to_string(&user).unwrap_or_default(),
+            serde_json::to_string(&pass).unwrap_or_default(),
+        );
+        webview.evaluate_javascript(format!("{AUTOFILL_JS}({u},{p})"), |_| {});
+    }
+
+    /// Hide generic ad elements the pages reported (see `apply_cosmetic`).
+    fn drain_cosmetic(&self) {
+        let items: Vec<_> = self.cosmetic_queue.borrow_mut().drain(..).collect();
+        for (webview, url, json) in items {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+                continue;
+            };
+            let list = |k: &str| -> Vec<String> {
+                value
+                    .get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (_, _, exceptions) = self.shields.cosmetic_for_url(&url);
+            let selectors = self
+                .shields
+                .cosmetic_for_classes(&list("c"), &list("i"), &exceptions);
+            if !selectors.is_empty() {
+                inject_css(&webview, &shields::hide_css(&selectors));
+            }
+        }
+    }
+
+    /// Reorder: move the tab at `from` so it ends up at index `to`.
+    fn move_tab(&self, from: usize, to: usize) {
+        let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if from >= tabs.len() {
+                return;
+            }
+            let tab = tabs.remove(from);
+            let to = to.min(tabs.len());
+            tabs.insert(to, tab);
+        }
+        self.restore_active(active_key);
+    }
+
+    /// After reordering, keep the same tab active.
+    fn restore_active(&self, key: Option<u64>) {
+        if let Some(key) = key {
+            if let Some(i) = self.tabs.borrow().iter().position(|t| t.key == key) {
+                self.active.set(i);
+            }
+        }
+        self.save_session();
+        self.window.request_redraw();
+    }
+
     /// Start a download, asking where to save it first when Settings say so.
     fn begin_download(&self, url: &str) {
         let target = if self.settings.borrow().ask_download {
@@ -687,6 +878,8 @@ impl Lumox {
             .site_data_manager()
             .site_data(StorageType::all())
             .len();
+        // Keep the session file fresh, so a crash can restore the tabs.
+        self.save_session();
         let mut stats = self.stats.borrow_mut();
         stats.http_cache_entries = cache_entries;
         stats.sites_with_data = sites;
@@ -794,7 +987,11 @@ impl Lumox {
             .filter(|u| !newtab::is_new_tab(u))
             .map(|u| u.to_string())
             .collect();
+        if *self.saved_session.borrow() == urls {
+            return;
+        }
         storage::save_json("session.json", &urls);
+        *self.saved_session.borrow_mut() = urls;
     }
 
     /// Save everything before Lumox closes (and clear site data if asked to).
@@ -803,6 +1000,9 @@ impl Lumox {
             tab.refresh();
         }
         self.save_session();
+        if let Some(dir) = storage::data_dir() {
+            let _ = std::fs::remove_file(dir.join("running"));
+        }
         self.settings.borrow().save();
         self.history.borrow_mut().save_if_dirty();
         self.bookmarks.borrow_mut().save_if_dirty();
@@ -820,7 +1020,10 @@ impl Lumox {
     /// A callback other threads can use to wake the event loop.
     fn window_waker(&self) -> impl Fn() + Send + 'static {
         let waker = self.waker.clone();
-        move || waker.wake()
+        move || {
+            UI_WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+            waker.wake()
+        }
     }
 
     /// The active tab's load status for the spinner. Some pages never fire
@@ -895,6 +1098,8 @@ impl Lumox {
     /// Lay out the chrome, paint everything, then act on what the user clicked.
     fn redraw(&self) {
         self.housekeeping();
+        self.drain_cosmetic();
+        self.drain_passwords();
         self.sync_extensions(false);
         // Smooth scrolling: send this frame's share of the wheel animation.
         let step = self.smooth.borrow_mut().tick();
@@ -940,6 +1145,7 @@ impl Lumox {
                             .filter(|u| !newtab::is_new_tab(u))
                             .and_then(|u| u.host_str().map(str::to_string)),
                         key: tab.key,
+                        pinned: tab.pinned,
                     }
                 })
                 .collect()
@@ -988,6 +1194,9 @@ impl Lumox {
                 };
                 chrome.set_location(&location);
             }
+            if let Some(result) = self.find_result.borrow_mut().take() {
+                chrome.set_find_result(result);
+            }
             let commands = chrome.update(
                 &self.window,
                 &tab_infos,
@@ -1013,6 +1222,14 @@ impl Lumox {
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
                 self.window.request_redraw();
+                self.next_ambient.set(None);
+            } else if !self.window.is_minimized().unwrap_or(false) {
+                // Nothing urgent: keep the beams turning at a gentle frame rate
+                // (30 fps while focused, 8 fps in the background).
+                let fps = if self.window_focused.get() { 30.0 } else { 8.0 };
+                self.next_ambient.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs_f64(1.0 / fps),
+                ));
             }
             commands
         };
@@ -1044,6 +1261,10 @@ impl Lumox {
                 if let Some(w) = self.focused_webview() {
                     w.reload();
                 }
+                if let Ok(chrome) = self.chrome.try_borrow() {
+                    chrome.kick_reload();
+                }
+                self.window.request_redraw();
             }
             Command::Go(text) => {
                 if let Some(w) = self.focused_webview() {
@@ -1113,6 +1334,94 @@ impl Lumox {
             Command::WakeTab(index) => self.wake(index),
             Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
             Command::SplitTab(index) => self.open_split(index),
+            Command::MoveTab(from, to) => self.move_tab(from, to),
+            Command::SavePassword(site, username, password) => {
+                let mut vault = self.vault.borrow_mut();
+                let existing = vault
+                    .logins()
+                    .iter()
+                    .position(|l| l.site == site && l.username == username);
+                let login = vault::Login {
+                    site,
+                    username,
+                    password,
+                };
+                match existing {
+                    Some(i) => vault.update(i, login),
+                    None => vault.add(login),
+                }
+            }
+            Command::ReopenClosed => {
+                let url = self.closed.borrow_mut().pop();
+                if let Some(url) = url {
+                    self.open_tab(url);
+                }
+            }
+            Command::OpenFind => self.chrome.borrow_mut().open_find(),
+            Command::FindNext(query, dir) => {
+                if let Some(webview) = self.focused_webview() {
+                    let q = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".into());
+                    let result = self.find_result.clone();
+                    let waker = self.window_waker();
+                    webview.evaluate_javascript(
+                        format!("{FIND_JS}({q},{dir})"),
+                        move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                            if let Ok(servo::JSValue::String(s)) = r {
+                                *result.borrow_mut() = Some(s);
+                                waker();
+                            }
+                        },
+                    );
+                }
+            }
+            Command::CloseFind => {
+                if let Some(webview) = self.focused_webview() {
+                    webview.evaluate_javascript(format!("{FIND_JS}(\"\",0)"), |_| {});
+                }
+            }
+            Command::TogglePin(index) => {
+                let pinned = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let Some(tab) = tabs.get_mut(index) else {
+                        return;
+                    };
+                    tab.pinned = !tab.pinned;
+                    tab.pinned
+                };
+                // Pinned tabs go to the end of the pinned group; unpinned to the start of the rest.
+                let first_unpinned = self
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != index && t.pinned)
+                    .count();
+                let _ = pinned;
+                self.move_tab(index, first_unpinned);
+            }
+            Command::GroupSite(index) => {
+                let host = {
+                    let tabs = self.tabs.borrow();
+                    tabs.get(index).and_then(|t| tab_host(t))
+                };
+                let Some(host) = host else { return };
+                let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
+                {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let anchor_key = tabs[index].key;
+                    let (same, rest): (Vec<Tab>, Vec<Tab>) =
+                        std::mem::take(&mut *tabs).into_iter().partition(|t| {
+                            t.key != anchor_key && tab_host(t).as_deref() == Some(host.as_str())
+                        });
+                    let mut rest = rest;
+                    let at = rest.iter().position(|t| t.key == anchor_key).unwrap_or(0) + 1;
+                    for (k, t) in same.into_iter().enumerate() {
+                        rest.insert(at + k, t);
+                    }
+                    *tabs = rest;
+                }
+                self.restore_active(active_key);
+            }
             Command::ToggleSplit => {
                 if self.split.get().is_some() {
                     self.close_split();
@@ -1292,6 +1601,7 @@ impl Lumox {
             return false;
         };
         match c.to_lowercase().as_str() {
+            "t" if self.modifiers.get().shift_key() => self.run(Command::ReopenClosed),
             "t" => self.run(Command::NewTab),
             "w" => self.run(Command::CloseTab(self.active.get())),
             "l" => self.chrome.borrow_mut().focus_location(),
@@ -1307,6 +1617,7 @@ impl Lumox {
             }
             "n" => self.run(Command::NewWindow(String::new())),
             "p" => self.run(Command::OpenPrint),
+            "f" => self.run(Command::OpenFind),
             "s" if self.modifiers.get().shift_key() => self.run(Command::ToggleSplit),
             _ => return false,
         }
@@ -1393,6 +1704,10 @@ impl Lumox {
                 return;
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers.set(modifiers.state()),
+            WindowEvent::Focused(focused) => {
+                self.window_focused.set(*focused);
+                self.window.request_redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.window.scale_factor();
                 self.mouse_logical.set(Some((
@@ -1746,6 +2061,12 @@ impl WebViewDelegate for Lumox {
                 }
             }
         }
+        if matches!(status, LoadStatus::HeadParsed | LoadStatus::Complete) {
+            self.apply_cosmetic(&webview, matches!(status, LoadStatus::Complete));
+        }
+        if matches!(status, LoadStatus::Complete) {
+            self.autofill(&webview);
+        }
         if matches!(status, LoadStatus::Complete) && storage::mode() == storage::Mode::Normal {
             if let Some(url) = webview.url() {
                 let title = webview.page_title().unwrap_or_default();
@@ -1776,6 +2097,24 @@ impl WebViewDelegate for Lumox {
         let request = load.request();
         // The new-tab search box talking to Lumox (see newtab::SUGGEST_JS).
         if request.url.as_url().host_str() == Some("lumox.internal") {
+            // A sign-in form was sent: read the login from the page.
+            if request.url.as_url().path() == "/pw" {
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                let queue = self.pw_queue.clone();
+                let page = webview.clone();
+                webview.evaluate_javascript(
+                    "(function(){var p=window.__lumoxPending||'';window.__lumoxPending='';return p;})()",
+                    move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                        if let Ok(servo::JSValue::String(json)) = r {
+                            if !json.is_empty() {
+                                queue.borrow_mut().push((page, json));
+                            }
+                        }
+                    },
+                );
+                return;
+            }
             let from_new_tab = webview.url().is_some_and(|u| newtab::is_new_tab(&u));
             let pairs: std::collections::HashMap<String, String> =
                 request.url.as_url().query_pairs().into_owned().collect();
@@ -1917,7 +2256,10 @@ impl ApplicationHandler<WakerEvent> for App {
         let mut chrome = Chrome::new(&window, event_loop, page_context.clone());
         {
             let waker = waker.clone();
-            chrome.suggest.set_waker(move || waker.wake());
+            chrome.suggest.set_waker(move || {
+                UI_WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                waker.wake()
+            });
         }
 
         // Turn on the newer web-platform features servoshell calls "experimental":
@@ -1968,6 +2310,13 @@ impl ApplicationHandler<WakerEvent> for App {
             split: Cell::new(None),
             split_ctx: RefCell::new(None),
             smooth_right: Cell::new(false),
+            next_ambient: Cell::new(None),
+            cosmetic_queue: Rc::new(RefCell::new(Vec::new())),
+            closed: RefCell::new(Vec::new()),
+            saved_session: RefCell::new(Vec::new()),
+            find_result: Rc::new(RefCell::new(None)),
+            pw_queue: Rc::new(RefCell::new(Vec::new())),
+            window_focused: Cell::new(true),
             print_shot: Rc::new(RefCell::new(None)),
             content,
             user_scripts: RefCell::new(Vec::new()),
@@ -1997,8 +2346,18 @@ impl ApplicationHandler<WakerEvent> for App {
             let s = lumox.settings.borrow();
             (s.startup, s.startup_url.clone())
         };
+        // Lumox didn't close cleanly last time: bring the tabs back.
+        let marker = storage::data_dir().map(|d| d.join("running"));
+        let crashed =
+            storage::mode() == storage::Mode::Normal && marker.as_ref().is_some_and(|m| m.exists());
+        if let (Some(m), storage::Mode::Normal) = (&marker, storage::mode()) {
+            let _ = std::fs::write(m, b"1");
+        }
         let restored: Vec<String> = if explicit {
             Vec::new()
+        } else if crashed {
+            info!("Lumox didn't close cleanly: restoring the last session");
+            storage::load_json::<Vec<String>>("session.json").unwrap_or_default()
         } else {
             match startup {
                 1 => storage::load_json::<Vec<String>>("session.json").unwrap_or_default(),
@@ -2021,7 +2380,25 @@ impl ApplicationHandler<WakerEvent> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, _: WakerEvent) {
         if let App::Running(lumox) = self {
             lumox.servo.spin_event_loop();
-            lumox.window.request_redraw();
+            // Servo asks for frames itself; only Lumox's own threads (PDF pages,
+            // suggestions, file dialogs) need the chrome redrawn here.
+            if UI_WAKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                lumox.window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        let App::Running(lumox) = self else { return };
+        match lumox.next_ambient.get() {
+            Some(due) if std::time::Instant::now() >= due => {
+                lumox.next_ambient.set(None);
+                lumox.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -2032,6 +2409,58 @@ impl ApplicationHandler<WakerEvent> for App {
         }
     }
 }
+
+/// Fill a sign-in form: `(username, password)`, with a violet ring on the
+/// filled password field. Fields the user already typed in are left alone.
+const AUTOFILL_JS: &str = r#"(function(u,p){var pw=document.querySelector('input[type=password]');
+if(!pw||pw.value)return;var inputs=[].slice.call(document.querySelectorAll('input'));
+for(var i=inputs.indexOf(pw)-1;i>=0;i--){var t=(inputs[i].type||'text').toLowerCase();
+if(t==='text'||t==='email'||t==='tel'){if(!inputs[i].value&&u){inputs[i].value=u;inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}break;}}
+pw.value=p;pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));
+pw.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';})"#;
+
+/// Find in page: `(query, dir)` highlights every match in neon, moves the
+/// current one by `dir` (0 = first) and returns "current/total".
+const FIND_JS: &str = r#"(function(q,dir){var st=window.__lumoxFind||(window.__lumoxFind={q:null,m:[],i:-1});
+if(st.q!==q){st.m.forEach(function(m){var p=m.parentNode;if(p){p.replaceChild(document.createTextNode(m.textContent),m);p.normalize();}});
+st.m=[];st.i=-1;st.q=q;
+if(q&&document.body){var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null),nodes=[],n;
+while((n=w.nextNode())){var t=n.parentNode&&n.parentNode.nodeName;if(t==='SCRIPT'||t==='STYLE'||t==='NOSCRIPT'||t==='TEXTAREA')continue;nodes.push(n);}
+var lq=q.toLowerCase();
+nodes.forEach(function(node){var text=node.nodeValue,lt=text.toLowerCase(),idx=lt.indexOf(lq);if(idx<0)return;
+var f=document.createDocumentFragment(),last=0;
+while(idx>=0){f.appendChild(document.createTextNode(text.slice(last,idx)));var m=document.createElement('mark');m.className='__lumox_find';
+m.textContent=text.slice(idx,idx+q.length);f.appendChild(m);st.m.push(m);last=idx+q.length;idx=lt.indexOf(lq,last);}
+f.appendChild(document.createTextNode(text.slice(last)));node.parentNode.replaceChild(f,node);});}
+if(!document.getElementById('__lumox_find_css')&&document.head){var s=document.createElement('style');s.id='__lumox_find_css';
+s.textContent='mark.__lumox_find{background:#8b5cf64d;color:inherit;border-radius:3px;box-shadow:0 0 0 1px #8b5cf699}mark.__lumox_find.cur{background:#22d3ee;color:#000;box-shadow:0 0 14px #22d3ee}';
+document.head.appendChild(s);}}
+if(st.m.length){if(st.i>=0&&st.m[st.i])st.m[st.i].className='__lumox_find';
+st.i=dir===0?0:((st.i+dir)%st.m.length+st.m.length)%st.m.length;var c=st.m[st.i];c.className='__lumox_find cur';c.scrollIntoView({block:'center'});}
+return (st.m.length?st.i+1:0)+'/'+st.m.length;})"#;
+
+/// Returns the page's class names and ids, for generic element hiding.
+const COLLECT_CLASSES_JS: &str = "(function(){var c={},i={};\
+document.querySelectorAll('[class],[id]').forEach(function(e){if(e.id)i[e.id]=1;\
+if(typeof e.className==='string')e.className.split(/\\s+/).forEach(function(k){if(k)c[k]=1;});});\
+return JSON.stringify({c:Object.keys(c).slice(0,4000),i:Object.keys(i).slice(0,4000)});})()";
+
+/// Add CSS to a page in Lumox's own style element.
+fn inject_css(webview: &WebView, css: &str) {
+    if css.is_empty() {
+        return;
+    }
+    let text = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
+    let script = format!(
+        "(function(css){{var s=document.getElementById('__lumox_hide');\
+if(!s){{s=document.createElement('style');s.id='__lumox_hide';\
+(document.head||document.documentElement).appendChild(s);}}s.textContent+=css;}})({text})"
+    );
+    webview.evaluate_javascript(script, |_| {});
+}
+
+/// Set by Lumox's own background work that needs the chrome redrawn.
+static UI_WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Lets Servo's background threads wake winit's event loop.
 #[derive(Clone)]

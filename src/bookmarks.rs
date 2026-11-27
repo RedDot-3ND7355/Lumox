@@ -52,6 +52,7 @@ impl Default for Bookmarks {
 pub enum Source {
     Chrome,
     Edge,
+    Firefox,
 }
 
 impl Source {
@@ -59,6 +60,7 @@ impl Source {
         match self {
             Source::Chrome => "Chrome",
             Source::Edge => "Edge",
+            Source::Firefox => "Firefox",
         }
     }
 
@@ -71,6 +73,7 @@ impl Source {
         let user_data = match self {
             Source::Chrome => base.join("Google").join("Chrome").join("User Data"),
             Source::Edge => base.join("Microsoft").join("Edge").join("User Data"),
+            Source::Firefox => return firefox_backups(),
         };
         let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&user_data) {
@@ -259,6 +262,25 @@ impl Bookmarks {
         if paths.is_empty() {
             return Err(format!("No {} bookmarks found on this PC", source.name()));
         }
+        if source == Source::Firefox {
+            // Newest backup of each profile.
+            let mut added = 0;
+            let mut read_any = false;
+            for path in paths {
+                let Some(json) = std::fs::read(&path).ok().and_then(|b| mozlz4(&b)) else {
+                    continue;
+                };
+                let Ok(root) = serde_json::from_slice::<Value>(&json) else {
+                    continue;
+                };
+                read_any = true;
+                added += self.import_firefox(&root, None);
+            }
+            if !read_any {
+                return Err("Firefox's bookmark backups couldn't be read".into());
+            }
+            return Ok(added);
+        }
         let mut added = 0;
         let mut read_any = false;
         for path in paths {
@@ -315,6 +337,58 @@ impl Bookmarks {
         added
     }
 
+    /// Firefox's backup tree: containers with children, places with a `uri`.
+    /// The toolbar goes to the bookmarks bar, top-level folders keep their name.
+    fn import_firefox(&mut self, node: &Value, folder: Option<&str>) -> usize {
+        let mut added = 0;
+        let Some(children) = node.get("children").and_then(Value::as_array) else {
+            return 0;
+        };
+        for child in children {
+            let kind = child.get("type").and_then(Value::as_str).unwrap_or("");
+            let title = child.get("title").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "text/x-moz-place" => {
+                    let url = child.get("uri").and_then(Value::as_str).unwrap_or("");
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && !self.contains(url)
+                    {
+                        self.add(
+                            folder.unwrap_or(OTHER),
+                            url,
+                            if title.is_empty() { url } else { title },
+                        );
+                        added += 1;
+                    }
+                }
+                "text/x-moz-place-container" => {
+                    let root = child.get("root").and_then(Value::as_str).unwrap_or("");
+                    let target = match (folder, root) {
+                        (_, "toolbarFolder") => BAR.to_string(),
+                        (
+                            None,
+                            "bookmarksMenuFolder" | "unfiledBookmarksFolder" | "mobileFolder",
+                        ) => OTHER.to_string(),
+                        (None, _) | (Some(_), _) => {
+                            if folder.is_none() || folder == Some(BAR) || folder == Some(OTHER) {
+                                if title.is_empty() {
+                                    OTHER.to_string()
+                                } else {
+                                    title.to_string()
+                                }
+                            } else {
+                                folder.unwrap_or(OTHER).to_string()
+                            }
+                        }
+                    };
+                    added += self.import_firefox(child, Some(&target));
+                }
+                _ => {}
+            }
+        }
+        added
+    }
+
     fn import_url(&mut self, folder: &str, node: &Value) -> usize {
         let url = node.get("url").and_then(Value::as_str).unwrap_or_default();
         if !(url.starts_with("http://") || url.starts_with("https://")) || self.contains(url) {
@@ -336,4 +410,87 @@ fn collect_urls<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
             }
         }
     }
+}
+
+/// Firefox keeps dated bookmark backups (`bookmarkbackups/*.jsonlz4`) in each
+/// profile; the newest one of every profile, newest first.
+fn firefox_backups() -> Vec<PathBuf> {
+    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let profiles = appdata.join("Mozilla").join("Firefox").join("Profiles");
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for profile in std::fs::read_dir(profiles).into_iter().flatten().flatten() {
+        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+        for entry in std::fs::read_dir(profile.path().join("bookmarkbackups"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonlz4") {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                newest = Some((modified, path));
+            }
+        }
+        found.extend(newest);
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Mozilla's "mozLz40\0" container: magic, decompressed size, one LZ4 block.
+fn mozlz4(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[..8] != b"mozLz40\0" {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    lz4_block(&bytes[12..], size)
+}
+
+/// A plain LZ4 block decoder (literals + back-references).
+fn lz4_block(src: &[u8], size_hint: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(size_hint);
+    let mut i = 0;
+    let read_len = |i: &mut usize, mut n: usize| -> Option<usize> {
+        if n == 15 {
+            loop {
+                let b = *src.get(*i)?;
+                *i += 1;
+                n += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        Some(n)
+    };
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let lit = read_len(&mut i, (token >> 4) as usize)?;
+        out.extend_from_slice(src.get(i..i + lit)?);
+        i += lit;
+        if i >= src.len() {
+            break;
+        }
+        let offset = u16::from_le_bytes([*src.get(i)?, *src.get(i + 1)?]) as usize;
+        i += 2;
+        if offset == 0 || offset > out.len() {
+            return None;
+        }
+        let len = read_len(&mut i, (token & 15) as usize)? + 4;
+        let start = out.len() - offset;
+        for k in 0..len {
+            let b = out[start + k];
+            out.push(b);
+        }
+    }
+    Some(out)
 }
