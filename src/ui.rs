@@ -445,6 +445,15 @@ impl Chrome {
         self.sidebar.close_panel();
     }
 
+    /// A click landed in the web page: close everything that floats over it
+    /// (popovers, the ⋮ menu, suggestions, the sidebar panel).
+    pub fn close_floating(&mut self) {
+        self.sidebar.close_panel();
+        self.popovers.close();
+        self.app_menu.close();
+        self.suggest.close();
+    }
+
     pub fn wants_repaint(&self) -> bool {
         self.egui.egui_ctx.has_requested_repaint()
     }

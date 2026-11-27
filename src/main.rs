@@ -1418,7 +1418,7 @@ impl Lumox {
                             ..
                         }
                     ) {
-                        chrome.close_sidebar_panel(); // click outside closes the sidebar panel
+                        chrome.close_floating(); // a click in the page closes popovers, menus and panels
                     }
                 }
                 over_page
