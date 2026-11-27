@@ -430,6 +430,9 @@ impl Chrome {
                             *location_dirty = false;
                             commands.push(Command::Forward);
                         }
+                        let page_loading =
+                            matches!(load_status, LoadStatus::Started | LoadStatus::HeadParsed);
+                        ui.data_mut(|d| d.insert_temp(Id::new("lumox_loading"), page_loading));
                         if icon_button(ui, Icon::Reload, "Reload").clicked() {
                             *location_dirty = false;
                             commands.push(Command::Reload);
@@ -842,9 +845,60 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     };
     let stroke = Stroke::new(1.6_f32, color);
     let c = rect.center();
-    // Icons are drawn on a 24-unit grid (like the SVGs), scaled to 18 px.
+    // Reload spins: one springy turn when clicked, and keeps turning while the
+    // page loads, with a neon glow that follows the spin.
+    let mut turn = 0.0_f32;
+    if matches!(icon, Icon::Reload) && enabled {
+        let now = ui.input(|i| i.time);
+        let key = response.id.with("spin");
+        if response.clicked() {
+            ui.data_mut(|d| d.insert_temp(key, now));
+        }
+        let loading = ui.data(|d| {
+            d.get_temp::<bool>(Id::new("lumox_loading"))
+                .unwrap_or(false)
+        });
+        let started = ui.data(|d| d.get_temp::<f64>(key));
+        let motion = motion_scale();
+        let mut energy = 0.0_f32;
+        if let Some(t0) = started {
+            let p = ((now - t0) as f32 / (0.9 * motion.max(0.01))).clamp(0.0, 1.0);
+            if motion > 0.0 {
+                // Fluid: fast start, a small overshoot, then settle.
+                turn = crate::sidebar::back_out(p);
+            }
+            energy = 1.0 - p;
+            if p < 1.0 {
+                ui.ctx().request_repaint();
+            }
+        }
+        if loading && motion > 0.0 {
+            turn += ((now as f32) / 0.9 * motion).fract();
+            energy = energy.max(0.6);
+            ui.ctx().request_repaint();
+        }
+        if energy > 0.01 {
+            let glow = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 16,
+                spread: 0,
+                color: with_alpha(
+                    spectrum_at(now as f32 * 0.5),
+                    (110.0 * energy * glow_strength().min(1.0)) as u8,
+                ),
+            };
+            painter.add(glow.as_shape(rect.shrink(8.0), 10u8));
+        }
+    }
+    let (sin, cos) = (turn * TAU).sin_cos();
+    // Icons are drawn on a 24-unit grid (like the SVGs), scaled to 18 px,
+    // turned about (12, 11) (the reload circle's centre).
     let k = 18.0 / 24.0;
-    let p = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k);
+    let p = |x: f32, y: f32| {
+        let (dx, dy) = (x - 12.0, y - 11.0);
+        let (rx, ry) = (dx * cos - dy * sin, dx * sin + dy * cos);
+        pos2(c.x + rx * k, c.y + (ry - 1.0) * k)
+    };
     match icon {
         Icon::Back => {
             painter.line(vec![p(15.0, 6.0), p(9.0, 12.0), p(15.0, 18.0)], stroke);
@@ -853,15 +907,16 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
             painter.line(vec![p(9.0, 6.0), p(15.0, 12.0), p(9.0, 18.0)], stroke);
         }
         Icon::Reload => {
-            // Arc from about 30° round to 330°, with an arrow head at the top right.
-            let arc: Vec<Pos2> = (0..=28)
+            // M20 11a8 8 0 1 0-2.3 5.7 — round from the right, over the top,
+            // to the lower right — and the arrow M20 4v7h-7.
+            let pts: Vec<Pos2> = (0..=36)
                 .map(|i| {
-                    let a = (-50.0_f32).to_radians() + (i as f32 / 28.0) * 300.0_f32.to_radians();
-                    p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+                    let a = -(i as f32 / 36.0) * 315.0_f32.to_radians();
+                    p(12.0 + 8.0 * a.cos(), 11.0 + 8.0 * a.sin())
                 })
                 .collect();
-            painter.line(arc, stroke);
-            painter.line(vec![p(20.0, 4.5), p(20.0, 10.0), p(14.5, 10.0)], stroke);
+            painter.line(pts, stroke);
+            painter.line(vec![p(20.0, 4.0), p(20.0, 11.0), p(13.0, 11.0)], stroke);
         }
         Icon::Plus => {
             painter.line_segment([p(12.0, 5.0), p(12.0, 19.0)], stroke);
@@ -934,9 +989,8 @@ fn tab_pill(
     let time = ui.input(|i| i.time) as f32;
 
     if active {
-        draw_glow(&painter, rect, radius, time);
         painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE);
-        draw_beam(&painter, rect, radius, time, 1.4);
+        draw_beam(&painter, rect, radius, time, 1.0);
     } else if response.hovered() {
         painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE_HOVER);
     }
@@ -1190,9 +1244,20 @@ fn address_bar(
             outline,
         );
         out.star_clicked = r.clicked();
+    } else {
+        // Pages that can't be bookmarked (new tab, typing) still show the star, dimmed.
+        ui.interact(star_rect, Id::new("lumox_star"), Sense::hover())
+            .on_hover_text("Open a web page to bookmark it");
+        star(
+            &painter,
+            star_rect.center(),
+            8.0,
+            None,
+            Color32::from_rgb(82, 82, 91),
+        );
     }
     // The text field: exactly one line tall, centred, starting after the icon.
-    let right = if bookmarked.is_some() { 46.0 } else { 16.0 };
+    let right = 46.0;
     let inner = Rect::from_min_max(
         pos2(rect.left() + 40.0, rect.center().y - 10.0),
         pos2(rect.right() - right, rect.center().y + 10.0),
@@ -1393,44 +1458,29 @@ pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: 
 /// A streak of spectrum light travelling around the edge of a rounded rect,
 /// like a conic-gradient border: bright at the head, fading to nothing at the tail.
 pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
-    let time = time * motion_scale();
-    // Faint resting rim.
+    // The mockups' `.beam`: a faint resting rim, plus a conic gradient
+    // (transparent → cyan → violet → pink → transparent) turning once every
+    // 6 s, with a blurred copy behind it.
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius as u8),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 23)),
         StrokeKind::Inside,
     );
-    let edge = rect.shrink(0.75);
-    let head = (time * 0.14 * speed).rem_euclid(1.0);
-    // The streak covers 30% of the perimeter, drawn as many short overlapping segments.
-    const LENGTH: f32 = 0.30;
-    const SEGMENTS: usize = 90;
-    let mut previous = point_on_rounded_rect(edge, radius, (head - LENGTH).rem_euclid(1.0));
-    for k in 1..=SEGMENTS {
-        let t = k as f32 / SEGMENTS as f32; // 0 at the tail, 1 at the head
-        let s = (head - LENGTH + LENGTH * t).rem_euclid(1.0);
-        let p = point_on_rounded_rect(edge, radius, s);
-        // cyan → violet → pink along the streak, easing in from the tail.
-        let color = spectrum_at(t * 0.66);
-        let fade = t * t;
-        for (width, alpha) in [(10.0_f32, 18.0_f32), (5.0, 50.0), (2.0, 255.0)] {
-            painter.line_segment(
-                [previous, p],
-                Stroke::new(width, with_alpha(color, (alpha * fade) as u8)),
-            );
+    let colors = PALETTES[PALETTE.load(Ordering::Relaxed) as usize].1;
+    let (a, b, c) = (colors[0], colors[1], colors[2]);
+    let clear = |col: Color32| with_alpha(col, 0);
+    let at = move |f: f32| -> Color32 {
+        let deg = f * 360.0;
+        match deg {
+            d if d < 200.0 => Color32::TRANSPARENT,
+            d if d < 250.0 => lerp_color(clear(a), a, (d - 200.0) / 50.0),
+            d if d < 295.0 => lerp_color(a, b, (d - 250.0) / 45.0),
+            d if d < 330.0 => lerp_color(b, c, (d - 295.0) / 35.0),
+            d => lerp_color(c, clear(c), (d - 330.0) / 30.0),
         }
-        previous = p;
-    }
-    // A soft bloom where the head is.
-    let head_point = previous;
-    let bloom = egui::epaint::Shadow {
-        offset: [0, 0],
-        blur: 16,
-        spread: 0,
-        color: with_alpha(spectrum_at(0.66), 120),
     };
-    painter.add(bloom.as_shape(Rect::from_center_size(head_point, Vec2::splat(6.0)), 3u8));
+    conic_stroke(painter, rect, radius, time * speed, &at);
 }
 
 /// Point at fraction `s` (0..1) along the perimeter of a rounded rectangle, clockwise from the top-left.
@@ -1518,31 +1568,42 @@ pub(crate) fn conic_rim(
     colors: &[Color32],
     time: f32,
 ) {
+    conic_stroke(painter, rect, radius, time, &|f| gradient_at(colors, f));
+}
+
+/// Stroke a rounded rect's edge with a colour that depends on the angle from
+/// its centre (like CSS `conic-gradient(from <angle>, …)`), turning once every
+/// 6 s, plus a soft breathing glow of the same colours — the `::before` blur.
+fn conic_stroke(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    time: f32,
+    color_at: &dyn Fn(f32) -> Color32,
+) {
     let time = time * motion_scale();
     let spin = time / 6.0;
     let breathe = 0.6 + 0.4 * (time * TAU / 3.2).sin().abs();
-    let glow = glow_strength();
+    let glow = glow_strength() * 0.7;
     let c = rect.center();
     const N: usize = 160;
     let edge = rect.shrink(0.75);
-    let color_at = |p: Pos2| {
-        // CSS conic angles start at the top and go clockwise.
-        let a = (p.x - c.x).atan2(-(p.y - c.y)) / TAU;
-        gradient_at(colors, (a - spin).rem_euclid(1.0))
-    };
     let mut prev = point_on_rounded_rect(edge, radius, 0.0);
     for k in 1..=N {
         let p = point_on_rounded_rect(edge, radius, k as f32 / N as f32);
-        let col = color_at(pos2((prev.x + p.x) / 2.0, (prev.y + p.y) / 2.0));
-        if glow > 0.01 {
-            for (w, a) in [(22.0_f32, 10.0_f32), (12.0, 22.0), (6.0, 45.0)] {
-                painter.line_segment(
-                    [prev, p],
-                    Stroke::new(w, with_alpha(col, (a * breathe * glow).min(255.0) as u8)),
-                );
+        let mid = pos2((prev.x + p.x) / 2.0, (prev.y + p.y) / 2.0);
+        // CSS conic angles start at the top and go clockwise.
+        let a = (mid.x - c.x).atan2(-(mid.y - c.y)) / TAU;
+        let col = color_at((a - spin).rem_euclid(1.0));
+        if col.a() > 0 {
+            if glow > 0.01 {
+                for (w, alpha) in [(22.0_f32, 0.05_f32), (12.0, 0.11), (6.0, 0.22)] {
+                    let f = (alpha * breathe * glow).min(1.0);
+                    painter.line_segment([prev, p], Stroke::new(w, col.gamma_multiply(f)));
+                }
             }
+            painter.line_segment([prev, p], Stroke::new(1.5_f32, col));
         }
-        painter.line_segment([prev, p], Stroke::new(1.5_f32, col));
         prev = p;
     }
 }
