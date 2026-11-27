@@ -404,7 +404,7 @@ pub fn make_pdf(img: &image::RgbaImage, landscape: bool, colour: bool) -> Result
     let n = slices.len();
     // Objects: 1 catalog, 2 pages, then 3 per sheet (page, contents, image).
     let page_id = |k: usize| 3 + k * 3;
-    let mut obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
+    let obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
         offsets.push(out.len());
         let id = offsets.len();
         out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());

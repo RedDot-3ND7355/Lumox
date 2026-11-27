@@ -564,7 +564,7 @@ impl Popovers {
                             };
                             let tile = Rect::from_min_size(
                                 pos2(row.left() + 8.0, row.center().y - 14.0),
-                                Vec2::splat(28.0),
+                                vec2(28.0, 28.0),
                             );
                             let hash = label
                                 .bytes()

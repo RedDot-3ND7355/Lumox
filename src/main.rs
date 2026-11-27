@@ -1114,7 +1114,7 @@ impl Lumox {
                             active - 1
                         });
                     } else {
-                        self.run(Command::SplitWithUrl(newtab::new_tab_url()));
+                        self.run(Command::SplitWithUrl(newtab::new_tab_url().to_string()));
                     }
                 }
             }
