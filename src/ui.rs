@@ -99,6 +99,30 @@ pub enum Command {
     OpenSettings(&'static str),
     /// Close the password manager and any full page.
     CloseOverlays,
+    /// Remember a permission answer: site, feature, allowed.
+    RememberPermission(String, String, bool),
+    /// Download this address.
+    Download(String),
+    /// Open this address in split view beside the current tab.
+    SplitWithUrl(String),
+    /// Print preview for the current page.
+    OpenPrint,
+    NewTabAt(usize),
+    ReloadTab(usize),
+    DuplicateTab(usize),
+    SplitTab(usize),
+    CloseOthers(usize),
+    CloseRight(usize),
+    /// Open a new window: "private", "guest" or a profile name.
+    NewWindow(String),
+    /// Print a file (a PDF) with the system's PDF app.
+    PrintFile(String),
+    SplitRatio(f32),
+    CloseSplit,
+    /// Split the active tab with its neighbour (or a new tab), or leave split view.
+    ToggleSplit,
+    /// Split view: send keys and toolbar actions to the right (true) or left pane.
+    FocusPane(bool),
 }
 
 /// Snapshot of one tab for drawing.
@@ -148,6 +172,21 @@ pub struct Chrome {
     content_rect: Rect,
     /// The whole window in logical pixels, when it can be resized from its edges.
     window_screen: Rect,
+    /// A page dropdown, dialog, menu or permission prompt is showing.
+    page_control_open: bool,
+    vtab_search: String,
+    /// Left and right pane while split view is on (logical px).
+    split_rects: Option<(Rect, Rect)>,
+    print: Option<crate::print::PrintPreview>,
+    pdf: Option<crate::pdf_viewer::PdfViewer>,
+}
+
+/// The second pane of split view, for drawing.
+pub struct SplitView {
+    pub webview: WebView,
+    pub context: Rc<OffscreenRenderingContext>,
+    pub ratio: f32,
+    pub focus_right: bool,
 }
 
 impl Drop for Chrome {
@@ -212,6 +251,11 @@ impl Chrome {
             star_anchor: Pos2::ZERO,
             content_rect: Rect::NOTHING,
             window_screen: Rect::NOTHING,
+            page_control_open: false,
+            vtab_search: String::new(),
+            split_rects: None,
+            print: None,
+            pdf: None,
         }
     }
 
@@ -239,6 +283,9 @@ impl Chrome {
     pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
         let p = pos2(x, y);
         self.passwords.is_open()
+            || self.print.is_some()
+            || self.pdf.is_some()
+            || self.page_control_open
             || self.welcome_open
             || self.page.is_some()
             || self.popovers.rect().is_some_and(|r| r.contains(p))
@@ -247,6 +294,9 @@ impl Chrome {
             || self.history_window.is_open()
             || !self.content_rect.contains(p)
             || self.sidebar.covers(p)
+            || self.split_rects.is_some_and(|(l, r)| {
+                self.content_rect.contains(p) && !l.contains(p) && !r.contains(p)
+            })
     }
 
     pub fn open_passwords(&mut self) {
@@ -283,6 +333,22 @@ impl Chrome {
     pub fn open_settings_section(&mut self, section: &str) {
         self.settings_page.open_section(section);
         self.open_page(PageKind::Settings);
+    }
+
+    pub fn open_print(&mut self, title: String, url: String) {
+        self.close_overlays();
+        self.print = Some(crate::print::PrintPreview::new(title, url));
+    }
+
+    pub fn set_print_image(&mut self, image: image::RgbaImage) {
+        if let Some(p) = &mut self.print {
+            p.set_image(image);
+        }
+    }
+
+    pub fn open_pdf(&mut self, viewer: crate::pdf_viewer::PdfViewer) {
+        self.close_overlays();
+        self.pdf = Some(viewer);
     }
 
     pub fn close_overlays(&mut self) {
@@ -349,6 +415,19 @@ impl Chrome {
         (self.content_rect.min.x, self.content_rect.min.y)
     }
 
+    /// In split view: which pane is under this point (true = right) and its top-left.
+    pub fn pane_at(&self, x: f32, y: f32) -> Option<(bool, (f32, f32))> {
+        let (l, r) = self.split_rects?;
+        let p = pos2(x, y);
+        if r.contains(p) {
+            Some((true, (r.min.x, r.min.y)))
+        } else if l.contains(p) {
+            Some((false, (l.min.x, l.min.y)))
+        } else {
+            None
+        }
+    }
+
     pub fn close_sidebar_panel(&mut self) {
         self.sidebar.close_panel();
     }
@@ -380,8 +459,10 @@ impl Chrome {
         history: &mut History,
         bookmarks: &mut Bookmarks,
         downloads: &mut Downloads,
+        controls: &mut crate::page_controls::PageControls,
         page_url: Option<&str>,
         page_cursor: egui::CursorIcon,
+        split: Option<SplitView>,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -414,10 +495,16 @@ impl Chrome {
             favicons,
             profile_initial,
             window_screen,
+            page_control_open,
+            vtab_search,
+            split_rects,
+            print,
+            pdf,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
         let mut menu_anchor = None;
+        let mut profile_anchor: Option<Pos2> = None;
         let mut downloads_anchor = None;
         if !settings.welcome_done {
             *welcome_open = true;
@@ -426,28 +513,30 @@ impl Chrome {
 
         egui.run(window, |ctx| {
             // ── Tab strip ────────────────────────────────────────────────────
-            let strip = egui::Frame::default().fill(BG).inner_margin(egui::Margin {
-                left: 12,
-                right: 12,
-                top: 10,
-                bottom: 4,
-            });
+            let strip = egui::Frame::default()
+                .fill(theme_bg())
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    bottom: 4,
+                });
             Panel::top("lumox_tabs")
                 .frame(strip)
                 .show_inside(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        for (index, tab) in tabs.iter().enumerate() {
-                            let favicon = favicons.get(&tab.key).map(|t| t.id());
-                            if let Some(cmd) = tab_pill(ui, index, tab, index == active, favicon) {
-                                commands.push(cmd);
+                        if !settings.vertical_tabs {
+                            crate::tabs::horizontal(ui, tabs, active, favicons, &mut commands);
+                            if icon_button(ui, Icon::Plus, "New tab").clicked() {
+                                commands.push(Command::NewTab);
                             }
-                        }
-                        if icon_button(ui, Icon::Plus, "New tab").clicked() {
-                            commands.push(Command::NewTab);
+                        } else {
+                            ui.add_space(4.0);
+                            crate::ui::brand(ui);
                         }
                         // Empty strip: drag to move the window, double-click to maximize.
-                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0;
+                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0 + 118.0;
                         let free = (ui.available_width() - controls_w - 8.0).max(0.0);
                         let (_, drag) =
                             ui.allocate_exact_size(vec2(free, 38.0), Sense::click_and_drag());
@@ -456,6 +545,9 @@ impl Chrome {
                         } else if drag.drag_started() {
                             let _ = window.drag_window();
                         }
+                        // Private / Guest: a badge in those windows, a button in normal ones.
+                        mode_pill(ui, &mut commands);
+                        ui.add_space(6.0);
                         // Window buttons, drawn like the mockup's .ib buttons.
                         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                         if icon_button(ui, Icon::Minimize, "Minimize").clicked() {
@@ -475,13 +567,41 @@ impl Chrome {
                     });
                 });
 
+            // ── Vertical tabs (Settings › Appearance › Tab layout) ───────────
+            if settings.vertical_tabs {
+                let side = egui::Frame::default()
+                    .fill(theme_bg())
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 6,
+                        top: 6,
+                        bottom: 10,
+                    });
+                Panel::left("lumox_vtabs")
+                    .frame(side)
+                    .exact_size(264.0)
+                    .resizable(false)
+                    .show_inside(ctx, |ui| {
+                        crate::tabs::vertical(
+                            ui,
+                            tabs,
+                            active,
+                            favicons,
+                            vtab_search,
+                            &mut commands,
+                        );
+                    });
+            }
+
             // ── Toolbar ──────────────────────────────────────────────────────
-            let bar = egui::Frame::default().fill(BG).inner_margin(egui::Margin {
-                left: 12,
-                right: 12,
-                top: 6,
-                bottom: 10,
-            });
+            let bar = egui::Frame::default()
+                .fill(theme_bg())
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 10,
+                });
             let toolbar = Panel::top("lumox_toolbar")
                 .frame(bar)
                 .show_inside(ctx, |ui| {
@@ -585,7 +705,8 @@ impl Chrome {
                             Color32::WHITE,
                         );
                         if presp.clicked() {
-                            commands.push(Command::OpenPage(PageKind::Settings));
+                            profile_anchor =
+                                Some(pos2(prect.right() + 50.0, prect.bottom() + 12.0));
                         }
                         let menu = icon_button(ui, Icon::Menu, "Customize and control Lumox");
                         if menu.clicked() {
@@ -617,6 +738,13 @@ impl Chrome {
             let now = ctx.input(|i| i.time);
             if let Some(anchor) = menu_anchor {
                 app_menu.toggle(anchor, now);
+            }
+            if let Some(anchor) = profile_anchor {
+                popovers.open(
+                    Popover::Profile { adding: None },
+                    pos2(anchor.x - 340.0, anchor.y),
+                    now,
+                );
             }
             if let Some(anchor) = downloads_anchor {
                 popovers.open(Popover::Downloads, pos2(anchor.x - 340.0, anchor.y), now);
@@ -715,6 +843,51 @@ impl Chrome {
             for layer in ["lumox_rail", "lumox_panel_area"] {
                 ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
             }
+            // PDF viewer over the page, print preview over the whole window.
+            if let Some(viewer) = pdf.as_mut() {
+                if viewer.show(ctx, content_rect, &mut commands) {
+                    *pdf = None;
+                }
+            }
+            if let Some(preview) = print.as_mut() {
+                let full = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
+                if preview.show(ctx, full) {
+                    *print = None;
+                }
+            }
+
+            // Pickers, dialogs and menus the page asked for, and permission prompts.
+            for d in controls.show(ctx, content_rect, &mut commands) {
+                commands.push(Command::RememberPermission(d.site, d.feature, d.allow));
+            }
+            *page_control_open = controls.blocks_page() || !controls.permissions.is_empty();
+            // Private and guest windows wear a soft coloured rim, like the Private mockup.
+            let rim = match crate::storage::mode() {
+                crate::storage::Mode::Private => Some(Color32::from_rgb(168, 85, 247)),
+                crate::storage::Mode::Guest => Some(Color32::from_rgb(245, 158, 11)),
+                crate::storage::Mode::Normal => None,
+            };
+            if let Some(c) = rim {
+                let size = window.inner_size();
+                let ppp = ctx.pixels_per_point();
+                let screen = Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(size.width as f32 / ppp, size.height as f32 / ppp),
+                );
+                let painter = ctx.layer_painter(LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("lumox_mode_rim"),
+                ));
+                for k in 0..6 {
+                    let a = (60.0 * (1.0 - k as f32 / 6.0)) as u8;
+                    painter.rect_stroke(
+                        screen.shrink(k as f32 * 2.0),
+                        CornerRadius::same(10),
+                        Stroke::new(2.0_f32, with_alpha(c, a)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
             // Popovers hang over everything except the welcome.
             popovers.show(ctx, bookmarks, downloads, &mut commands);
             let menu_out = app_menu.show(
@@ -778,12 +951,30 @@ impl Chrome {
                 history_window.close();
                 *page = None;
                 popovers.close();
+                *pdf = None;
             }
             let scale = ctx.pixels_per_point();
-            if let Some(webview) = active_webview {
-                // Size of the page area in device pixels.
-                let wanted_width: f32 = content_rect.width() * scale;
-                let wanted_height: f32 = content_rect.height() * scale;
+            // Split view: two panes with a 14 px gap and a glass handle (the
+            // Split View mockup). The focused pane gets the travelling beam.
+            let (left_rect, right_rect) = match &split {
+                Some(sv) => {
+                    let gap = 14.0;
+                    let w = content_rect.width() - gap;
+                    let split_x = content_rect.left() + (w * sv.ratio).clamp(160.0, w - 160.0);
+                    (
+                        Rect::from_min_max(content_rect.min, pos2(split_x, content_rect.bottom())),
+                        Some(Rect::from_min_max(
+                            pos2(split_x + gap, content_rect.top()),
+                            content_rect.max,
+                        )),
+                    )
+                }
+                None => (content_rect, None),
+            };
+            *split_rects = right_rect.map(|r| (left_rect, r));
+            let fit = |webview: &WebView, r: Rect| {
+                let wanted_width: f32 = r.width() * scale;
+                let wanted_height: f32 = r.height() * scale;
                 let current = webview.size();
                 if (wanted_width - current.width).abs() > 0.5
                     || (wanted_height - current.height).abs() > 0.5
@@ -794,20 +985,103 @@ impl Chrome {
                     ));
                 }
                 webview.paint();
+            };
+            if let Some(webview) = active_webview {
+                fit(webview, left_rect);
             }
-
-            if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
-                ctx.layer_painter(LayerId::background()).add(PaintCallback {
-                    rect: content_rect,
-                    callback: Arc::new(CallbackFn::new(move |info, painter| {
-                        let clip = info.viewport_in_pixels();
-                        let rect_in_parent = ERect::new(
-                            Point2D::new(clip.left_px, clip.from_bottom_px),
-                            Size2D::new(clip.width_px, clip.height_px),
+            let blit = |context: &Rc<OffscreenRenderingContext>, r: Rect| {
+                if let Some(render_to_parent) = context.render_to_parent_callback() {
+                    ctx.layer_painter(LayerId::background()).add(PaintCallback {
+                        rect: r,
+                        callback: Arc::new(CallbackFn::new(move |info, painter| {
+                            let clip = info.viewport_in_pixels();
+                            let rect_in_parent = ERect::new(
+                                Point2D::new(clip.left_px, clip.from_bottom_px),
+                                Size2D::new(clip.width_px, clip.height_px),
+                            );
+                            render_to_parent(painter.gl(), rect_in_parent)
+                        })),
+                    });
+                }
+            };
+            blit(rendering_context, left_rect);
+            if let (Some(sv), Some(right)) = (&split, right_rect) {
+                fit(&sv.webview, right);
+                blit(&sv.context, right);
+                // Pane rims and the handle, above the pages.
+                let painter = ctx.layer_painter(LayerId::new(
+                    egui::Order::Middle,
+                    Id::new("lumox_split_rims"),
+                ));
+                let time = ctx.input(|i| i.time) as f32;
+                for (r, focused) in [(left_rect, !sv.focus_right), (right, sv.focus_right)] {
+                    if focused {
+                        draw_beam(&painter, r.expand(1.5), 4.0, time, 1.0);
+                    } else {
+                        painter.rect_stroke(
+                            r.expand(1.0),
+                            CornerRadius::same(4),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                            ),
+                            StrokeKind::Outside,
                         );
-                        render_to_parent(painter.gl(), rect_in_parent)
-                    })),
-                });
+                    }
+                }
+                egui::Area::new(Id::new("lumox_split_handle"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(pos2(
+                        left_rect.right() + 7.0 - 7.0,
+                        content_rect.center().y - 60.0,
+                    ))
+                    .show(ctx, |ui| {
+                        let (h, resp) =
+                            ui.allocate_exact_size(vec2(14.0, 120.0), Sense::click_and_drag());
+                        let resp = resp
+                            .on_hover_cursor(egui::CursorIcon::ResizeColumn)
+                            .on_hover_text("Drag to resize · double-click to close split view");
+                        let p = ui.painter();
+                        let shadow = egui::epaint::Shadow {
+                            offset: [0, 18],
+                            blur: 50,
+                            spread: 0,
+                            color: Color32::from_black_alpha(176),
+                        };
+                        p.add(shadow.as_shape(h, 7u8));
+                        p.rect_filled(
+                            h,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(40, 38, 52, 240),
+                        );
+                        p.rect_stroke(
+                            h,
+                            CornerRadius::same(7),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        for k in -1..=1 {
+                            p.circle_filled(
+                                pos2(h.center().x, h.center().y + k as f32 * 8.0),
+                                1.5,
+                                Color32::WHITE,
+                            );
+                        }
+                        if resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let w = content_rect.width() - 14.0;
+                                commands.push(Command::SplitRatio(
+                                    ((pos.x - 7.0 - content_rect.left()) / w).clamp(0.15, 0.85),
+                                ));
+                            }
+                        }
+                        if resp.double_clicked() {
+                            commands.push(Command::CloseSplit);
+                        }
+                    });
             }
 
             // Over the web page (not over any of Lumox's own UI), show the
@@ -889,6 +1163,41 @@ fn lumox_fonts() -> egui::FontDefinitions {
     fonts
         .families
         .insert(semibold(), with("Inter SemiBold", &fallbacks_prop));
+
+    // Every script: borrow Windows' own fonts as fallbacks (Japanese, Chinese,
+    // Korean, Thai, Indic, Ethiopic, symbols, emoji…). Missing files are skipped.
+    let windir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "C:\\Windows".into());
+    let fonts_dir = windir.join("Fonts");
+    let candidates: [(&str, &[&str]); 9] = [
+        ("Japanese", &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]),
+        ("Chinese (Simplified)", &["msyh.ttc", "simsun.ttc"]),
+        ("Chinese (Traditional)", &["msjh.ttc", "mingliub.ttc"]),
+        ("Korean", &["malgun.ttf", "gulim.ttc"]),
+        ("Thai and Lao", &["LeelawUI.ttf", "leelawad.ttf"]),
+        ("Indic", &["Nirmala.ttc", "Nirmala.ttf"]),
+        ("African", &["ebrima.ttf"]),
+        ("Symbols", &["seguisym.ttf"]),
+        ("Emoji", &["seguiemj.ttf"]),
+    ];
+    let mut extra = Vec::new();
+    for (name, files) in candidates {
+        if let Some(bytes) = files
+            .iter()
+            .find_map(|f| std::fs::read(fonts_dir.join(f)).ok())
+        {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            extra.push(name.to_owned());
+        }
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace, semibold()] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.extend(extra.iter().cloned());
+        }
+    }
     fonts
 }
 
@@ -913,6 +1222,18 @@ fn lumox_visuals() -> egui::Visuals {
     v.widgets.active.bg_stroke = Stroke::NONE;
     v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
     v.text_cursor.stroke = Stroke::new(2.0_f32, Color32::from_rgb(196, 181, 253));
+    // Right-click menus: rounded glass panels like the Menus mockup.
+    v.menu_corner_radius = CornerRadius::same(16);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 12],
+        blur: 36,
+        spread: 0,
+        color: Color32::from_black_alpha(150),
+    };
+    v.widgets.hovered.corner_radius = CornerRadius::same(10);
+    v.widgets.inactive.corner_radius = CornerRadius::same(10);
+    v.widgets.active.corner_radius = CornerRadius::same(10);
     v
 }
 
@@ -1148,120 +1469,120 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     response
 }
 
-/// One tab: a rounded pill. The active tab gets the spectrum glow and travelling beam.
-fn tab_pill(
-    ui: &mut egui::Ui,
-    index: usize,
-    tab: &TabInfo,
-    active: bool,
-    favicon: Option<egui::TextureId>,
-) -> Option<Command> {
-    let (rect, response) = ui.allocate_exact_size(vec2(220.0, 38.0), Sense::click());
-    let painter = ui.painter_at(rect.expand(16.0));
-    let radius = 13.0;
-    let time = ui.input(|i| i.time) as f32;
+/// The Lumox mark and name, shown in the strip when tabs are vertical.
+pub(crate) fn brand(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(90.0, 38.0), Sense::hover());
+    let painter = ui.painter();
+    let c = pos2(r.left() + 12.0, r.center().y);
+    let s = Stroke::new(2.4_f32, spectrum_at(ui.input(|i| i.time) as f32 * 0.05));
+    painter.line(
+        vec![
+            pos2(c.x - 4.0, c.y - 8.0),
+            pos2(c.x - 4.0, c.y + 7.0),
+            pos2(c.x + 7.0, c.y + 7.0),
+        ],
+        s,
+    );
+    painter.text(
+        pos2(r.left() + 30.0, r.center().y),
+        Align2::LEFT_CENTER,
+        "Lumox",
+        FontId::new(14.0, semibold()),
+        TEXT,
+    );
+}
 
-    if active {
-        painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE);
-        draw_beam(&painter, rect, radius, time, 1.0);
-    } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE_HOVER);
+/// "Private" (or "Guest") pill from the Private mockup. In a normal window it's
+/// a button that opens a private window.
+fn mode_pill(ui: &mut egui::Ui, commands: &mut Vec<Command>) {
+    let mode = crate::storage::mode();
+    let (label, accent, fg) = match mode {
+        crate::storage::Mode::Guest => (
+            "Guest",
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(253, 230, 138),
+        ),
+        _ => (
+            "Private",
+            Color32::from_rgb(168, 85, 247),
+            Color32::from_rgb(233, 213, 255),
+        ),
+    };
+    let (r, response) = ui.allocate_exact_size(vec2(110.0, 32.0), Sense::click());
+    let normal = mode == crate::storage::Mode::Normal;
+    let response = response.on_hover_text(if normal {
+        "Open a private window (Ctrl+Shift+N)"
+    } else {
+        "Nothing from this window is saved"
+    });
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("h"), response.hovered() || !normal, 0.3);
+    let painter = ui.painter();
+    if hover > 0.01 {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 20,
+            spread: 0,
+            color: with_alpha(accent, (51.0 * hover) as u8),
+        };
+        painter.add(g.as_shape(r, 16u8));
     }
-
-    // The site's favicon, or a rounded letter tile in the site's own neon
-    // colour (shimmering through the spectrum while the page loads).
-    let tile = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(18.0));
-    match (favicon, tab.loading) {
-        (Some(texture), false) => {
-            painter.image(
-                texture,
-                tile.shrink(1.0),
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        _ => {
-            let seed = tab.host.as_deref().unwrap_or(&tab.title);
-            let hash = seed
-                .bytes()
-                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-            let tile_color = if tab.loading {
-                spectrum_at(time * 0.8)
-            } else if tab.host.is_none() {
-                Color32::from_rgb(228, 228, 231)
-            } else {
-                spectrum_at((hash % 1000) as f32 / 1000.0)
-            };
-            painter.rect_filled(tile, CornerRadius::same(6), tile_color);
-            let letter = match &tab.host {
-                Some(host) => host
-                    .trim_start_matches("www.")
-                    .chars()
-                    .next()
-                    .unwrap_or('•')
-                    .to_uppercase()
-                    .to_string(),
-                None => "+".to_string(),
-            };
-            painter.text(
-                tile.center(),
-                Align2::CENTER_CENTER,
-                letter,
-                FontId::new(10.5, semibold()),
-                Color32::BLACK,
-            );
-        }
-    }
-
-    // Title.
-    let title_color = if active { TEXT } else { TEXT_DIM };
-    let title_rect = Rect::from_min_max(
-        pos2(rect.left() + 38.0, rect.top()),
-        pos2(rect.right() - 30.0, rect.bottom()),
+    painter.rect_filled(
+        r,
+        CornerRadius::same(16),
+        with_alpha(accent, (31.0 * hover.max(0.4)) as u8),
     );
-    let galley = ui.painter().layout(
-        truncate(&tab.title, 26),
-        FontId::proportional(13.0),
-        title_color,
-        title_rect.width(),
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(16),
+        Stroke::new(1.0_f32, with_alpha(accent, (85.0 * hover.max(0.5)) as u8)),
+        StrokeKind::Inside,
     );
-    painter.galley(
-        pos2(title_rect.left(), rect.center().y - galley.size().y / 2.0),
-        galley,
-        title_color,
-    );
-
-    // Close "×".
-    let close_rect = Rect::from_center_size(
-        pos2(rect.right() - 16.0, rect.center().y),
-        Vec2::splat(20.0),
-    );
-    let close = ui.interact(
-        close_rect,
-        Id::new(("lumox_tab_close", index)),
-        Sense::click(),
-    );
-    if close.hovered() {
-        painter.circle_filled(
-            close_rect.center(),
-            10.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+    // Eye-with-slash (private) or person (guest).
+    let c = pos2(r.left() + 20.0, r.center().y);
+    let s = Stroke::new(1.5_f32, fg);
+    if mode == crate::storage::Mode::Guest {
+        painter.circle_stroke(pos2(c.x, c.y - 2.5), 3.0, s);
+        painter.line(
+            arc(
+                pos2(c.x, c.y + 7.0),
+                6.0,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                10,
+            ),
+            s,
         );
+    } else {
+        let mut eye = cubic(
+            pos2(c.x - 7.0, c.y),
+            pos2(c.x - 4.0, c.y - 5.0),
+            pos2(c.x + 4.0, c.y - 5.0),
+            pos2(c.x + 7.0, c.y),
+            8,
+        );
+        eye.insert(0, pos2(c.x - 7.0, c.y));
+        eye.extend(cubic(
+            pos2(c.x + 7.0, c.y),
+            pos2(c.x + 4.0, c.y + 5.0),
+            pos2(c.x - 4.0, c.y + 5.0),
+            pos2(c.x - 7.0, c.y),
+            8,
+        ));
+        painter.add(egui::Shape::line(eye, s));
+        painter.circle_stroke(c, 2.0, s);
+        painter.line_segment([pos2(c.x - 6.0, c.y - 6.0), pos2(c.x + 6.0, c.y + 6.0)], s);
     }
     painter.text(
-        close_rect.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        FontId::proportional(15.0),
-        TEXT_DIM,
+        pos2(r.left() + 34.0, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
     );
-
-    if close.clicked() {
-        Some(Command::CloseTab(index))
-    } else if response.clicked() {
-        Some(Command::ActivateTab(index))
-    } else {
-        None
+    if normal && response.clicked() {
+        commands.push(Command::NewWindow("private".into()));
     }
 }
 
@@ -1443,7 +1764,7 @@ fn address_bar(
         visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         visuals.widgets.hovered.bg_stroke = Stroke::NONE;
         visuals.widgets.active.bg_stroke = Stroke::NONE;
-        visuals.selection.stroke = Stroke::NONE;
+        visuals.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
 
         let field = ui.put(
             inner,
@@ -1485,6 +1806,13 @@ fn address_bar(
         if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             *location_dirty = false;
             command = Some(Command::Go(location.clone()));
+        }
+        match crate::page_controls::text_menu(&field, id, location, true, false) {
+            crate::page_controls::TextMenuChoice::PasteAndGo => {
+                *location_dirty = false;
+                command = Some(Command::Go(location.clone()));
+            }
+            crate::page_controls::TextMenuChoice::None => {}
         }
     });
     out.command = command;
@@ -1577,6 +1905,21 @@ pub(crate) fn apply_theme(palette: u8, glow: f32, motion: u8) {
 
 /// Glow strength multiplier from Settings › Appearance.
 static GLASS: AtomicU8 = AtomicU8::new(26);
+static THEME: AtomicU8 = AtomicU8::new(0);
+
+/// Settings › Appearance › Theme.
+pub(crate) fn set_theme(theme: u8) {
+    THEME.store(theme.min(2), Ordering::Relaxed);
+}
+
+/// The browser's background: Black, Midnight (deep navy) or Graphite.
+pub(crate) fn theme_bg() -> Color32 {
+    match THEME.load(Ordering::Relaxed) {
+        1 => Color32::from_rgb(5, 8, 20),
+        2 => Color32::from_rgb(18, 18, 21),
+        _ => BG,
+    }
+}
 
 /// Settings › Appearance › Glass blur (0–48): how frosted (opaque) glass panels are.
 pub(crate) fn set_glass(blur: u32) {
@@ -1586,6 +1929,26 @@ pub(crate) fn set_glass(blur: u32) {
 /// Fill opacity for glass panels from the glass-blur setting.
 pub(crate) fn glass_alpha() -> u8 {
     (190.0 + GLASS.load(Ordering::Relaxed) as f32 * 1.35).min(255.0) as u8
+}
+
+/// The rim colours in use: the chosen palette, or the private (indigo/purple)
+/// and guest (amber) looks from their mockups.
+pub(crate) fn palette_colors() -> [Color32; 4] {
+    match crate::storage::mode() {
+        crate::storage::Mode::Private => [
+            Color32::from_rgb(99, 102, 241),
+            Color32::from_rgb(168, 85, 247),
+            Color32::from_rgb(192, 132, 252),
+            Color32::from_rgb(99, 102, 241),
+        ],
+        crate::storage::Mode::Guest => [
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(251, 191, 36),
+            Color32::from_rgb(253, 230, 138),
+            Color32::from_rgb(245, 158, 11),
+        ],
+        crate::storage::Mode::Normal => PALETTES[PALETTE.load(Ordering::Relaxed) as usize].1,
+    }
 }
 
 pub(crate) fn glow_strength() -> f32 {
@@ -1602,7 +1965,7 @@ pub(crate) fn motion_scale() -> f32 {
 }
 
 pub(crate) fn spectrum_at(t: f32) -> Color32 {
-    let colors = PALETTES[PALETTE.load(Ordering::Relaxed) as usize].1;
+    let colors = palette_colors();
     let t = t.rem_euclid(1.0) * (colors.len() - 1) as f32;
     let i = t.floor() as usize;
     let f = t - i as f32;
@@ -1652,7 +2015,7 @@ pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: 
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 23)),
         StrokeKind::Inside,
     );
-    let colors = PALETTES[PALETTE.load(Ordering::Relaxed) as usize].1;
+    let colors = palette_colors();
     let (a, b, c) = (colors[0], colors[1], colors[2]);
     let clear = |col: Color32| with_alpha(col, 0);
     let at = move |f: f32| -> Color32 {
@@ -1795,22 +2158,37 @@ fn conic_stroke(
 
 /// A capsule filled with a left-to-right gradient (CSS `linear-gradient(90deg, …)`).
 pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32]) {
+    // Sample densely inside the two round ends (so they stay round even when
+    // the capsule is only a few pixels tall) and evenly along the middle.
     let r = rect.height() / 2.0;
     let cy = rect.center().y;
+    let w = rect.width().max(0.001);
+    let mut xs: Vec<f32> = Vec::new();
+    const CAP: usize = 16;
+    const MID: usize = 32;
+    let cap = r.min(w / 2.0);
+    for k in 0..=CAP {
+        let a = std::f32::consts::FRAC_PI_2 * k as f32 / CAP as f32;
+        xs.push(rect.left() + cap - cap * a.cos());
+    }
+    for k in 1..MID {
+        xs.push(rect.left() + cap + (w - 2.0 * cap) * k as f32 / MID as f32);
+    }
+    for k in (0..=CAP).rev() {
+        let a = std::f32::consts::FRAC_PI_2 * k as f32 / CAP as f32;
+        xs.push(rect.right() - cap + cap * a.cos());
+    }
     let mut mesh = egui::Mesh::default();
-    const N: usize = 48;
-    for k in 0..=N {
-        let f = k as f32 / N as f32;
-        let x = rect.left() + rect.width() * f;
-        let d = if x < rect.left() + r {
-            rect.left() + r - x
-        } else if x > rect.right() - r {
-            x - (rect.right() - r)
+    for (k, &x) in xs.iter().enumerate() {
+        let d = if x < rect.left() + cap {
+            rect.left() + cap - x
+        } else if x > rect.right() - cap {
+            x - (rect.right() - cap)
         } else {
             0.0
         };
         let half = (r * r - d.min(r) * d.min(r)).max(0.0).sqrt();
-        let col = gradient_at(colors, f);
+        let col = gradient_at(colors, (x - rect.left()) / w);
         mesh.colored_vertex(pos2(x, cy - half), col);
         mesh.colored_vertex(pos2(x, cy + half), col);
         if k > 0 {

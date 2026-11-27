@@ -1,0 +1,417 @@
+//! Tabs, in both layouts, with the Vertical Tabs mockup's motion: one
+//! beam-rimmed indicator that springs between tabs (cubic-bezier(.34,1.45,.5,1)),
+//! tabs that grow in when opened, and a right-click menu on every tab.
+
+use std::collections::HashMap;
+
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Rect, Sense, Stroke, Vec2};
+
+use crate::ui::{draw_beam, semibold, spectrum_at, truncate, Command, TabInfo, TEXT, TEXT_DIM};
+
+const TAB_W: f32 = 220.0;
+const TAB_H: f32 = 38.0;
+const GAP: f32 = 8.0;
+const INDICATOR: Color32 = Color32::from_rgb(26, 21, 48);
+
+/// A value that springs to `target` with a little overshoot, like the mockup's
+/// `transition: transform .6s cubic-bezier(.34,1.45,.5,1)`. Starts at `initial`
+/// the first time it's asked for.
+pub fn spring_value(ctx: &egui::Context, id: Id, target: f32, duration: f32, initial: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let duration = (duration * crate::ui::motion_scale()).max(0.001);
+    let (from, to, start) = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with(id, || (initial, target, now));
+        if (state.1 - target).abs() > 0.01 {
+            // Restart from where we are now.
+            let t = (((now - state.2) as f32) / duration).clamp(0.0, 1.0);
+            let current = state.0 + (state.1 - state.0) * ease(t);
+            *state = (current, target, now);
+        }
+        *state
+    });
+    let t = (((now - start) as f32) / duration).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    from + (to - from) * ease(t)
+}
+
+/// cubic-bezier(.34,1.45,.5,1) is close to a back-out with a ~1.3 overshoot constant.
+fn ease(t: f32) -> f32 {
+    let c1 = 1.3;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+/// The horizontal tab strip. Returns the x where the strip ended.
+pub fn horizontal(
+    ui: &mut egui::Ui,
+    tabs: &[TabInfo],
+    active: usize,
+    favicons: &HashMap<u64, egui::TextureHandle>,
+    commands: &mut Vec<Command>,
+) {
+    let ctx = ui.ctx().clone();
+    let start = ui.cursor().min;
+    let time = ui.input(|i| i.time) as f32;
+    // Widths grow in from 0 for new tabs.
+    let widths: Vec<f32> = tabs
+        .iter()
+        .map(|t| spring_value(&ctx, Id::new(("lumox_tab_w", t.key)), TAB_W, 0.45, 0.0).max(0.0))
+        .collect();
+    let mut lefts = Vec::with_capacity(tabs.len());
+    let mut x = start.x;
+    for w in &widths {
+        lefts.push(x);
+        x += w + GAP;
+    }
+    // The sliding indicator under the active tab.
+    if let (Some(&l), Some(&w)) = (lefts.get(active), widths.get(active)) {
+        let ix = spring_value(&ctx, Id::new("lumox_tab_indicator_x"), l, 0.6, l);
+        let iw = spring_value(&ctx, Id::new("lumox_tab_indicator_w"), w, 0.6, w);
+        let r = Rect::from_min_size(pos2(ix, start.y), vec2(iw.max(0.0), TAB_H));
+        let painter = ui.painter();
+        painter.rect_filled(r, CornerRadius::same(13), INDICATOR);
+        draw_beam(painter, r, 13.0, time, 1.0);
+    }
+    for (index, tab) in tabs.iter().enumerate() {
+        let (rect, response) = ui.allocate_exact_size(vec2(widths[index], TAB_H), Sense::click());
+        if rect.width() < 40.0 {
+            continue;
+        }
+        let active_tab = index == active;
+        if response.hovered() && !active_tab {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(13),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            );
+        }
+        let favicon = favicons.get(&tab.key).map(|t| t.id());
+        tab_body(
+            ui, rect, index, tab, active_tab, favicon, time, commands, true,
+        );
+        if response.clicked() {
+            commands.push(Command::ActivateTab(index));
+        }
+        if response.middle_clicked() {
+            commands.push(Command::CloseTab(index));
+        }
+        response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
+    }
+}
+
+/// The vertical tab list (the Vertical Tabs mockup): search, the list with the
+/// springing indicator, and "+ New tab".
+pub fn vertical(
+    ui: &mut egui::Ui,
+    tabs: &[TabInfo],
+    active: usize,
+    favicons: &HashMap<u64, egui::TextureHandle>,
+    search: &mut String,
+    commands: &mut Vec<Command>,
+) {
+    let ctx = ui.ctx().clone();
+    let time = ui.input(|i| i.time) as f32;
+    let width = ui.available_width();
+    // Search tabs.
+    let (sr, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    crate::pages::beam_search(ui, sr, "lumox_vtab_search", search, "Search tabs");
+    ui.add_space(10.0);
+    let q = search.to_lowercase();
+    let shown: Vec<usize> = (0..tabs.len())
+        .filter(|&i| {
+            q.is_empty()
+                || tabs[i].title.to_lowercase().contains(&q)
+                || tabs[i].host.as_deref().unwrap_or("").contains(&q)
+        })
+        .collect();
+
+    let (label, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let dot = pos2(label.left() + 16.0, label.center().y);
+    let g = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(34, 211, 238, 200),
+    };
+    ui.painter()
+        .add(g.as_shape(Rect::from_center_size(dot, Vec2::splat(8.0)), 4u8));
+    ui.painter()
+        .circle_filled(dot, 4.0, Color32::from_rgb(34, 211, 238));
+    ui.painter().text(
+        pos2(dot.x + 12.0, dot.y),
+        Align2::LEFT_CENTER,
+        format!("TABS · {}", tabs.len()),
+        FontId::monospace(11.0),
+        Color32::from_rgb(139, 139, 149),
+    );
+    ui.add_space(8.0);
+
+    let top = ui.cursor().min.y;
+    let step = 40.0;
+    if let Some(pos) = shown.iter().position(|&i| i == active) {
+        let y = top + pos as f32 * step;
+        let iy = spring_value(&ctx, Id::new("lumox_vtab_indicator"), y, 0.6, y);
+        let r = Rect::from_min_size(pos2(ui.cursor().min.x, iy), vec2(width, TAB_H));
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(12), INDICATOR);
+        draw_beam(ui.painter(), r, 12.0, time, 1.0);
+    }
+    egui::ScrollArea::vertical()
+        .max_height(ui.available_height() - 50.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            for &index in &shown {
+                let tab = &tabs[index];
+                let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+                let active_tab = index == active;
+                if response.hovered() && !active_tab {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(12),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                    );
+                }
+                let favicon = favicons.get(&tab.key).map(|t| t.id());
+                tab_body(
+                    ui,
+                    rect,
+                    index,
+                    tab,
+                    active_tab,
+                    favicon,
+                    time,
+                    commands,
+                    response.hovered() || active_tab,
+                );
+                if response.clicked() {
+                    commands.push(Command::ActivateTab(index));
+                }
+                if response.middle_clicked() {
+                    commands.push(Command::CloseTab(index));
+                }
+                response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
+            }
+        });
+    let (r, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        );
+    }
+    ui.painter().text(
+        pos2(r.left() + 12.0, r.center().y),
+        Align2::LEFT_CENTER,
+        "+ New tab",
+        FontId::proportional(13.0),
+        Color32::from_rgb(139, 139, 149),
+    );
+    if resp.clicked() {
+        commands.push(Command::NewTab);
+    }
+}
+
+/// Icon, title and × for one tab.
+#[allow(clippy::too_many_arguments)]
+fn tab_body(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    index: usize,
+    tab: &TabInfo,
+    active: bool,
+    favicon: Option<egui::TextureId>,
+    time: f32,
+    commands: &mut Vec<Command>,
+    show_close: bool,
+) {
+    let painter = ui.painter().clone();
+    let tile = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(18.0));
+    tab_icon(&painter, tile, tab, favicon, time);
+    let title_color = if active { TEXT } else { TEXT_DIM };
+    let right = if show_close { 30.0 } else { 10.0 };
+    let title_rect = Rect::from_min_max(
+        pos2(rect.left() + 38.0, rect.top()),
+        pos2(rect.right() - right, rect.bottom()),
+    );
+    let max_chars = ((title_rect.width() / 7.0) as usize).max(4);
+    let galley = painter.layout_no_wrap(
+        truncate(&tab.title, max_chars),
+        FontId::proportional(13.0),
+        title_color,
+    );
+    let gh = galley.size().y;
+    painter.with_clip_rect(title_rect).galley(
+        pos2(title_rect.left(), rect.center().y - gh / 2.0),
+        galley,
+        title_color,
+    );
+    if show_close {
+        let close_rect = Rect::from_center_size(
+            pos2(rect.right() - 16.0, rect.center().y),
+            Vec2::splat(20.0),
+        );
+        let close = ui
+            .interact(
+                close_rect,
+                Id::new(("lumox_tab_close", tab.key)),
+                Sense::click(),
+            )
+            .on_hover_text("Close tab");
+        if close.hovered() {
+            painter.circle_filled(
+                close_rect.center(),
+                10.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            );
+        }
+        painter.text(
+            close_rect.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(15.0),
+            TEXT_DIM,
+        );
+        if close.clicked() {
+            commands.push(Command::CloseTab(index));
+        }
+    }
+    if tab.frozen {
+        // A little snowflake dot for frozen tabs.
+        painter.circle_filled(
+            pos2(tile.right() + 1.0, tile.top() + 1.0),
+            3.5,
+            Color32::from_rgb(125, 211, 252),
+        );
+    }
+}
+
+/// The site's favicon, or a rounded letter tile in the site's own neon colour
+/// (shimmering through the spectrum while the page loads).
+pub fn tab_icon(
+    painter: &egui::Painter,
+    tile: Rect,
+    tab: &TabInfo,
+    favicon: Option<egui::TextureId>,
+    time: f32,
+) {
+    match (favicon, tab.loading) {
+        (Some(texture), false) => {
+            painter.image(
+                texture,
+                tile.shrink(1.0),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        _ => {
+            let seed = tab.host.as_deref().unwrap_or(&tab.title);
+            let hash = seed
+                .bytes()
+                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+            let color = if tab.loading {
+                spectrum_at(time * 0.8)
+            } else if tab.host.is_none() {
+                Color32::from_rgb(228, 228, 231)
+            } else {
+                spectrum_at((hash % 1000) as f32 / 1000.0)
+            };
+            painter.rect_filled(tile, CornerRadius::same(6), color);
+            let letter = match &tab.host {
+                Some(host) => host
+                    .trim_start_matches("www.")
+                    .chars()
+                    .next()
+                    .unwrap_or('•')
+                    .to_uppercase()
+                    .to_string(),
+                None => "+".to_string(),
+            };
+            painter.text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::new(10.5, semibold()),
+                Color32::BLACK,
+            );
+        }
+    }
+}
+
+/// Right-click menu for a tab.
+fn tab_menu(
+    ui: &mut egui::Ui,
+    index: usize,
+    count: usize,
+    tab: &TabInfo,
+    commands: &mut Vec<Command>,
+) {
+    ui.set_min_width(240.0);
+    let mut item = |ui: &mut egui::Ui, label: &str, key: &str, enabled: bool, cmd: Command| {
+        if menu_item(ui, label, key, enabled) {
+            commands.push(cmd);
+            ui.close();
+        }
+    };
+    item(
+        ui,
+        "New tab to the right",
+        "",
+        true,
+        Command::NewTabAt(index + 1),
+    );
+    separator(ui);
+    item(ui, "Reload", "Ctrl R", true, Command::ReloadTab(index));
+    item(ui, "Duplicate", "", true, Command::DuplicateTab(index));
+    item(
+        ui,
+        "Open in split view",
+        "",
+        count > 1,
+        Command::SplitTab(index),
+    );
+    if tab.frozen {
+        item(ui, "Wake tab", "", true, Command::WakeTab(index));
+    } else {
+        item(ui, "Freeze tab", "", true, Command::FreezeTab(index));
+    }
+    separator(ui);
+    item(ui, "Close", "Ctrl W", true, Command::CloseTab(index));
+    item(
+        ui,
+        "Close other tabs",
+        "",
+        count > 1,
+        Command::CloseOthers(index),
+    );
+    item(
+        ui,
+        "Close tabs to the right",
+        "",
+        index + 1 < count,
+        Command::CloseRight(index),
+    );
+}
+
+/// A 36 px menu row (the Menus mockup's `.row`) for egui context menus.
+pub fn menu_item(ui: &mut egui::Ui, label: &str, key: &str, enabled: bool) -> bool {
+    let width = ui.available_width().max(240.0);
+    let (r, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let k = label
+        .bytes()
+        .fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+    crate::page_controls::menu_row(ui, r, k, label, key, enabled)
+}
+
+pub fn separator(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            pos2(r.left() + 8.0, r.center().y),
+            pos2(r.right() - 8.0, r.center().y),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 31)),
+    );
+}

@@ -304,8 +304,8 @@ impl DownloadPage {
                         v.widgets.inactive.bg_stroke = Stroke::NONE;
                         v.widgets.hovered.bg_stroke = Stroke::NONE;
                         v.widgets.active.bg_stroke = Stroke::NONE;
-                        v.selection.stroke = Stroke::NONE;
-                        ui.put(
+                        v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
+                        let r = ui.put(
                             field,
                             egui::TextEdit::singleline(&mut self.search)
                                 .id(Id::new("lumox_dl_search"))
@@ -313,6 +313,13 @@ impl DownloadPage {
                                 .margin(egui::Margin::ZERO)
                                 .vertical_align(egui::Align::Center)
                                 .hint_text("Search downloads"),
+                        );
+                        crate::page_controls::text_menu(
+                            &r,
+                            Id::new("lumox_dl_search"),
+                            &mut self.search,
+                            false,
+                            false,
                         );
                     });
                 }

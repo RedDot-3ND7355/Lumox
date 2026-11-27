@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -33,6 +33,14 @@ tracing = "0.1"
 # Downloads and optional filter lists are fetched with a small blocking HTTP
 # client on background threads (Servo has no download API yet).
 ureq = "2.12"
+
+# Native file dialogs (file inputs, "Save as", imports) and the system clipboard.
+rfd = "0.15"
+arboard = { version = "3", default-features = false }
+
+# Print preview pages (JPEG) and the PDF viewer (hayro: a pure-Rust PDF renderer).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+hayro = "0.9"
 
 # Same OpenGL surface library Servo uses; only needed for its GPU-selection macro.
 surfman = "0.14"

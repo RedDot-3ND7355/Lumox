@@ -8,7 +8,92 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tracing::warn;
 
+/// What kind of window this Lumox process is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Normal,
+    /// Nothing about browsing is saved; bookmarks and downloads are kept.
+    Private,
+    /// A fresh, empty profile that's thrown away when the window closes.
+    Guest,
+}
+
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Set once at startup from the command line.
+pub fn init(mode: Mode, profile: Option<String>) {
+    let _ = MODE.set(mode);
+    let _ = PROFILE.set(profile);
+}
+
+pub fn mode() -> Mode {
+    *MODE.get().unwrap_or(&Mode::Normal)
+}
+
+pub fn profile() -> Option<String> {
+    PROFILE.get().cloned().flatten()
+}
+
+/// The folder all profiles live under (the main profile's own folder).
+pub fn root_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Lumox"));
+    }
+    if let Some(base) = std::env::var_os("XDG_DATA_HOME") {
+        return Some(PathBuf::from(base).join("lumox"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/lumox"))
+}
+
+/// This window's data folder: the main profile, another profile, or a
+/// throw-away folder for a guest window.
 pub fn data_dir() -> Option<PathBuf> {
+    if mode() == Mode::Guest {
+        return Some(std::env::temp_dir().join(format!("lumox-guest-{}", std::process::id())));
+    }
+    if let Some(name) = profile() {
+        return root_dir().map(|r| r.join("profiles").join(name));
+    }
+    root_dir()
+}
+
+/// Other profiles the user has made (names), from `profiles.json` in the root folder.
+pub fn profiles() -> Vec<String> {
+    root_dir()
+        .and_then(|d| std::fs::read(d.join("profiles.json")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_profile(name: &str) {
+    let mut list = profiles();
+    if !list.iter().any(|p| p == name) {
+        list.push(name.to_string());
+    }
+    if let Some(d) = root_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(
+            d.join("profiles.json"),
+            serde_json::to_vec_pretty(&list).unwrap_or_default(),
+        );
+    }
+}
+
+/// Open another Lumox window as its own process.
+pub fn launch(args: &[&str]) {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(e) = std::process::Command::new(exe).args(args).spawn() {
+                warn!("Couldn't open a new window: {e}");
+            }
+        }
+        Err(e) => warn!("Couldn't find Lumox's own program file: {e}"),
+    }
+}
+
+#[allow(dead_code)]
+fn legacy_data_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         return std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Lumox"));
     }

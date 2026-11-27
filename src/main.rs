@@ -23,10 +23,13 @@ mod history;
 mod history_window;
 mod keyutils;
 mod newtab;
+mod page_controls;
 mod page_scripts;
 mod pages;
 mod passwords;
+mod pdf_viewer;
 mod popovers;
+mod print;
 mod settings;
 mod settings_page;
 mod shields;
@@ -34,6 +37,7 @@ mod sidebar;
 mod smooth_scroll;
 mod storage;
 mod system;
+mod tabs;
 mod ui;
 mod vault;
 mod welcome;
@@ -82,16 +86,36 @@ const LINE_WIDTH: f32 = 76.0;
 /// How often the cleaner's counters and the freezer rules are refreshed.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
+/// An address was given on the command line (skip restoring the last session).
+static EXPLICIT_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> Result<(), Box<dyn Error>> {
     // Servo's networking needs a TLS crypto provider installed first.
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install crypto provider");
 
-    let start_url = std::env::args()
-        .nth(1)
+    // lumox [--private | --guest] [--profile NAME] [address]
+    let mut mode = storage::Mode::Normal;
+    let mut profile = None;
+    let mut address = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--private" => mode = storage::Mode::Private,
+            "--guest" => mode = storage::Mode::Guest,
+            "--profile" => profile = args.next(),
+            _ if address.is_none() => address = Some(arg),
+            _ => {}
+        }
+    }
+    storage::init(mode, profile);
+    newtab::set_mode(mode);
+    let explicit_address = address.is_some();
+    let start_url = address
         .map(|arg| newtab::resolve_input(&arg))
         .unwrap_or_else(newtab::new_tab_url);
+    EXPLICIT_ADDRESS.store(explicit_address, std::sync::atomic::Ordering::Relaxed);
 
     let event_loop = EventLoop::with_user_event()
         .build()
@@ -115,6 +139,15 @@ struct Tab {
     last_active: Instant,
     /// Stable id for this tab's favicon texture.
     key: u64,
+    /// When the current page started loading (cleared when it completes).
+    load_started: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct SplitState {
+    key: u64,
+    ratio: f32,
+    focus_right: bool,
 }
 
 static NEXT_TAB_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -127,6 +160,7 @@ impl Tab {
             title: "New Tab".into(),
             last_active: Instant::now(),
             key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            load_started: None,
         }
     }
 
@@ -162,6 +196,17 @@ struct Lumox {
     history: RefCell<History>,
     bookmarks: RefCell<Bookmarks>,
     downloads: RefCell<Downloads>,
+    /// Pickers, dialogs and menus pages asked for, and permission prompts.
+    controls: RefCell<page_controls::PageControls>,
+    /// Wakes the event loop from other threads (file dialogs).
+    waker: Waker,
+    /// Split view: which tab is in the right pane, the divider, which pane has focus.
+    split: Cell<Option<SplitState>>,
+    split_ctx: RefCell<Option<Rc<OffscreenRenderingContext>>>,
+    /// Smooth scrolling goes to the right pane (split view).
+    smooth_right: Cell<bool>,
+    /// The page capture for print preview, filled in by Servo.
+    print_shot: Rc<RefCell<Option<servo::RgbaImage>>>,
     /// Scripts Servo injects into pages (pop-up blocker, neon controls).
     content: Rc<servo::UserContentManager>,
     user_scripts: RefCell<Vec<Rc<servo::UserScript>>>,
@@ -203,12 +248,17 @@ impl Lumox {
     }
 
     fn new_webview(&self, url: Url) -> WebView {
+        self.new_webview_in(url, self.page_context.clone())
+    }
+
+    /// A web view that draws into `context` (the main one, or split view's second pane).
+    fn new_webview_in(&self, url: Url, context: Rc<OffscreenRenderingContext>) -> WebView {
         let delegate: Rc<dyn WebViewDelegate> = self
             .me
             .borrow()
             .upgrade()
             .expect("Lumox is alive while it creates tabs");
-        let webview = WebViewBuilder::new(&self.servo, self.page_context.clone())
+        let webview = WebViewBuilder::new(&self.servo, context)
             .url(url)
             .hidpi_scale_factor(self.scale())
             .delegate(delegate)
@@ -242,6 +292,10 @@ impl Lumox {
         }
         let index = index.min(len - 1);
         let previous = self.active.get();
+        // Switching to the tab that's in split view's right pane ends split view.
+        if self.split_key() == Some(self.tabs.borrow()[index].key) {
+            self.close_split();
+        }
 
         // Wake a frozen tab by loading its saved address again.
         let wake_url = {
@@ -257,6 +311,7 @@ impl Lumox {
         }
 
         let now = Instant::now();
+        let split_key = self.split_key();
         let mut tabs = self.tabs.borrow_mut();
         if let Some(tab) = tabs.get_mut(previous) {
             tab.last_active = now;
@@ -270,6 +325,8 @@ impl Lumox {
             if i == index {
                 webview.show();
                 webview.set_focused(true);
+            } else if Some(tab.key) == split_key {
+                webview.show(); // split view's right pane stays visible
             } else {
                 webview.set_focused(false);
                 webview.hide(); // hidden tabs are throttled by Servo
@@ -299,6 +356,140 @@ impl Lumox {
             // The old active index may now point at a different tab: re-activate properly.
             self.active.set(usize::MAX);
             self.activate(next);
+        }
+    }
+
+    /// Print preview: capture the visible page and show the Print sheet.
+    fn open_print(&self) {
+        let Some(webview) = self.focused_webview() else {
+            return;
+        };
+        let title = tab_title(&webview);
+        let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
+        self.chrome.borrow_mut().open_print(title, url);
+        let slot = self.print_shot.clone();
+        *slot.borrow_mut() = None;
+        let waker = self.window_waker();
+        webview.take_screenshot(None, move |result| {
+            match result {
+                Ok(image) => *slot.borrow_mut() = Some(image),
+                Err(e) => warn!("Print preview capture failed: {e:?}"),
+            }
+            waker();
+        });
+    }
+
+    // ── Split view ───────────────────────────────────────────────────────
+
+    fn split_key(&self) -> Option<u64> {
+        self.split.get().map(|s| s.key)
+    }
+
+    /// The second rendering surface, made the first time split view is used.
+    fn split_context(&self) -> Rc<OffscreenRenderingContext> {
+        self.split_ctx
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                Rc::new(self.window_context.offscreen_context(self.inner_size.get()))
+            })
+            .clone()
+    }
+
+    /// Show tab `index` in the right pane beside the active tab.
+    /// Start a download, asking where to save it first when Settings say so.
+    fn begin_download(&self, url: &str) {
+        let target = if self.settings.borrow().ask_download {
+            match rfd::FileDialog::new()
+                .set_title("Save as")
+                .set_file_name(Downloads::suggested_name(url))
+                .set_directory(self.downloads.borrow().folder())
+                .save_file()
+            {
+                Some(path) => Some(path),
+                None => return,
+            }
+        } else {
+            None
+        };
+        self.downloads.borrow_mut().start_to(url, target);
+    }
+
+    fn open_split(&self, index: usize) {
+        if index == self.active.get() {
+            return;
+        }
+        self.close_split();
+        let context = self.split_context();
+        let (key, url) = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(index) else { return };
+            let url = tab
+                .webview
+                .as_ref()
+                .and_then(|w| w.url())
+                .or_else(|| tab.url.clone())
+                .unwrap_or_else(newtab::new_tab_url);
+            (tab.key, url)
+        };
+        // The pane draws into its own surface, so its page is loaded again there.
+        let webview = self.new_webview_in(url, context);
+        webview.show();
+        self.tabs.borrow_mut()[index].webview = Some(webview);
+        self.split.set(Some(SplitState {
+            key,
+            ratio: 0.5,
+            focus_right: true,
+        }));
+        self.window.request_redraw();
+    }
+
+    /// Leave split view; the right tab goes back to being a normal (hidden) tab.
+    fn close_split(&self) {
+        let Some(state) = self.split.take() else {
+            return;
+        };
+        let url = {
+            let tabs = self.tabs.borrow();
+            tabs.iter().find(|t| t.key == state.key).and_then(|t| {
+                t.webview
+                    .as_ref()
+                    .and_then(|w| w.url())
+                    .or_else(|| t.url.clone())
+            })
+        };
+        if let Some(url) = url {
+            let webview = self.new_webview(url);
+            webview.hide();
+            if let Some(tab) = self
+                .tabs
+                .borrow_mut()
+                .iter_mut()
+                .find(|t| t.key == state.key)
+            {
+                tab.webview = Some(webview);
+            }
+        }
+        if let Some(w) = self.active_webview() {
+            w.set_focused(true);
+        }
+        self.window.request_redraw();
+    }
+
+    /// The right pane's web view, while split view is on.
+    fn split_webview(&self) -> Option<WebView> {
+        let key = self.split_key()?;
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|t| t.key == key)
+            .and_then(|t| t.webview.clone())
+    }
+
+    /// Where keys and toolbar actions go: the focused pane in split view.
+    fn focused_webview(&self) -> Option<WebView> {
+        match self.split.get() {
+            Some(s) if s.focus_right => self.split_webview().or_else(|| self.active_webview()),
+            _ => self.active_webview(),
         }
     }
 
@@ -581,6 +772,9 @@ impl Lumox {
 
     /// Remember open tabs for "Continue where you left off".
     fn save_session(&self) {
+        if storage::mode() != storage::Mode::Normal {
+            return;
+        }
         let urls: Vec<String> = self
             .tabs
             .borrow()
@@ -602,8 +796,40 @@ impl Lumox {
         self.history.borrow_mut().save_if_dirty();
         self.bookmarks.borrow_mut().save_if_dirty();
         self.downloads.borrow_mut().save_if_dirty();
-        if self.settings.borrow().clear_on_exit {
+        if self.settings.borrow().clear_on_exit || storage::mode() != storage::Mode::Normal {
             self.clean(false, true, true, false);
+        }
+        if storage::mode() == storage::Mode::Guest {
+            if let Some(dir) = storage::data_dir() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// A callback other threads can use to wake the event loop.
+    fn window_waker(&self) -> impl Fn() + Send + 'static {
+        let waker = self.waker.clone();
+        move || waker.wake()
+    }
+
+    /// The active tab's load status for the spinner. Some pages never fire
+    /// their load event (a request that never ends); after 12 s the spinner stops.
+    fn effective_status(&self) -> LoadStatus {
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.get(self.active.get()) else {
+            return LoadStatus::Complete;
+        };
+        let Some(webview) = &tab.webview else {
+            return LoadStatus::Complete;
+        };
+        let status = webview.load_status();
+        let stale = tab
+            .load_started
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(12));
+        if status != LoadStatus::Complete && stale {
+            LoadStatus::Complete
+        } else {
+            status
         }
     }
 
@@ -662,7 +888,12 @@ impl Lumox {
         // Smooth scrolling: send this frame's share of the wheel animation.
         let step = self.smooth.borrow_mut().tick();
         if let Some((x, y)) = step {
-            if let Some(webview) = self.active_webview() {
+            let target = if self.smooth_right.get() && self.split.get().is_some() {
+                self.split_webview()
+            } else {
+                self.active_webview()
+            };
+            if let Some(webview) = target {
                 webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
                     WheelDelta {
                         x,
@@ -703,6 +934,23 @@ impl Lumox {
                 .collect()
         };
         let active = self.active_webview();
+        // Keep split view consistent (its tab may have been closed or frozen).
+        if self.split.get().is_some() && self.split_webview().is_none() {
+            self.split.set(None);
+        }
+        let focused = self.focused_webview();
+        if let Some(image) = self.print_shot.borrow_mut().take() {
+            self.chrome.borrow_mut().set_print_image(image);
+        }
+        let split_view = match (self.split.get(), self.split_webview()) {
+            (Some(st), Some(webview)) => Some(ui::SplitView {
+                webview,
+                context: self.split_context(),
+                ratio: st.ratio,
+                focus_right: st.focus_right,
+            }),
+            _ => None,
+        };
 
         let commands = {
             let mut chrome = self.chrome.borrow_mut();
@@ -719,8 +967,9 @@ impl Lumox {
             ui::apply_theme(settings.palette, settings.glow, settings.motion);
             newtab::set_engine(settings.search_engine);
             ui::set_glass(settings.glass_blur);
+            ui::set_theme(settings.theme);
             let page_url = self.current_page();
-            if let Some(webview) = &active {
+            if let Some(webview) = &focused {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
                     Some(url) => url.to_string(),
@@ -733,23 +982,22 @@ impl Lumox {
                 &tab_infos,
                 self.active.get(),
                 active.as_ref(),
-                active.as_ref().is_some_and(|w| w.can_go_back()),
-                active.as_ref().is_some_and(|w| w.can_go_forward()),
-                active
-                    .as_ref()
-                    .map(|w| w.load_status())
-                    .unwrap_or(LoadStatus::Complete),
+                focused.as_ref().is_some_and(|w| w.can_go_back()),
+                focused.as_ref().is_some_and(|w| w.can_go_forward()),
+                self.effective_status(),
                 &mut settings,
                 &stats,
                 &mut vault,
                 &mut history,
                 &mut bookmarks,
                 &mut downloads,
+                &mut self.controls.borrow_mut(),
                 page_url.as_ref().map(|(u, _)| u.as_str()),
                 active
                     .as_ref()
                     .map(|w| ui::page_cursor(w.cursor()))
                     .unwrap_or(egui::CursorIcon::Default),
+                split_view,
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -772,22 +1020,22 @@ impl Lumox {
             Command::CloseTab(index) => self.close_tab(index),
             Command::ActivateTab(index) => self.activate(index),
             Command::Back => {
-                if let Some(w) = self.active_webview() {
+                if let Some(w) = self.focused_webview() {
                     w.go_back(1);
                 }
             }
             Command::Forward => {
-                if let Some(w) = self.active_webview() {
+                if let Some(w) = self.focused_webview() {
                     w.go_forward(1);
                 }
             }
             Command::Reload => {
-                if let Some(w) = self.active_webview() {
+                if let Some(w) = self.focused_webview() {
                     w.reload();
                 }
             }
             Command::Go(text) => {
-                if let Some(w) = self.active_webview() {
+                if let Some(w) = self.focused_webview() {
                     w.load(newtab::resolve_input(&text));
                     w.set_focused(true);
                 }
@@ -853,6 +1101,169 @@ impl Lumox {
             }
             Command::WakeTab(index) => self.wake(index),
             Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
+            Command::SplitTab(index) => self.open_split(index),
+            Command::ToggleSplit => {
+                if self.split.get().is_some() {
+                    self.close_split();
+                } else {
+                    let (active, len) = (self.active.get(), self.tabs.borrow().len());
+                    if len > 1 {
+                        self.open_split(if active + 1 < len {
+                            active + 1
+                        } else {
+                            active - 1
+                        });
+                    } else {
+                        self.run(Command::SplitWithUrl(newtab::new_tab_url()));
+                    }
+                }
+            }
+            Command::SplitWithUrl(url) => {
+                let webview = self.new_webview(newtab::resolve_input(&url));
+                webview.hide();
+                let index = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let at = (self.active.get() + 1).min(tabs.len());
+                    tabs.insert(at, Tab::live(webview));
+                    at
+                };
+                if index <= self.active.get() {
+                    self.active.set(self.active.get() + 1);
+                }
+                self.open_split(index);
+            }
+            Command::SplitRatio(ratio) => {
+                if let Some(mut st) = self.split.get() {
+                    st.ratio = ratio;
+                    self.split.set(Some(st));
+                }
+            }
+            Command::CloseSplit => self.close_split(),
+            Command::FocusPane(right) => {
+                if let Some(mut st) = self.split.get() {
+                    st.focus_right = right;
+                    self.split.set(Some(st));
+                    if let Some(w) = self.active_webview() {
+                        w.set_focused(!right);
+                    }
+                    if let Some(w) = self.split_webview() {
+                        w.set_focused(right);
+                    }
+                }
+            }
+            Command::NewTabAt(at) => {
+                let webview = self.new_webview(newtab::new_tab_url());
+                let index = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let at = at.min(tabs.len());
+                    tabs.insert(at, Tab::live(webview));
+                    at
+                };
+                if index <= self.active.get() {
+                    self.active.set(self.active.get() + 1);
+                }
+                self.activate(index);
+                self.chrome.borrow_mut().focus_location();
+            }
+            Command::ReloadTab(index) => {
+                let webview = self
+                    .tabs
+                    .borrow()
+                    .get(index)
+                    .and_then(|t| t.webview.clone());
+                match webview {
+                    Some(w) => w.reload(),
+                    None => self.wake(index),
+                }
+            }
+            Command::DuplicateTab(index) => {
+                let url = self.tabs.borrow().get(index).and_then(|t| {
+                    t.webview
+                        .as_ref()
+                        .and_then(|w| w.url())
+                        .or_else(|| t.url.clone())
+                });
+                if let Some(url) = url {
+                    let webview = self.new_webview(url);
+                    let at = {
+                        let mut tabs = self.tabs.borrow_mut();
+                        let at = (index + 1).min(tabs.len());
+                        tabs.insert(at, Tab::live(webview));
+                        at
+                    };
+                    if at <= self.active.get() {
+                        self.active.set(self.active.get() + 1);
+                    }
+                    self.activate(at);
+                }
+            }
+            Command::CloseOthers(index) => {
+                let keep = self.tabs.borrow().get(index).map(|t| t.key);
+                if let Some(keep) = keep {
+                    self.close_split();
+                    self.tabs.borrow_mut().retain(|t| t.key == keep);
+                    self.active.set(usize::MAX);
+                    self.activate(0);
+                }
+            }
+            Command::CloseRight(index) => {
+                self.close_split();
+                let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
+                self.tabs.borrow_mut().truncate(index + 1);
+                let still = self
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .position(|t| Some(t.key) == active_key)
+                    .unwrap_or(index);
+                self.active.set(usize::MAX);
+                self.activate(still);
+            }
+            Command::NewWindow(kind) => match kind.as_str() {
+                "private" => storage::launch(&["--private"]),
+                "guest" => storage::launch(&["--guest"]),
+                "main" => storage::launch(&[]),
+                "" => match storage::profile() {
+                    Some(p) => storage::launch(&["--profile", &p]),
+                    None => storage::launch(&[]),
+                },
+                name => storage::launch(&["--profile", name]),
+            },
+            Command::OpenPrint => self.open_print(),
+            Command::PrintFile(url) => {
+                std::thread::spawn(move || {
+                    let path = std::env::temp_dir()
+                        .join(format!("lumox-print-{}.pdf", std::process::id()));
+                    let bytes = match url::Url::parse(&url) {
+                        Ok(u) if u.scheme() == "file" => {
+                            u.to_file_path().ok().and_then(|p| std::fs::read(p).ok())
+                        }
+                        _ => ureq::get(&url).call().ok().and_then(|r| {
+                            let mut b = Vec::new();
+                            std::io::Read::read_to_end(&mut r.into_reader(), &mut b)
+                                .ok()
+                                .map(|_| b)
+                        }),
+                    };
+                    if let Some(bytes) = bytes {
+                        if std::fs::write(&path, bytes).is_ok() {
+                            print::print_file(&path);
+                        }
+                    }
+                });
+            }
+            Command::RememberPermission(site, feature, allow) => {
+                let mut s = self.settings.borrow_mut();
+                s.site_permissions
+                    .retain(|(a, b, _)| !(*a == site && *b == feature));
+                s.site_permissions.push((site, feature, allow));
+            }
+            Command::Download(url) => {
+                self.begin_download(&url);
+                let mut chrome = self.chrome.borrow_mut();
+                let time = chrome.time();
+                chrome.show_downloads_popover(time);
+            }
             Command::OpenSettings(section) => {
                 let mut chrome = self.chrome.borrow_mut();
                 chrome.open_settings_section(section);
@@ -880,6 +1291,12 @@ impl Lumox {
             "o" if self.modifiers.get().shift_key() => {
                 self.run(Command::OpenPage(PageKind::Bookmarks))
             }
+            "n" if self.modifiers.get().shift_key() => {
+                self.run(Command::NewWindow("private".into()))
+            }
+            "n" => self.run(Command::NewWindow(String::new())),
+            "p" => self.run(Command::OpenPrint),
+            "s" if self.modifiers.get().shift_key() => self.run(Command::ToggleSplit),
             _ => return false,
         }
         self.window.request_redraw();
@@ -893,9 +1310,14 @@ impl Lumox {
         }
     }
 
-    fn handle_mouse_move(&self, webview: &WebView, position: PhysicalPosition<f64>) {
+    fn handle_mouse_move(
+        &self,
+        webview: &WebView,
+        position: PhysicalPosition<f64>,
+        origin: (f32, f32),
+    ) {
         let scale = self.window.scale_factor() as f32;
-        let (ox, oy) = self.chrome.borrow().content_origin();
+        let (ox, oy) = origin;
         let point = Point2D::new(
             position.x as f32 - ox * scale,
             position.y as f32 - oy * scale,
@@ -1022,7 +1444,37 @@ impl Lumox {
             return;
         }
 
-        let Some(webview) = self.active_webview() else {
+        // Split view: the pane under the pointer gets mouse input, the focused
+        // pane gets keys.
+        let pane = self
+            .mouse_logical
+            .get()
+            .and_then(|(x, y)| self.chrome.borrow().pane_at(x, y));
+        let (pointer_webview, origin) = match pane {
+            Some((true, origin)) => (self.split_webview(), origin),
+            Some((false, origin)) => (self.active_webview(), origin),
+            None => (self.active_webview(), self.chrome.borrow().content_origin()),
+        };
+        if let (
+            Some((right, _)),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            },
+        ) = (pane, &event)
+        {
+            if self.split.get().is_some_and(|s| s.focus_right != right) {
+                self.run(Command::FocusPane(right));
+            }
+        }
+        if let Some(right) = pane.map(|(r, _)| r) {
+            self.smooth_right.set(right);
+        }
+        let webview = match &event {
+            WindowEvent::KeyboardInput { .. } => self.focused_webview(),
+            _ => pointer_webview,
+        };
+        let Some(webview) = webview else {
             return;
         };
         match event {
@@ -1030,7 +1482,9 @@ impl Lumox {
                 let keyboard_event = keyboard_event_from_winit(&event, self.modifiers.get());
                 webview.notify_input_event(InputEvent::Keyboard(keyboard_event));
             }
-            WindowEvent::CursorMoved { position, .. } => self.handle_mouse_move(&webview, position),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_mouse_move(&webview, position, origin)
+            }
             WindowEvent::CursorLeft { .. } => {
                 let page: Rect<f32, DevicePixel> = webview.size().into();
                 if page.contains(self.mouse_in_page.get()) {
@@ -1129,6 +1583,123 @@ impl WebViewDelegate for Lumox {
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
         self.window.request_redraw();
     }
+    /// Dropdowns, pickers, alert/confirm/prompt and the page's right-click menu.
+    fn show_embedder_control(&self, webview: WebView, control: servo::EmbedderControl) {
+        use page_controls::{page_rect, PageControl};
+        use servo::EmbedderControl as E;
+        let id = control.id();
+        let now = self.chrome.try_borrow().map(|c| c.time()).unwrap_or(0.0);
+        let item = match control {
+            E::SelectElement(ctrl) => {
+                let p = ctrl.position();
+                PageControl::Select {
+                    at: page_rect(p.min.x, p.min.y, p.max.x, p.max.y),
+                    ctrl,
+                }
+            }
+            E::ColorPicker(picker) => {
+                let p = picker.position();
+                let hex = picker
+                    .current_color()
+                    .map(|c| format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue))
+                    .unwrap_or_else(|| "#8b5cf6".into());
+                PageControl::Color {
+                    at: page_rect(p.min.x, p.min.y, p.max.x, p.max.y),
+                    picker,
+                    hex,
+                }
+            }
+            E::FilePicker(picker) => {
+                let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let exts: Vec<String> = picker
+                    .filter_patterns()
+                    .iter()
+                    .map(|f| f.0.clone())
+                    .collect();
+                let multiple = picker.allow_select_multiple();
+                let slot = result.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    let mut dialog = rfd::FileDialog::new();
+                    if !exts.is_empty() {
+                        dialog = dialog.add_filter("Allowed files", &exts);
+                    }
+                    let picked = if multiple {
+                        dialog.pick_files()
+                    } else {
+                        dialog.pick_file().map(|p| vec![p])
+                    };
+                    *slot.lock().unwrap() = Some(picked);
+                    waker();
+                });
+                PageControl::File { picker, result }
+            }
+            E::SimpleDialog(dialog) => {
+                let origin = webview
+                    .url()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "This page".into());
+                let text = match &dialog {
+                    servo::SimpleDialog::Prompt(p) => p.current_value().to_string(),
+                    _ => String::new(),
+                };
+                PageControl::Dialog {
+                    dialog,
+                    origin,
+                    text,
+                }
+            }
+            E::ContextMenu(menu) => {
+                let p = menu.position();
+                PageControl::Context {
+                    at: page_rect(p.min.x, p.min.y, p.max.x, p.max.y),
+                    menu,
+                    page_url: webview.url().map(|u| u.to_string()),
+                }
+            }
+            E::InputMethod(_) => return,
+        };
+        self.controls.borrow_mut().add(id, item, now);
+        self.window.request_redraw();
+    }
+
+    fn hide_embedder_control(&self, _webview: WebView, id: servo::EmbedderControlId) {
+        self.controls.borrow_mut().hide(id);
+        self.window.request_redraw();
+    }
+
+    /// Camera, location, notifications…: ask once per site and remember.
+    fn request_permission(&self, webview: WebView, request: servo::PermissionRequest) {
+        let site = webview
+            .url()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "This page".into());
+        let feature = request.feature();
+        let name = page_controls::feature_name(feature);
+        let remembered = self
+            .settings
+            .borrow()
+            .site_permissions
+            .iter()
+            .find(|(s, f, _)| *s == site && f == name)
+            .map(|(_, _, allow)| *allow);
+        match remembered {
+            Some(true) => request.allow(),
+            Some(false) => request.deny(),
+            None => {
+                self.controls
+                    .borrow_mut()
+                    .permissions
+                    .push(page_controls::PermissionPrompt {
+                        request,
+                        site,
+                        feature,
+                    });
+                self.window.request_redraw();
+            }
+        }
+    }
+
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: servo::Cursor) {
         // The chrome applies the page's cursor on the next frame.
         self.window.request_redraw();
@@ -1143,6 +1714,19 @@ impl WebViewDelegate for Lumox {
         self.window.request_redraw();
     }
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(tab) = tabs
+                .iter_mut()
+                .find(|t| t.webview.as_ref() == Some(&webview))
+            {
+                tab.load_started = match status {
+                    LoadStatus::Complete => None,
+                    LoadStatus::Started => Some(Instant::now()),
+                    _ => tab.load_started.or(Some(Instant::now())),
+                };
+            }
+        }
         // A new page starts without the old page's icon; letter tile until it sends one.
         if matches!(status, LoadStatus::Started) {
             if let Some(key) = self.tab_key(&webview) {
@@ -1151,7 +1735,7 @@ impl WebViewDelegate for Lumox {
                 }
             }
         }
-        if matches!(status, LoadStatus::Complete) {
+        if matches!(status, LoadStatus::Complete) && storage::mode() == storage::Mode::Normal {
             if let Some(url) = webview.url() {
                 let title = webview.page_title().unwrap_or_default();
                 self.history.borrow_mut().record(url.as_str(), &title);
@@ -1180,12 +1764,25 @@ impl WebViewDelegate for Lumox {
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         let request = load.request();
         if request.is_for_main_frame {
+            // PDFs open in Lumox's own viewer.
+            let path = request.url.as_url().path().to_ascii_lowercase();
+            if path.ends_with(".pdf") && matches!(request.url.scheme(), "http" | "https" | "file") {
+                let url = request.url.as_str().to_string();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                let viewer = pdf_viewer::PdfViewer::open(&url, self.window_waker());
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    chrome.open_pdf(viewer);
+                }
+                self.window.request_redraw();
+                return;
+            }
             // Links to files are downloaded by Lumox instead of shown.
             if downloads::is_download(request.url.as_url()) {
                 let url = request.url.as_str().to_string();
                 let response = WebResourceResponse::new(request.url.as_url().clone());
                 load.intercept(response).cancel();
-                self.downloads.borrow_mut().start(&url);
+                self.begin_download(&url);
                 if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
                     let time = chrome.time();
                     chrome.show_downloads_popover(time);
@@ -1279,7 +1876,30 @@ impl ApplicationHandler<WakerEvent> for App {
 
         let chrome = Chrome::new(&window, event_loop, page_context.clone());
 
+        // Turn on the newer web-platform features servoshell calls "experimental":
+        // many real sites need them to lay out and work properly.
+        let mut preferences = servo::Preferences::default();
+        for pref in [
+            "dom_async_clipboard_enabled",
+            "dom_exec_command_enabled",
+            "dom_fontface_enabled",
+            "dom_indexeddb_enabled",
+            "dom_intersection_observer_enabled",
+            "dom_notification_enabled",
+            "dom_offscreen_canvas_enabled",
+            "dom_permissions_enabled",
+            "dom_storage_manager_api_enabled",
+            "dom_webgl2_enabled",
+            "layout_css_backdrop_filter_enabled",
+            "layout_css_columns_enabled",
+            "layout_css_container_queries_enabled",
+            "layout_css_ellipse_corners_enabled",
+            "layout_css_font_variations_enabled",
+        ] {
+            preferences.set_value(pref, servo::PrefValue::Bool(true));
+        }
         let servo = ServoBuilder::default()
+            .preferences(preferences)
             .event_loop_waker(Box::new(waker.clone()))
             .build();
         servo.setup_logging();
@@ -1299,6 +1919,12 @@ impl ApplicationHandler<WakerEvent> for App {
             history: RefCell::new(History::load()),
             bookmarks: RefCell::new(Bookmarks::load()),
             downloads: RefCell::new(Downloads::load()),
+            controls: RefCell::new(page_controls::PageControls::default()),
+            waker: waker.clone(),
+            split: Cell::new(None),
+            split_ctx: RefCell::new(None),
+            smooth_right: Cell::new(false),
+            print_shot: Rc::new(RefCell::new(None)),
             content,
             user_scripts: RefCell::new(Vec::new()),
             synced: RefCell::new(None),
@@ -1321,7 +1947,8 @@ impl ApplicationHandler<WakerEvent> for App {
         *lumox.me.borrow_mut() = Rc::downgrade(&lumox);
         lumox.sync_extensions(true);
         // On startup: an address given on the command line, else Settings › On startup.
-        let explicit = std::env::args().nth(1).is_some();
+        let explicit = EXPLICIT_ADDRESS.load(std::sync::atomic::Ordering::Relaxed)
+            || storage::mode() != storage::Mode::Normal;
         let (startup, startup_url) = {
             let s = lumox.settings.borrow();
             (s.startup, s.startup_url.clone())
@@ -1350,6 +1977,7 @@ impl ApplicationHandler<WakerEvent> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, _: WakerEvent) {
         if let App::Running(lumox) = self {
             lumox.servo.spin_event_loop();
+            lumox.window.request_redraw();
         }
     }
 

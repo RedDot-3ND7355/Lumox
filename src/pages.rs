@@ -32,7 +32,7 @@ pub fn page(ctx: &egui::Context, id: &str, area: Rect, add: impl FnOnce(&mut egu
         .show(ctx, |ui| {
             let (page, _) = ui.allocate_exact_size(area.size(), Sense::click());
             let painter = ui.painter().with_clip_rect(page);
-            painter.rect_filled(page, CornerRadius::ZERO, Color32::BLACK);
+            painter.rect_filled(page, CornerRadius::ZERO, crate::ui::theme_bg());
             let glow = egui::epaint::Shadow {
                 offset: [0, 0],
                 blur: 160,
@@ -95,8 +95,8 @@ pub fn beam_search(ui: &mut egui::Ui, rect: Rect, id: &str, text: &mut String, h
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.bg_stroke = Stroke::NONE;
         v.widgets.active.bg_stroke = Stroke::NONE;
-        v.selection.stroke = Stroke::NONE;
-        ui.put(
+        v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
+        let r = ui.put(
             field,
             egui::TextEdit::singleline(text)
                 .id(id)
@@ -111,6 +111,7 @@ pub fn beam_search(ui: &mut egui::Ui, rect: Rect, id: &str, text: &mut String, h
                 .min_size(field.size())
                 .desired_width(field.width()),
         );
+        crate::page_controls::text_menu(&r, id, text, false, false);
     });
 }
 
@@ -457,10 +458,13 @@ pub fn neon_slider(
 ) -> bool {
     let label_w = if label.is_some() { 64.0 } else { 0.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(width + label_w, 26.0), Sense::hover());
+    // The track spans the whole width (like the meters above it); the thumb
+    // travels inside it.
     let track = Rect::from_min_max(
-        pos2(rect.left() + 10.0, rect.center().y - 2.5),
-        pos2(rect.left() + width - 10.0, rect.center().y + 2.5),
+        pos2(rect.left(), rect.center().y - 2.5),
+        pos2(rect.left() + width, rect.center().y + 2.5),
     );
+    let travel = track.shrink2(vec2(10.0, 0.0));
     let enabled = ui.is_enabled();
     let hit = Rect::from_min_max(
         pos2(rect.left(), rect.top()),
@@ -478,7 +482,7 @@ pub fn neon_slider(
     let mut changed = false;
     if enabled && (response.dragged() || response.clicked() || response.drag_started()) {
         if let Some(p) = response.interact_pointer_pos() {
-            let f = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let f = ((p.x - travel.left()) / travel.width()).clamp(0.0, 1.0);
             let mut v = min + f * (max - min);
             if step > 0.0 {
                 v = (v / step).round() * step;
@@ -509,7 +513,7 @@ pub fn neon_slider(
     let shown = ui
         .ctx()
         .animate_value_with_time(Id::new(id).with("pos"), f, 0.12);
-    let c = pos2(track.left() + track.width() * shown, track.center().y);
+    let c = pos2(travel.left() + travel.width() * shown, track.center().y);
     let grow = ui.ctx().animate_bool_with_time(
         Id::new(id).with("grow"),
         enabled && (response.hovered() || response.dragged()),

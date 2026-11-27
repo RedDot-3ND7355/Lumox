@@ -40,10 +40,11 @@ enum Item {
     Zoom,
 }
 
-const ITEMS: [Item; 20] = [
+const ITEMS: [Item; 21] = [
     Item::Row("New tab", "Ctrl T", true),
-    Item::Row("New window", "Ctrl N", false),
-    Item::Row("New private window", "Ctrl ⇧ N", false),
+    Item::Row("New window", "Ctrl N", true),
+    Item::Row("New private window", "Ctrl ⇧ N", true),
+    Item::Row("Split view", "Ctrl ⇧ S", true),
     Item::Sep,
     Item::Row("History", "Ctrl H", true),
     Item::Row("Downloads", "Ctrl J", true),
@@ -53,13 +54,13 @@ const ITEMS: [Item; 20] = [
     Item::Sep,
     Item::Zoom,
     Item::Sep,
-    Item::Row("Print…", "Ctrl P", false),
+    Item::Row("Print…", "Ctrl P", true),
     Item::Row("Find and edit", "Ctrl F", false),
     Item::Row("Cast, save and share", "", false),
     Item::Row("More tools", "›", true),
     Item::Sep,
     Item::Row("Settings", "", true),
-    Item::Row("Help", "", false),
+    Item::Row("Help", "", true),
     Item::Row("Exit", "", true),
 ];
 
@@ -107,7 +108,7 @@ impl AppMenu {
     fn tools_rect(&self) -> Rect {
         let panel = self.panel_rect();
         Rect::from_min_size(
-            pos2(panel.left() - 236.0, panel.top() + 475.0),
+            pos2(panel.left() - 236.0, panel.top() + 511.0),
             vec2(228.0, 4.0 * ROW + 16.0),
         )
     }
@@ -231,6 +232,17 @@ impl AppMenu {
                                         commands.push(Command::OpenPage(PageKind::Settings))
                                     }
                                     "Exit" => commands.push(Command::Exit),
+                                    "New window" => {
+                                        commands.push(Command::NewWindow(String::new()))
+                                    }
+                                    "New private window" => {
+                                        commands.push(Command::NewWindow("private".into()))
+                                    }
+                                    "Split view" => commands.push(Command::ToggleSplit),
+                                    "Print…" => commands.push(Command::OpenPrint),
+                                    "Help" => commands.push(Command::OpenUrl(
+                                        "https://github.com/RedDot-3ND7355/Lumox".into(),
+                                    )),
                                     _ => {}
                                 }
                                 if *label == "More tools" {

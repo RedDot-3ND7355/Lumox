@@ -16,7 +16,7 @@ use crate::ui::{
 
 const STEPS: [(&str, &str, &str); 5] = [
     ("Welcome to Lumox", "Chromium-class browsing, rebuilt in Rust and rendered by Servo. Takes about a minute to set up.", "Get started"),
-    ("Bring your stuff over", "Import bookmarks from the browser you use now. History and passwords follow in a later build.", "Import and continue"),
+    ("Bring your stuff over", "Import bookmarks from the browser you use now. Passwords can be imported from a .csv in the password manager.", "Import and continue"),
     ("Pick your glow", "Choose the rim colours for tabs, the address bar and focused controls. You can change this later in Appearance.", "Continue"),
     ("Built in, no store needed", "These come with the browser. Neon controls stays off unless you want it.", "Continue"),
     ("You're all set", "Lumox can't make itself the default browser yet (that needs the installer), so set it in Windows Settings › Default apps.", "Start browsing"),
@@ -542,13 +542,17 @@ fn builtins(ui: &mut egui::Ui, body: Rect, settings: &mut Settings) {
             Some(1),
         ),
         ("Tab freezer", "Unloads idle background tabs", Some(2)),
-        ("Pop-up blocking", "Coming in a later build", None),
-        ("Smooth scrolling", "Coming in a later build", None),
         (
-            "Neon controls",
-            "Restyles plain, unstyled pages · later",
-            None,
+            "Pop-up blocking",
+            "Stops windows you didn't ask for",
+            Some(3),
         ),
+        (
+            "Smooth scrolling",
+            "Eased, inertial page scrolling",
+            Some(4),
+        ),
+        ("Neon controls", "Restyles plain, unstyled pages", Some(5)),
     ];
     for (i, (name, desc, key)) in items.into_iter().enumerate() {
         let rect = Rect::from_min_size(
@@ -591,7 +595,10 @@ fn builtins(ui: &mut egui::Ui, body: Rect, settings: &mut Settings) {
                 let value = match k {
                     0 => &mut settings.block_ads,
                     1 => &mut settings.block_miners,
-                    _ => &mut settings.auto_freeze,
+                    2 => &mut settings.auto_freeze,
+                    3 => &mut settings.block_popups,
+                    4 => &mut settings.smooth_scroll,
+                    _ => &mut settings.neon_controls,
                 };
                 if crate::extensions_page::toggle(ui, tg, &id, *value).clicked() {
                     *value = !*value;

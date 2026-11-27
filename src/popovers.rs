@@ -31,6 +31,10 @@ pub enum Popover {
     },
     /// Downloads list (empty until Servo's download support lands).
     Downloads,
+    /// The profile card: this profile, other profiles, add one, guest window.
+    Profile {
+        adding: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -63,6 +67,10 @@ impl Popovers {
             Popover::SiteInfo(_) => 290.0,
             Popover::Bookmark { .. } => 250.0,
             Popover::Downloads => 300.0,
+            Popover::Profile { adding } => {
+                let n = crate::storage::profiles().len() as f32;
+                200.0 + n * 46.0 + if adding.is_some() { 52.0 } else { 0.0 } + 40.0
+            }
         };
         Some(Rect::from_min_size(self.anchor, vec2(340.0, height)))
     }
@@ -239,7 +247,7 @@ impl Popovers {
                                 v.widgets.inactive.bg_stroke = Stroke::NONE;
                                 v.widgets.hovered.bg_stroke = Stroke::NONE;
                                 v.widgets.active.bg_stroke = Stroke::NONE;
-                                v.selection.stroke = Stroke::NONE;
+                                v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
                                 ui.put(
                                     field.shrink2(vec2(10.0, 7.0)),
                                     egui::TextEdit::singleline(title)
@@ -474,6 +482,241 @@ impl Popovers {
                         }
                         if open_manager {
                             commands.push(Command::OpenPage(crate::pages::PageKind::Downloads));
+                            close = true;
+                        }
+                    }
+                    Some(Popover::Profile { adding }) => {
+                        // Who you are.
+                        let name = crate::storage::profile().unwrap_or_else(|| {
+                            std::env::var("USERNAME").unwrap_or_else(|_| "You".into())
+                        });
+                        let av = Rect::from_min_size(inner.min, vec2(44.0, 44.0));
+                        let t = ui.input(|i| i.time) as f32;
+                        crate::ui::conic_rim(&painter, av, 22.0, &crate::ui::RIM, t);
+                        painter.circle_filled(av.center(), 20.5, Color32::from_rgb(10, 10, 13));
+                        let letter = name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_default();
+                        painter.text(
+                            av.center(),
+                            Align2::CENTER_CENTER,
+                            letter,
+                            FontId::new(15.0, semibold()),
+                            Color32::WHITE,
+                        );
+                        painter.text(
+                            pos2(av.right() + 14.0, av.top() + 4.0),
+                            Align2::LEFT_TOP,
+                            crate::ui::truncate(&name, 22),
+                            FontId::new(15.0, semibold()),
+                            PAGE_TEXT,
+                        );
+                        let status = match crate::storage::mode() {
+                            crate::storage::Mode::Private => "Private window",
+                            crate::storage::Mode::Guest => "Guest window",
+                            crate::storage::Mode::Normal => "Local profile · saved on this PC",
+                        };
+                        painter.text(
+                            pos2(av.right() + 14.0, av.top() + 25.0),
+                            Align2::LEFT_TOP,
+                            status,
+                            FontId::proportional(12.0),
+                            MUTED,
+                        );
+                        let mut y = av.bottom() + 18.0;
+                        painter.text(
+                            pos2(inner.left(), y),
+                            Align2::LEFT_TOP,
+                            "OTHER PROFILES",
+                            FontId::monospace(11.0),
+                            LABEL,
+                        );
+                        y += 22.0;
+                        let current = crate::storage::profile();
+                        let mut others: Vec<String> = crate::storage::profiles();
+                        if current.is_some() {
+                            others.insert(0, String::new()); // the main profile
+                        }
+                        others.retain(|p| Some(p) != current.as_ref());
+                        for p in &others {
+                            let row = Rect::from_min_size(
+                                pos2(inner.left() - 6.0, y),
+                                vec2(inner.width() + 12.0, 42.0),
+                            );
+                            let r = ui.interact(
+                                row,
+                                Id::new(("lumox_pop_prof", p.as_str())),
+                                Sense::click(),
+                            );
+                            if r.hovered() {
+                                painter.rect_filled(
+                                    row,
+                                    CornerRadius::same(12),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                );
+                            }
+                            let label = if p.is_empty() {
+                                "Main profile".to_string()
+                            } else {
+                                p.clone()
+                            };
+                            let tile = Rect::from_min_size(
+                                pos2(row.left() + 8.0, row.center().y - 14.0),
+                                Vec2::splat(28.0),
+                            );
+                            let hash = label
+                                .bytes()
+                                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+                            painter.rect_filled(
+                                tile,
+                                CornerRadius::same(9),
+                                crate::ui::spectrum_at((hash % 1000) as f32 / 1000.0),
+                            );
+                            painter.text(
+                                tile.center(),
+                                Align2::CENTER_CENTER,
+                                label
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_default(),
+                                FontId::new(12.0, semibold()),
+                                Color32::BLACK,
+                            );
+                            painter.text(
+                                pos2(tile.right() + 12.0, row.center().y),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                FontId::proportional(14.0),
+                                PAGE_TEXT,
+                            );
+                            if r.clicked() {
+                                commands.push(Command::NewWindow(if p.is_empty() {
+                                    "main".into()
+                                } else {
+                                    p.clone()
+                                }));
+                                close = true;
+                            }
+                            y += 46.0;
+                        }
+                        // + Add profile.
+                        if adding.is_some() {
+                            {
+                                let text = adding.as_mut().unwrap();
+                                let field = Rect::from_min_size(
+                                    pos2(inner.left(), y),
+                                    vec2(inner.width() - 80.0, 38.0),
+                                );
+                                painter.rect_filled(
+                                    field,
+                                    CornerRadius::same(12),
+                                    Color32::from_rgb(10, 10, 13),
+                                );
+                                painter.rect_stroke(
+                                    field,
+                                    CornerRadius::same(12),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(139, 92, 246)),
+                                    StrokeKind::Inside,
+                                );
+                                let resp = crate::page_controls::bare_edit(
+                                    ui,
+                                    field.shrink2(vec2(12.0, 9.0)),
+                                    "lumox_new_profile",
+                                    text,
+                                    FontId::proportional(14.0),
+                                );
+                                resp.request_focus();
+                                let ok = Rect::from_min_size(
+                                    pos2(field.right() + 8.0, y),
+                                    vec2(72.0, 38.0),
+                                );
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|c| {
+                                        c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_'
+                                    })
+                                    .collect::<String>()
+                                    .trim()
+                                    .to_string();
+                                if (pages::white_pill(ui, ok, "lumox_new_profile_ok", "Create")
+                                    .clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                    && !clean.is_empty()
+                                {
+                                    crate::storage::add_profile(&clean);
+                                    commands.push(Command::NewWindow(clean));
+                                    close = true;
+                                }
+                                y += 52.0;
+                            }
+                        } else {
+                            {
+                                let row = Rect::from_min_size(
+                                    pos2(inner.left() - 6.0, y),
+                                    vec2(inner.width() + 12.0, 42.0),
+                                );
+                                let r =
+                                    ui.interact(row, Id::new("lumox_pop_add_prof"), Sense::click());
+                                if r.hovered() {
+                                    painter.rect_filled(
+                                        row,
+                                        CornerRadius::same(12),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                    );
+                                }
+                                painter.text(
+                                    pos2(row.left() + 22.0, row.center().y),
+                                    Align2::CENTER_CENTER,
+                                    "+",
+                                    FontId::proportional(18.0),
+                                    Color32::from_rgb(196, 181, 253),
+                                );
+                                painter.text(
+                                    pos2(row.left() + 48.0, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Add profile",
+                                    FontId::proportional(14.0),
+                                    PAGE_TEXT,
+                                );
+                                if r.clicked() {
+                                    *adding = Some(String::new());
+                                }
+                                y += 46.0;
+                            }
+                        }
+                        painter.line_segment(
+                            [pos2(inner.left(), y + 4.0), pos2(inner.right(), y + 4.0)],
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+                            ),
+                        );
+                        y += 12.0;
+                        let half = (inner.width() - 8.0) / 2.0;
+                        let guest = Rect::from_min_size(pos2(inner.left(), y), vec2(half, 38.0));
+                        let private = Rect::from_min_size(
+                            pos2(inner.left() + half + 8.0, y),
+                            vec2(half, 38.0),
+                        );
+                        if pages::ghost_pill(ui, guest, "lumox_pop_guest", "Guest window", true)
+                            .clicked()
+                        {
+                            commands.push(Command::NewWindow("guest".into()));
+                            close = true;
+                        }
+                        if pages::ghost_pill(
+                            ui,
+                            private,
+                            "lumox_pop_private",
+                            "Private window",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            commands.push(Command::NewWindow("private".into()));
                             close = true;
                         }
                     }

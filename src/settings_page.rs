@@ -317,13 +317,41 @@ impl SettingsPage {
                             }
                         },
                     );
-                    row(
-                        ui,
-                        "Site permissions",
-                        "Camera, microphone, location and notifications",
-                        false,
-                        soon,
-                    );
+                    let remembered = s.site_permissions.len();
+                    let sub = if remembered == 0 {
+                        "Sites ask before using your camera, microphone, location or notifications"
+                            .to_string()
+                    } else {
+                        format!(
+                            "{remembered} remembered choice{}",
+                            if remembered == 1 { "" } else { "s" }
+                        )
+                    };
+                    row(ui, "Site permissions", &sub, false, |ui| {
+                        if pill(ui, "Reset all", remembered > 0) {
+                            s.site_permissions.clear();
+                        }
+                    });
+                    let mut forget = None;
+                    for (k, (site, feature, allowed)) in s.site_permissions.iter().enumerate() {
+                        let title = format!("{site} · {feature}");
+                        row(
+                            ui,
+                            &title,
+                            if *allowed { "Allowed" } else { "Blocked" },
+                            false,
+                            |ui| {
+                                ui.push_id(("lumox_perm", k), |ui| {
+                                    if pill(ui, "Forget", true) {
+                                        forget = Some(k);
+                                    }
+                                });
+                            },
+                        );
+                    }
+                    if let Some(k) = forget {
+                        s.site_permissions.remove(k);
+                    }
                     row(
                         ui,
                         "Send a \"Do Not Track\" request",
@@ -409,13 +437,15 @@ impl SettingsPage {
                         "Black blends the browser into the page edges",
                         false,
                         |ui| {
-                            let _ = pages::segmented(
+                            if let Some(i) = pages::segmented(
                                 ui,
                                 "lumox_set_theme",
                                 &["Black", "Midnight", "Graphite"],
-                                0,
-                                &[true, false, false],
-                            );
+                                s.theme as usize,
+                                &[true, true, true],
+                            ) {
+                                s.theme = i as u8;
+                            }
                         },
                     );
                     row(
@@ -492,13 +522,15 @@ impl SettingsPage {
                         "Horizontal strip or a vertical sidebar",
                         true,
                         |ui| {
-                            let _ = pages::segmented(
+                            if let Some(i) = pages::segmented(
                                 ui,
                                 "lumox_set_tabs",
                                 &["Horizontal", "Vertical"],
-                                0,
-                                &[true, false],
-                            );
+                                s.vertical_tabs as usize,
+                                &[true, true],
+                            ) {
+                                s.vertical_tabs = i == 1;
+                            }
                         },
                     );
                 });
@@ -759,7 +791,14 @@ impl SettingsPage {
                             );
                         },
                     );
-                    row(ui, "Ask where to save each file", "", false, soon);
+                    toggle_row(
+                        ui,
+                        "Ask where to save each file",
+                        "",
+                        "lumox_set_askdl",
+                        &mut s.ask_download,
+                        false,
+                    );
                     row(
                         ui,
                         "Download manager",
@@ -964,7 +1003,7 @@ impl SettingsPage {
             v.widgets.inactive.bg_stroke = Stroke::NONE;
             v.widgets.hovered.bg_stroke = Stroke::NONE;
             v.widgets.active.bg_stroke = Stroke::NONE;
-            v.selection.stroke = Stroke::NONE;
+            v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(draft)
@@ -1268,8 +1307,8 @@ fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width:
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.bg_stroke = Stroke::NONE;
         v.widgets.active.bg_stroke = Stroke::NONE;
-        v.selection.stroke = Stroke::NONE;
-        ui.put(
+        v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
+        let r = ui.put(
             inner,
             egui::TextEdit::singleline(text)
                 .id(id)
@@ -1278,6 +1317,7 @@ fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width:
                 .vertical_align(egui::Align::Center)
                 .hint_text(crate::ui::truncate(hint, 40)),
         );
+        crate::page_controls::text_menu(&r, id, text, false, false);
     });
 }
 

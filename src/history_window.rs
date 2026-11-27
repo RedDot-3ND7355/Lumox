@@ -181,8 +181,8 @@ impl HistoryWindow {
             v.widgets.inactive.bg_stroke = Stroke::NONE;
             v.widgets.hovered.bg_stroke = Stroke::NONE;
             v.widgets.active.bg_stroke = Stroke::NONE;
-            v.selection.stroke = Stroke::NONE;
-            ui.put(
+            v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
+            let r = ui.put(
                 field,
                 egui::TextEdit::singleline(&mut self.search)
                     .id(id)
@@ -193,6 +193,7 @@ impl HistoryWindow {
                     .min_size(field.size())
                     .desired_width(field.width()),
             );
+            crate::page_controls::text_menu(&r, id, &mut self.search, false, false);
         });
     }
 

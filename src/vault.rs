@@ -84,6 +84,70 @@ impl Vault {
         self.save();
     }
 
+    /// Import a password CSV exported from Chrome, Edge, Brave, Firefox or Bitwarden
+    /// (columns found by header name: url/origin, username/login, password).
+    /// Logins already in the vault are skipped. Returns how many were added.
+    pub fn import_csv(&mut self, text: &str) -> Result<usize, String> {
+        let rows = parse_csv(text);
+        let Some(header) = rows.first() else {
+            return Err("The file is empty.".into());
+        };
+        let col = |names: &[&str]| {
+            header
+                .iter()
+                .position(|h| names.iter().any(|n| h.trim().eq_ignore_ascii_case(n)))
+        };
+        let url = col(&["url", "origin", "login_uri", "website", "web site"]);
+        let name = col(&["name", "title"]);
+        let user = col(&["username", "login", "login_username", "user", "email"]);
+        let pass = col(&["password", "login_password"]);
+        let (Some(user), Some(pass)) = (user, pass) else {
+            return Err("No username and password columns were found in that file.".into());
+        };
+        let mut added = 0;
+        for row in rows.iter().skip(1) {
+            let get = |i: Option<usize>| i.and_then(|i| row.get(i)).map(|s| s.trim().to_string());
+            let password = get(Some(pass)).unwrap_or_default();
+            if password.is_empty() {
+                continue;
+            }
+            let raw_site = get(url)
+                .filter(|s| !s.is_empty())
+                .or_else(|| get(name))
+                .unwrap_or_default();
+            let site = raw_site
+                .split("://")
+                .last()
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("www.")
+                .to_string();
+            if site.is_empty() {
+                continue;
+            }
+            let username = get(Some(user)).unwrap_or_default();
+            if self
+                .logins
+                .iter()
+                .any(|l| l.site == site && l.username == username && l.password == password)
+            {
+                continue;
+            }
+            self.logins.push(Login {
+                site,
+                username,
+                password,
+            });
+            added += 1;
+        }
+        self.logins
+            .sort_by(|a, b| a.site.cmp(&b.site).then(a.username.cmp(&b.username)));
+        self.save();
+        Ok(added)
+    }
+
     pub fn update(&mut self, index: usize, login: Login) {
         if let Some(slot) = self.logins.get_mut(index) {
             *slot = login;
@@ -281,4 +345,46 @@ mod protect {
     pub fn decrypt(_: &[u8]) -> Result<Vec<u8>, String> {
         Err("no secure storage on this system yet".into())
     }
+}
+
+/// A small RFC 4180 CSV reader: quoted fields, doubled quotes, newlines inside quotes.
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => field.push(c),
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|f| !f.is_empty()) {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
 }

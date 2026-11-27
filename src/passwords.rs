@@ -44,6 +44,8 @@ pub struct PasswordManager {
     /// When the selection last changed (the detail panel slides in).
     picked_at: f64,
     copied: Option<(&'static str, f64)>,
+    /// Result of the last CSV import, shown briefly under the header.
+    import_note: Option<(String, f64)>,
 }
 
 /// What the page asks the browser to do.
@@ -321,9 +323,41 @@ impl PasswordManager {
             pos2(add.left() - 10.0 - import_w, y - 17.0),
             vec2(import_w, 34.0),
         );
-        let _ = act(ui, import, "pw_import", "Import", false);
         ui.interact(import, Id::new("lumox_pw_import_tip"), Sense::hover())
-            .on_hover_text("Importing passwords from other browsers is coming in a later build");
+            .on_hover_text(
+                "Import a passwords .csv exported from Chrome, Edge, Firefox or Bitwarden",
+            );
+        if let Some((note, at)) = &self.import_note {
+            if now - at < 5.0 {
+                painter.text(
+                    pos2(import.right(), import.bottom() + 14.0),
+                    Align2::RIGHT_CENTER,
+                    note,
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(196, 181, 253),
+                );
+                ui.ctx().request_repaint();
+            }
+        }
+        if act(ui, import, "pw_import", "Import", true) {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Passwords CSV", &["csv"])
+                .set_title("Import passwords")
+                .pick_file()
+            {
+                let result = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| vault.import_csv(&text));
+                self.import_note = Some((
+                    match result {
+                        Ok(0) => "No new passwords in that file".to_string(),
+                        Ok(n) => format!("Imported {n} password{}", if n == 1 { "" } else { "s" }),
+                        Err(e) => e,
+                    },
+                    now,
+                ));
+            }
+        }
         let search_w = (import.left() - 14.0 - (badge.right() + 14.0)).min(240.0);
         if search_w > 120.0 {
             let search = Rect::from_min_size(
@@ -1101,8 +1135,8 @@ fn plain_field(
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.bg_stroke = Stroke::NONE;
         v.widgets.active.bg_stroke = Stroke::NONE;
-        v.selection.stroke = Stroke::NONE;
-        ui.put(
+        v.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
+        let r = ui.put(
             rect,
             egui::TextEdit::singleline(text)
                 .id(Id::new(id))
@@ -1118,6 +1152,7 @@ fn plain_field(
                         .color(Color32::from_rgb(113, 113, 122)),
                 ),
         );
+        crate::page_controls::text_menu(&r, Id::new(id), text, false, password);
     });
 }
 

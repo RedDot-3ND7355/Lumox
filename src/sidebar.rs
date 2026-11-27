@@ -229,12 +229,17 @@ impl Sidebar {
                 Color32::from_rgb(34, 211, 238),
             ];
             let flow = (t / 4.0).fract();
-            // Glow: 0 0 12px violet, 0 0 26px cyan.
-            for (w, a, c) in [(26.0_f32, 0.10_f32, colors[0]), (12.0, 0.22, colors[1])] {
-                painter.line_segment(
-                    [pos2(x, top), pos2(x, top + h)],
-                    Stroke::new(w, with_alpha(c, (255.0 * a * alpha) as u8)),
-                );
+            // box-shadow: 0 0 12px #8b5cf6, 0 0 26px #22d3ee88 — soft blurred
+            // glows that follow the 3 px line.
+            let line = Rect::from_min_max(pos2(x - 1.5, top), pos2(x + 1.5, top + h));
+            for (blur, c, a) in [(26u8, colors[0], 0.45_f32), (12u8, colors[1], 0.85)] {
+                let glow = egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur,
+                    spread: 0,
+                    color: with_alpha(c, (255.0 * a * alpha) as u8),
+                };
+                painter.add(glow.as_shape(line, 2u8));
             }
             let steps = 48;
             for k in 0..steps {
@@ -247,10 +252,26 @@ impl Sidebar {
                     Stroke::new(3.0_f32, with_alpha(c, (255.0 * alpha) as u8)),
                 );
             }
+            // Rounded ends (border-radius: 99px).
+            for (y, f) in [(top, flow), (top + h, (0.5 + flow).fract())] {
+                let c = crate::ui::gradient_at(&colors, f);
+                painter.circle_filled(pos2(x, y), 1.5, with_alpha(c, (255.0 * alpha) as u8));
+            }
+        }
+
+        // The page slides aside smoothly when the sidebar is pinned or unpinned.
+        let push = ctx.animate_bool_with_time(
+            Id::new("lumox_rail_push"),
+            settings.sidebar_pinned,
+            0.55 * motion.max(0.01),
+        );
+        let reserved = RAIL_WIDTH * spring(push).max(0.0);
+        if push > 0.0 && push < 1.0 {
+            ctx.request_repaint();
         }
 
         if fade <= 0.01 && linear <= 0.01 {
-            return 0.0;
+            return reserved;
         }
 
         // ── Icon rail ───────────────────────────────────────────────────────
@@ -323,16 +344,25 @@ impl Sidebar {
                     let grow = hover_grow(ui, response.id, response.hovered());
                     let stroke_color = if on { *color } else { DIM };
                     if on {
-                        // drop-shadow(0 0 6px c) drop-shadow(0 0 14px c)
-                        for (w, a) in [(9.0_f32, 34u8), (5.0, 70)] {
-                            panel_icon(
-                                &painter,
-                                *panel,
-                                r.center(),
-                                22.0 * grow,
-                                Stroke::new(w, with_alpha(*color, a)),
-                            );
+                        // drop-shadow(0 0 6px c) drop-shadow(0 0 14px c): a soft halo
+                        // around the glyph plus a faint wide copy of its strokes.
+                        let halo = Rect::from_center_size(r.center(), Vec2::splat(18.0));
+                        for (blur, a) in [(14u8, 80u8), (6u8, 60u8)] {
+                            let g = egui::epaint::Shadow {
+                                offset: [0, 0],
+                                blur,
+                                spread: 0,
+                                color: with_alpha(*color, a),
+                            };
+                            painter.add(g.as_shape(halo, 9u8));
                         }
+                        panel_icon(
+                            &painter,
+                            *panel,
+                            r.center(),
+                            22.0 * grow,
+                            Stroke::new(3.5_f32, with_alpha(*color, 45)),
+                        );
                     }
                     panel_icon(
                         &painter,
@@ -594,11 +624,7 @@ impl Sidebar {
                 });
         }
 
-        if settings.sidebar_pinned {
-            RAIL_WIDTH
-        } else {
-            0.0
-        }
+        reserved
     }
 
     fn cleaner_panel(

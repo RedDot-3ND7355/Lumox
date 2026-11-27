@@ -238,8 +238,23 @@ impl Downloads {
 
     /// Start downloading `url` (newest first in the list).
     pub fn start(&mut self, url: &str) {
+        self.start_to(url, None);
+    }
+
+    /// The file name a download of `url` would get.
+    pub fn suggested_name(url: &str) -> String {
+        file_name_from_url(url)
+    }
+
+    /// Start downloading `url` into `path` (or the download folder when None).
+    pub fn start_to(&mut self, url: &str, path: Option<PathBuf>) {
         let id = self.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        let name = file_name_from_url(url);
+        let name = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_name_from_url(url));
+        let path = path.unwrap_or_else(|| self.folder().join(&name));
         info!("Download {id}: {url}");
         self.items.insert(
             0,
@@ -247,7 +262,7 @@ impl Downloads {
                 id,
                 url: url.to_string(),
                 name: name.clone(),
-                path: self.folder().join(&name),
+                path,
                 received: 0,
                 total: 0,
                 state: State::Queued,

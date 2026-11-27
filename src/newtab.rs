@@ -116,9 +116,92 @@ fn engine() -> (&'static str, &'static str, &'static str) {
     ENGINES[ENGINE.load(std::sync::atomic::Ordering::Relaxed) as usize]
 }
 
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Private and guest windows get their own new-tab page.
+pub fn set_mode(mode: crate::storage::Mode) {
+    let v = match mode {
+        crate::storage::Mode::Normal => 0,
+        crate::storage::Mode::Private => 1,
+        crate::storage::Mode::Guest => 2,
+    };
+    MODE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The private-window page, from the Private mockup (guest gets the amber version).
+const PRIVATE_HTML: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>New Tab</title>
+<style>
+  html,body{margin:0;height:100%;background:#050409;color:#e4e4e7;font-family:Inter,'Segoe UI Variable','Segoe UI',system-ui,sans-serif}
+  @keyframes drift{0%,100%{transform:translate(-50%,0) scale(1)}50%{transform:translate(-46%,-16px) scale(1.1)}}
+  .glow{position:fixed;left:50%;top:60px;width:700px;height:320px;border-radius:50%;background:radial-gradient(closest-side,__G1__,__G2__ 55%,#05040900);animation:drift 16s ease-in-out infinite}
+  main{position:relative;max-width:720px;margin:0 auto;padding:110px 24px;display:flex;flex-direction:column;gap:30px}
+  .icon{width:72px;height:72px;border-radius:22px;display:grid;place-items:center;background:__A__1f;border:1px solid __A__55;box-shadow:0 0 40px __A__55}
+  h1{margin:0;font-size:40px;font-weight:600;letter-spacing:-.03em;color:#fafafa}
+  .lead{font-size:16px;line-height:1.6;color:#a1a1aa;margin-top:12px}
+  .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+  .card{padding:20px;border-radius:18px;border:1px solid #ffffff10;background:#0a0910}
+  .t{font-size:14px;font-weight:600;color:#fafafa;margin-bottom:10px}
+  .l{font-size:13.5px;line-height:1.8;color:#a1a1aa}
+  form{margin:0}
+  .search{display:flex;align-items:center;height:52px;border-radius:999px;border:1.5px solid __A__66;background:#07060c;padding:0 20px;box-shadow:0 0 26px __A__33}
+  input{flex:1;background:transparent;border:0;outline:none;color:#fafafa;caret-color:__A__;font:15px Inter,'Segoe UI',sans-serif}
+</style></head>
+<body><div class="glow"></div>
+<main>
+  <div class="icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="__A__" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">__ICON__</svg></div>
+  <div><h1>__TITLE__</h1><div class="lead">__LEAD__</div></div>
+  <form action="https://duckduckgo.com/" method="get"><div class="search"><input name="q" autocomplete="off" placeholder="__PLACEHOLDER__"></div></form>
+  <div class="cards">
+    <div class="card"><div class="t">Not saved</div><div class="l">__NOT__</div></div>
+    <div class="card"><div class="t">Still visible to</div><div class="l">Websites you visit<br>Your employer or school<br>Your internet provider</div></div>
+  </div>
+</main></body></html>"##;
+
+fn private_html() -> String {
+    let private = MODE.load(std::sync::atomic::Ordering::Relaxed) == 1;
+    let (accent, g1, g2, icon, title, lead, not_saved, placeholder) = if private {
+        (
+            "#a855f7",
+            "#7c3aed40",
+            "#4338ca22",
+            "<path d='M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z'/><circle cx='12' cy='12' r='3'/><path d='M4 4l16 16'/>",
+            "You're browsing privately",
+            "Others using this device won't see your activity. Downloads and bookmarks are kept.",
+            "Browsing history<br>Cookies and site data<br>Info entered in forms",
+            "Search privately or enter address",
+        )
+    } else {
+        (
+            "#f59e0b",
+            "#d9770640",
+            "#b4530922",
+            "<circle cx='12' cy='8' r='4'/><path d='M4 21a8 8 0 0 1 16 0'/>",
+            "You're browsing as a guest",
+            "A fresh, empty profile. Everything is deleted when you close this window.",
+            "Browsing history<br>Bookmarks and downloads list<br>Cookies and settings",
+            "Search or enter address",
+        )
+    };
+    PRIVATE_HTML
+        .replace("__A__", accent)
+        .replace("__G1__", g1)
+        .replace("__G2__", g2)
+        .replace("__ICON__", icon)
+        .replace("__TITLE__", title)
+        .replace("__LEAD__", lead)
+        .replace("__NOT__", not_saved)
+        .replace("__PLACEHOLDER__", placeholder)
+}
+
 pub fn new_tab_url() -> Url {
     // The page's search box uses the search engine chosen in Settings.
-    let html = NEW_TAB_HTML.replace("https://duckduckgo.com/", engine().1);
+    let base = if MODE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        NEW_TAB_HTML.to_string()
+    } else {
+        private_html()
+    };
+    let html = base.replace("https://duckduckgo.com/", engine().1);
     Url::parse(&format!(
         "data:text/html;charset=utf-8,{}",
         percent_encode(&html)

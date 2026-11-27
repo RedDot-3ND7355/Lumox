@@ -63,17 +63,38 @@ impl Source {
     }
 
     /// Where this browser keeps its bookmarks for the default profile.
-    fn path(self) -> Option<PathBuf> {
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-        let dir = match self {
-            Source::Chrome => base.join("Google").join("Chrome"),
-            Source::Edge => base.join("Microsoft").join("Edge"),
+    /// Every profile's bookmarks file ("Default", "Profile 1", …), newest first.
+    fn paths(self) -> Vec<PathBuf> {
+        let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+            return Vec::new();
         };
-        Some(dir.join("User Data").join("Default").join("Bookmarks"))
+        let user_data = match self {
+            Source::Chrome => base.join("Google").join("Chrome").join("User Data"),
+            Source::Edge => base.join("Microsoft").join("Edge").join("User Data"),
+        };
+        let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&user_data) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !(name == "Default" || name.starts_with("Profile ")) {
+                    continue;
+                }
+                for file in ["Bookmarks", "Bookmarks.bak"] {
+                    let path = entry.path().join(file);
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        found.push((modified, path));
+                        break;
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().map(|(_, p)| p).collect()
     }
 
     pub fn is_available(self) -> bool {
-        self.path().is_some_and(|p| p.exists())
+        !self.paths().is_empty()
     }
 }
 
@@ -234,12 +255,35 @@ impl Bookmarks {
     /// becomes a Lumox folder (sub-folders are flattened into it).
     /// Pages already saved are skipped. Returns how many were added.
     pub fn import(&mut self, source: Source) -> Result<usize, String> {
-        let path = source.path().ok_or("Can't find your user folder")?;
-        let text = std::fs::read_to_string(&path)
-            .map_err(|_| format!("No {} bookmarks found", source.name()))?;
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|_| format!("{}'s bookmarks file couldn't be read", source.name()))?;
-        let roots = json.get("roots").ok_or("Unexpected bookmarks file")?;
+        let paths = source.paths();
+        if paths.is_empty() {
+            return Err(format!("No {} bookmarks found on this PC", source.name()));
+        }
+        let mut added = 0;
+        let mut read_any = false;
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(roots) = json.get("roots") else {
+                continue;
+            };
+            read_any = true;
+            added += self.import_roots(roots);
+        }
+        if !read_any {
+            return Err(format!(
+                "{}'s bookmarks file couldn't be read",
+                source.name()
+            ));
+        }
+        Ok(added)
+    }
+
+    fn import_roots(&mut self, roots: &Value) -> usize {
         let mut added = 0;
         for (root, target) in [("bookmark_bar", BAR), ("other", OTHER), ("synced", OTHER)] {
             let Some(children) = roots
@@ -268,7 +312,7 @@ impl Bookmarks {
                 }
             }
         }
-        Ok(added)
+        added
     }
 
     fn import_url(&mut self, folder: &str, node: &Value) -> usize {

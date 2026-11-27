@@ -87,6 +87,14 @@ pub struct Settings {
     pub net_limit_mbps: u32,
     /// Built-in extensions pinned to the sidebar ("ads", "miner", "popups", "smooth", "neon").
     pub pinned_ext: Vec<String>,
+    /// Remembered permission answers: (site, feature, allowed).
+    pub site_permissions: Vec<(String, String, bool)>,
+    /// Tabs in a column on the left (the Vertical Tabs mockup).
+    pub vertical_tabs: bool,
+    /// 0 Black, 1 Midnight, 2 Graphite.
+    pub theme: u8,
+    /// Ask where to save each download.
+    pub ask_download: bool,
 }
 
 impl Default for Settings {
@@ -130,6 +138,10 @@ impl Default for Settings {
             net_limit: false,
             net_limit_mbps: 10,
             pinned_ext: vec!["ads".into()],
+            site_permissions: Vec::new(),
+            vertical_tabs: false,
+            theme: 0,
+            ask_download: false,
         }
     }
 }
