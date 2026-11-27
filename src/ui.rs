@@ -371,7 +371,29 @@ impl Chrome {
             // ── Password manager (modal glass window) ────────────────────────
             let screen = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
             passwords.show(ctx, screen, vault);
-            history_window.show(ctx, screen, history, &mut commands);
+            // History is a page over the web content (the toolbar and sidebar stay usable).
+            let history_out = history_window.show(ctx, content_rect, history, &mut commands);
+            // Keep the sidebar (rail + panel) above the History page.
+            for layer in ["lumox_rail", "lumox_panel_area"] {
+                ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
+            }
+            if history_out.open_cleaner {
+                history_window.close();
+                sidebar.open_panel(SidePanel::Cleaner);
+            }
+            // Navigating anywhere leaves the History page.
+            if commands.iter().any(|c| {
+                matches!(
+                    c,
+                    Command::Go(_)
+                        | Command::ActivateTab(_)
+                        | Command::NewTab
+                        | Command::Back
+                        | Command::Forward
+                )
+            }) {
+                history_window.close();
+            }
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
                 // Size of the page area in device pixels.
