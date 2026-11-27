@@ -97,8 +97,72 @@ pub fn horizontal(
         if response.middle_clicked() {
             commands.push(Command::CloseTab(index));
         }
+        if response.hovered() {
+            tab_tooltip(ui.ctx(), rect, tab, false);
+        }
         response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
     }
+}
+
+/// A liquid-glass tooltip with the tab's full title and site, under (or beside)
+/// the hovered tab after a short delay, fading and sliding in with a neon rim.
+pub fn tab_tooltip(ctx: &egui::Context, anchor: Rect, tab: &TabInfo, beside: bool) {
+    let id = Id::new("lumox_tab_tip");
+    let now = ctx.input(|i| i.time);
+    // Hover start, per tab: the tip shows 0.45 s after the pointer settles on
+    // a tab; leaving (no call for a moment) or moving to another tab restarts it.
+    let since = match ctx.data(|d| d.get_temp::<(u64, f64, f64)>(id)) {
+        Some((key, since, seen)) if key == tab.key && now - seen < 0.25 => since,
+        _ => now,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (tab.key, since, now)));
+    let p = (((now - since - 0.45) / 0.25) as f32).clamp(0.0, 1.0);
+    ctx.request_repaint();
+    if p <= 0.0 {
+        return;
+    }
+    let e = 1.0 - (1.0 - p).powi(3);
+    let title = if tab.title.is_empty() {
+        "New tab"
+    } else {
+        tab.title.as_str()
+    };
+    let host = tab.host.clone().unwrap_or_default();
+    let pos = if beside {
+        pos2(anchor.right() + 10.0 + 6.0 * (1.0 - e), anchor.top())
+    } else {
+        pos2(anchor.left(), anchor.bottom() + 8.0 - 6.0 * (1.0 - e))
+    };
+    egui::Area::new(id.with("area"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(e);
+            let galley =
+                ui.painter()
+                    .layout(title.to_string(), FontId::proportional(13.0), TEXT, 360.0);
+            let w = galley
+                .size()
+                .x
+                .max(if host.is_empty() { 0.0 } else { 120.0 })
+                + 28.0;
+            let h = galley.size().y + if host.is_empty() { 20.0 } else { 38.0 };
+            let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let painter = ui.painter();
+            crate::passwords::glass(painter, r, 14.0);
+            draw_beam(painter, r, 14.0, now as f32, 1.0);
+            painter.galley(pos2(r.left() + 14.0, r.top() + 10.0), galley.clone(), TEXT);
+            if !host.is_empty() {
+                painter.text(
+                    pos2(r.left() + 14.0, r.bottom() - 11.0),
+                    Align2::LEFT_BOTTOM,
+                    host,
+                    FontId::monospace(11.0),
+                    TEXT_DIM,
+                );
+            }
+        });
 }
 
 /// The vertical tab list (the Vertical Tabs mockup): search, the list with the
@@ -189,6 +253,9 @@ pub fn vertical(
             }
             if response.middle_clicked() {
                 commands.push(Command::CloseTab(index));
+            }
+            if response.hovered() {
+                tab_tooltip(ui.ctx(), rect, tab, true);
             }
             response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
         }

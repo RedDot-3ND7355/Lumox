@@ -36,6 +36,7 @@ mod shields;
 mod sidebar;
 mod smooth_scroll;
 mod storage;
+mod suggest;
 mod system;
 mod tabs;
 mod ui;
@@ -1773,6 +1774,35 @@ impl WebViewDelegate for Lumox {
     /// Shields: every network request passes through here before it is made.
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         let request = load.request();
+        // The new-tab search box talking to Lumox (see newtab::SUGGEST_JS).
+        if request.url.as_url().host_str() == Some("lumox.internal") {
+            let from_new_tab = webview.url().is_some_and(|u| newtab::is_new_tab(&u));
+            let pairs: std::collections::HashMap<String, String> =
+                request.url.as_url().query_pairs().into_owned().collect();
+            let response = WebResourceResponse::new(request.url.as_url().clone());
+            load.intercept(response).cancel();
+            if from_new_tab {
+                let num = |k: &str| {
+                    pairs
+                        .get(k)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(0.0)
+                };
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(num("x"), num("y")),
+                    egui::vec2(num("w"), num("h")),
+                );
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    chrome.page_suggest_event(
+                        pairs.get("ev").map(String::as_str).unwrap_or(""),
+                        pairs.get("q").map(String::as_str).unwrap_or(""),
+                        rect,
+                    );
+                }
+                self.window.request_redraw();
+            }
+            return;
+        }
         if request.is_for_main_frame {
             // PDFs open in Lumox's own viewer.
             let path = request.url.as_url().path().to_ascii_lowercase();
@@ -1884,7 +1914,11 @@ impl ApplicationHandler<WakerEvent> for App {
             .expect("Could not make the window rendering context current");
         let page_context = Rc::new(window_context.offscreen_context(inner_size));
 
-        let chrome = Chrome::new(&window, event_loop, page_context.clone());
+        let mut chrome = Chrome::new(&window, event_loop, page_context.clone());
+        {
+            let waker = waker.clone();
+            chrome.suggest.set_waker(move || waker.wake());
+        }
 
         // Turn on the newer web-platform features servoshell calls "experimental":
         // many real sites need them to lay out and work properly.

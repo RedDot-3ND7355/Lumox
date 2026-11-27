@@ -95,6 +95,8 @@ pub struct Settings {
     pub theme: u8,
     /// Ask where to save each download.
     pub ask_download: bool,
+    /// Ask the search engine for suggestions while typing.
+    pub search_suggestions: bool,
 }
 
 impl Default for Settings {
@@ -142,6 +144,7 @@ impl Default for Settings {
             vertical_tabs: false,
             theme: 0,
             ask_download: false,
+            search_suggestions: true,
         }
     }
 }

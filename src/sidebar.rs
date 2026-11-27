@@ -441,6 +441,47 @@ impl Sidebar {
 
                 divider(&painter, cx, &mut y);
 
+                // Pinned extensions and "+" scroll in the space above the push-pin,
+                // which always stays visible.
+                let region = Rect::from_min_max(
+                    pos2(rect.left(), y - 4.0),
+                    pos2(rect.right(), rect.bottom() - 14.0 - ICON - 10.0),
+                );
+                let pinned_n = EXTENSIONS
+                    .iter()
+                    .filter(|e| settings.pinned_ext.iter().any(|p| p == e.0))
+                    .count();
+                let content_h = pinned_n as f32 * (ICON + GAP) + 48.0;
+                let max_off = (content_h - region.height()).max(0.0);
+                let sid = Id::new("lumox_rail_scroll");
+                let mut off: f32 = ctx.data(|d| d.get_temp(sid)).unwrap_or(0.0);
+                if ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| region.contains(p))
+                {
+                    off -= ctx.input(|i| i.smooth_scroll_delta.y);
+                }
+                let off = off.clamp(0.0, max_off);
+                ctx.data_mut(|d| d.insert_temp(sid, off));
+                let full_painter = painter.clone();
+                let painter = painter.with_clip_rect(region);
+                if max_off > 0.0 {
+                    // Slim neon indicator of where the list is scrolled to.
+                    let track = region.shrink2(vec2(0.0, 6.0));
+                    let h = (region.height() / content_h * track.height()).max(18.0);
+                    let ty = track.top() + off / max_off * (track.height() - h);
+                    let bar = Rect::from_min_size(pos2(rect.right() - 5.0, ty), vec2(2.5, h));
+                    let g = egui::epaint::Shadow {
+                        offset: [0, 0],
+                        blur: 8,
+                        spread: 0,
+                        color: with_alpha(LILAC, 120),
+                    };
+                    full_painter.add(g.as_shape(bar, 2u8));
+                    full_painter.rect_filled(bar, CornerRadius::same(2), LILAC);
+                }
+                let mut y = y - off;
+
                 // Pinned extensions: glowing letter tiles.
                 for (k, (key, name, letter, color, _)) in EXTENSIONS.iter().enumerate() {
                     if !settings.pinned_ext.iter().any(|p| p == key) {
@@ -448,7 +489,11 @@ impl Sidebar {
                     }
                     let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
                     let response = ui
-                        .interact(r, Id::new(("lumox_rail_ext", k)), Sense::click())
+                        .interact(
+                            r.intersect(region),
+                            Id::new(("lumox_rail_ext", k)),
+                            Sense::click(),
+                        )
                         .on_hover_text(*name);
                     let on = current_open == Some(Open::Ext(k));
                     let grow = hover_grow(ui, response.id, response.hovered());
@@ -504,7 +549,11 @@ impl Sidebar {
                 // "+" pin manager: dashed 40 px tile.
                 let r = Rect::from_center_size(pos2(cx, y + 20.0), Vec2::splat(40.0));
                 let response = ui
-                    .interact(r, Id::new("lumox_rail_pins"), Sense::click())
+                    .interact(
+                        r.intersect(region),
+                        Id::new("lumox_rail_pins"),
+                        Sense::click(),
+                    )
                     .on_hover_text("Pin extensions");
                 let on = current_open == Some(Open::PinManager);
                 let grow = hover_grow(ui, response.id, response.hovered());
@@ -531,6 +580,7 @@ impl Sidebar {
                     self.set_open(next, now);
                 }
 
+                let painter = full_painter;
                 // Push-pin at the bottom: keep the sidebar open.
                 let r = Rect::from_center_size(
                     pos2(cx, rect.bottom() - 14.0 - ICON / 2.0),

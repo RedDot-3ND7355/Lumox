@@ -179,6 +179,10 @@ pub struct Chrome {
     split_rects: Option<(Rect, Rect)>,
     print: Option<crate::print::PrintPreview>,
     pdf: Option<crate::pdf_viewer::PdfViewer>,
+    /// The suggestion dropdown (address bar or new-tab search box).
+    pub suggest: crate::suggest::Suggest,
+    /// The new-tab search box sent an event: (event, text, box in page px).
+    page_suggest: Vec<(String, String, Rect)>,
 }
 
 /// The second pane of split view, for drawing.
@@ -256,6 +260,8 @@ impl Chrome {
             split_rects: None,
             print: None,
             pdf: None,
+            suggest: Default::default(),
+            page_suggest: Vec::new(),
         }
     }
 
@@ -289,6 +295,7 @@ impl Chrome {
             || self.welcome_open
             || self.page.is_some()
             || self.popovers.rect().is_some_and(|r| r.contains(p))
+            || self.suggest.rect().is_some_and(|r| r.contains(p))
             || self.app_menu.rect().is_some_and(|r| r.contains(p))
             || (self.window_screen.is_positive() && resize_edge(self.window_screen, p).is_some())
             || self.history_window.is_open()
@@ -344,6 +351,12 @@ impl Chrome {
         if let Some(p) = &mut self.print {
             p.set_image(image);
         }
+    }
+
+    /// An event from the new-tab page's search box (see `newtab::SUGGEST_JS`).
+    pub fn page_suggest_event(&mut self, ev: &str, text: &str, rect: Rect) {
+        self.page_suggest
+            .push((ev.to_string(), text.to_string(), rect));
     }
 
     pub fn open_pdf(&mut self, viewer: crate::pdf_viewer::PdfViewer) {
@@ -500,6 +513,8 @@ impl Chrome {
             split_rects,
             print,
             pdf,
+            suggest,
+            page_suggest,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -510,6 +525,8 @@ impl Chrome {
             *welcome_open = true;
         }
         let bookmarked = page_url.map(|u| bookmarks.contains(u));
+        let remote_suggest =
+            settings.search_suggestions && crate::storage::mode() != crate::storage::Mode::Guest;
 
         egui.run(window, |ctx| {
             // ── Tab strip ────────────────────────────────────────────────────
@@ -636,6 +653,31 @@ impl Chrome {
 
                         let loading =
                             matches!(load_status, LoadStatus::Started | LoadStatus::HeadParsed);
+                        let address_focused = ui.memory(|m| m.has_focus(Id::new("lumox_location")));
+                        if address_focused
+                            && suggest.open
+                            && suggest.source == crate::suggest::Source::AddressBar
+                        {
+                            for down in [true, false] {
+                                let key = if down { Key::ArrowDown } else { Key::ArrowUp };
+                                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                                    if let Some(text) = suggest.step(down) {
+                                        *location = text;
+                                        let n = location.chars().count();
+                                        if let Some(mut state) =
+                                            TextEditState::load(ui.ctx(), Id::new("lumox_location"))
+                                        {
+                                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                                CCursor::new(n),
+                                                CCursor::new(n),
+                                            )));
+                                            state.store(ui.ctx(), Id::new("lumox_location"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let before = location.clone();
                         let out = address_bar(
                             ui,
                             location,
@@ -644,7 +686,40 @@ impl Chrome {
                             loading,
                             bookmarked,
                         );
+                        let now_focused = ui.memory(|m| m.has_focus(Id::new("lumox_location")));
+                        if *location != before && *location_dirty {
+                            let time = ui.input(|i| i.time);
+                            suggest.set_query(
+                                crate::suggest::Source::AddressBar,
+                                location,
+                                time,
+                                bookmarks,
+                                history,
+                                remote_suggest,
+                            );
+                        }
+                        if suggest.source == crate::suggest::Source::AddressBar {
+                            suggest.anchor = out.rect;
+                            let over = ui
+                                .input(|i| i.pointer.hover_pos())
+                                .is_some_and(|p| suggest.rect().is_some_and(|r| r.contains(p)));
+                            if !now_focused && !over && out.command.is_none() {
+                                suggest.close();
+                            }
+                        }
                         if let Some(cmd) = out.command {
+                            // Enter on a highlighted suggestion opens it.
+                            let cmd = match (cmd, suggest.chosen()) {
+                                (Command::Go(_), Some(target))
+                                    if suggest.source == crate::suggest::Source::AddressBar =>
+                                {
+                                    Command::Go(target)
+                                }
+                                (cmd, _) => cmd,
+                            };
+                            if matches!(cmd, Command::Go(_)) {
+                                suggest.close();
+                            }
                             commands.push(cmd);
                         }
                         *lock_anchor = out.lock_anchor;
@@ -887,6 +962,48 @@ impl Chrome {
                         StrokeKind::Inside,
                     );
                 }
+            }
+            // Typing in the new-tab search box (sent over from the page).
+            for (ev, text, boxed) in page_suggest.drain(..) {
+                use crate::suggest::Source;
+                let time = ctx.input(|i| i.time);
+                let anchor = boxed.translate(content_rect.min.to_vec2());
+                match ev.as_str() {
+                    "input" => {
+                        suggest.set_query(
+                            Source::Page,
+                            &text,
+                            time,
+                            bookmarks,
+                            history,
+                            remote_suggest,
+                        );
+                        suggest.anchor = anchor;
+                    }
+                    "down" | "up" if suggest.source == Source::Page => {
+                        suggest.step(ev == "down");
+                    }
+                    "enter" => {
+                        let target = if suggest.source == Source::Page {
+                            suggest.chosen()
+                        } else {
+                            None
+                        }
+                        .unwrap_or(text);
+                        suggest.close();
+                        if !target.trim().is_empty() {
+                            commands.push(Command::Go(target));
+                        }
+                    }
+                    "esc" | "blur" if suggest.source == Source::Page => suggest.close(),
+                    _ => {}
+                }
+            }
+            if let Some(target) =
+                suggest.show(ctx, settings.search_engine as usize, bookmarks, history)
+            {
+                *location_dirty = false;
+                commands.push(Command::Go(target));
             }
             // Popovers hang over everything except the welcome.
             popovers.show(ctx, bookmarks, downloads, &mut commands);
@@ -1608,6 +1725,7 @@ fn address_bar(
     );
     let mut out = AddressOut {
         command: None,
+        rect,
         lock_clicked: false,
         star_clicked: false,
         lock_anchor: pos2(lock_rect.left(), rect.bottom() + 10.0),
@@ -1821,6 +1939,7 @@ fn address_bar(
 
 struct AddressOut {
     command: Option<Command>,
+    rect: Rect,
     lock_clicked: bool,
     star_clicked: bool,
     lock_anchor: Pos2,

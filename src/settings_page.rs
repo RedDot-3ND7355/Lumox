@@ -697,12 +697,13 @@ impl SettingsPage {
                             }
                         },
                     );
-                    row(
+                    toggle_row(
                         ui,
                         "Search suggestions",
-                        "Suggest searches and sites as you type",
+                        "Suggest searches and sites as you type (sends what you type to the search engine)",
+                        "lumox_set_suggest",
+                        &mut s.search_suggestions,
                         true,
-                        soon,
                     );
                 });
             }

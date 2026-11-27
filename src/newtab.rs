@@ -201,13 +201,43 @@ pub fn new_tab_url() -> Url {
     } else {
         private_html()
     };
-    let html = base.replace("https://duckduckgo.com/", engine().1);
+    let html = base
+        .replace("https://duckduckgo.com/", engine().1)
+        .replace("</body></html>", &format!("{SUGGEST_JS}</body></html>"));
     Url::parse(&format!(
         "data:text/html;charset=utf-8,{}",
         percent_encode(&html)
     ))
     .expect("new-tab data URL is valid")
 }
+
+/// Hands the search box's typing to Lumox, which shows the suggestion dropdown
+/// under it (the page can't reach the engines' suggestion APIs itself). Each
+/// event is a tiny request Lumox intercepts and cancels.
+const SUGGEST_JS: &str = r#"<script>(function () {
+  var q = document.querySelector('input[name=q]');
+  if (!q) return;
+  var form = q.form;
+  var box = document.getElementById('rim') || q.parentNode || q;
+  function ping(ev) {
+    var r = box.getBoundingClientRect();
+    new Image().src = 'https://lumox.internal/suggest?ev=' + ev + '&q=' + encodeURIComponent(q.value) +
+      '&x=' + r.left + '&y=' + r.top + '&w=' + r.width + '&h=' + r.height + '&t=' + Date.now();
+  }
+  q.addEventListener('input', function () { ping('input'); });
+  q.addEventListener('focus', function () { if (q.value) ping('input'); });
+  q.addEventListener('blur', function () { ping('blur'); });
+  q.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); ping('down'); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); ping('up'); }
+    else if (e.key === 'Escape') { ping('esc'); }
+    else if (e.key === 'Enter') {
+      e.preventDefault(); ping('enter');
+      // If Lumox didn't navigate (it normally does at once), search as usual.
+      setTimeout(function () { if (form) form.submit(); }, 700);
+    }
+  });
+})();</script>"#;
 
 /// Is this the new-tab page? (Used to show an empty address bar for it.)
 pub fn is_new_tab(url: &Url) -> bool {
