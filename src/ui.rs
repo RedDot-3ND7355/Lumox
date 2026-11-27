@@ -23,6 +23,8 @@ use euclid::{Point2D, Rect as ERect, Size2D};
 use crate::app_menu::AppMenu;
 use crate::bookmarks::Bookmarks;
 use crate::bookmarks_page::BookmarksPage;
+use crate::download_page::DownloadPage;
+use crate::downloads::Downloads;
 use crate::extensions_page::{ExtensionsAction, ExtensionsPage};
 use crate::history::History;
 use crate::history_window::HistoryWindow;
@@ -119,6 +121,9 @@ pub struct Chrome {
     bookmarks_page: BookmarksPage,
     extensions_page: ExtensionsPage,
     settings_page: SettingsPage,
+    download_page: DownloadPage,
+    /// Under the toolbar's download button, for the downloads popover.
+    downloads_anchor: Pos2,
     welcome: Welcome,
     /// The welcome is showing (first run, or reopened from Settings).
     welcome_open: bool,
@@ -183,6 +188,8 @@ impl Chrome {
             bookmarks_page: BookmarksPage::default(),
             extensions_page: ExtensionsPage::default(),
             settings_page: SettingsPage::default(),
+            download_page: DownloadPage::default(),
+            downloads_anchor: Pos2::ZERO,
             welcome: Welcome::default(),
             welcome_open: false,
             popovers: Popovers::default(),
@@ -297,6 +304,15 @@ impl Chrome {
         }
     }
 
+    /// A download just started: show the downloads popover under its button.
+    pub fn show_downloads_popover(&mut self, time: f64) {
+        let a = self.downloads_anchor;
+        if a != Pos2::ZERO {
+            self.popovers
+                .open(Popover::Downloads, pos2(a.x - 340.0, a.y), time);
+        }
+    }
+
     pub fn close_popover(&mut self) {
         self.popovers.close();
     }
@@ -340,6 +356,7 @@ impl Chrome {
         vault: &mut Vault,
         history: &mut History,
         bookmarks: &mut Bookmarks,
+        downloads: &mut Downloads,
         page_url: Option<&str>,
         page_cursor: egui::CursorIcon,
     ) -> Vec<Command> {
@@ -363,6 +380,8 @@ impl Chrome {
             bookmarks_page,
             extensions_page,
             settings_page,
+            download_page,
+            downloads_anchor: downloads_anchor_out,
             welcome,
             welcome_open,
             popovers,
@@ -502,6 +521,18 @@ impl Chrome {
                             commands.push(Command::OpenPage(PageKind::Extensions));
                         }
                         let dl = icon_button(ui, Icon::Downloads, "Downloads");
+                        *downloads_anchor_out =
+                            pos2(dl.rect.right() + 40.0, dl.rect.bottom() + 10.0);
+                        if downloads.active_count() > 0 {
+                            let dot = pos2(dl.rect.right() - 9.0, dl.rect.top() + 9.0);
+                            ui.painter().circle_filled(
+                                dot,
+                                5.5,
+                                with_alpha(Color32::from_rgb(34, 211, 238), 60),
+                            );
+                            ui.painter()
+                                .circle_filled(dot, 3.0, Color32::from_rgb(34, 211, 238));
+                        }
                         if dl.clicked() {
                             downloads_anchor =
                                 Some(pos2(dl.rect.right() + 40.0, dl.rect.bottom() + 10.0));
@@ -604,8 +635,18 @@ impl Chrome {
                     if close {
                         *page = None;
                     }
-                    if let Some(ExtensionsAction::OpenPanel(p)) = action {
-                        side_action = Some(p);
+                    match action {
+                        Some(ExtensionsAction::OpenPanel(p)) => side_action = Some(p),
+                        Some(ExtensionsAction::OpenSettings) => {
+                            settings_page.open_section("Built-in extensions");
+                            *page = Some(PageKind::Settings);
+                        }
+                        None => {}
+                    }
+                }
+                Some(PageKind::Downloads) => {
+                    if download_page.show(ctx, content_rect, downloads) {
+                        *page = None;
                     }
                 }
                 Some(PageKind::Settings) => {
@@ -618,6 +659,10 @@ impl Chrome {
                         Some(SettingsAction::ShowWelcome) => {
                             welcome.restart();
                             *welcome_open = true;
+                        }
+                        Some(SettingsAction::OpenPage(k)) => commands.push(Command::OpenPage(k)),
+                        Some(SettingsAction::OpenPasswords) => {
+                            commands.push(Command::OpenPasswords)
                         }
                         None => {}
                     }
@@ -632,7 +677,7 @@ impl Chrome {
                 ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
             }
             // Popovers hang over everything except the welcome.
-            popovers.show(ctx, bookmarks, &mut commands);
+            popovers.show(ctx, bookmarks, downloads, &mut commands);
             let menu_out = app_menu.show(
                 ctx,
                 &mut commands,
@@ -657,8 +702,7 @@ impl Chrome {
                 settings.sidebar_pinned = !settings.sidebar_pinned;
             }
             if menu_out.downloads {
-                let anchor = pos2(below_toolbar.right() - 360.0, *toolbar_height + 4.0);
-                popovers.open(Popover::Downloads, anchor, now);
+                commands.push(Command::OpenPage(PageKind::Downloads));
             }
             for layer in ["lumox_app_menu", "lumox_app_menu_tools"] {
                 ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
@@ -1493,6 +1537,18 @@ pub(crate) fn apply_theme(palette: u8, glow: f32, motion: u8) {
 }
 
 /// Glow strength multiplier from Settings › Appearance.
+static GLASS: AtomicU8 = AtomicU8::new(26);
+
+/// Settings › Appearance › Glass blur (0–48): how frosted (opaque) glass panels are.
+pub(crate) fn set_glass(blur: u32) {
+    GLASS.store(blur.min(48) as u8, Ordering::Relaxed);
+}
+
+/// Fill opacity for glass panels from the glass-blur setting.
+pub(crate) fn glass_alpha() -> u8 {
+    (190.0 + GLASS.load(Ordering::Relaxed) as f32 * 1.35).min(255.0) as u8
+}
+
 pub(crate) fn glow_strength() -> f32 {
     f32::from_bits(GLOW_BITS.load(Ordering::Relaxed))
 }

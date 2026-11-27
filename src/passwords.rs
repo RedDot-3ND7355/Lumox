@@ -660,7 +660,7 @@ pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: f32) {
     painter.rect_filled(
         rect,
         corner,
-        Color32::from_rgba_unmultiplied(15, 13, 26, 244),
+        Color32::from_rgba_unmultiplied(15, 13, 26, crate::ui::glass_alpha()),
     );
     painter.line_segment(
         [

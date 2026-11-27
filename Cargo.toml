@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -29,6 +29,10 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Logging
 tracing = "0.1"
+
+# Downloads and optional filter lists are fetched with a small blocking HTTP
+# client on background threads (Servo has no download API yet).
+ureq = "2.12"
 
 # Same OpenGL surface library Servo uses; only needed for its GPU-selection macro.
 surfman = "0.14"

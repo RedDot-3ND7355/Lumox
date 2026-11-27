@@ -15,11 +15,15 @@
 mod app_menu;
 mod bookmarks;
 mod bookmarks_page;
+mod download_page;
+mod downloads;
 mod extensions_page;
+mod filter_lists;
 mod history;
 mod history_window;
 mod keyutils;
 mod newtab;
+mod page_scripts;
 mod pages;
 mod passwords;
 mod popovers;
@@ -27,6 +31,7 @@ mod settings;
 mod settings_page;
 mod shields;
 mod sidebar;
+mod smooth_scroll;
 mod storage;
 mod system;
 mod ui;
@@ -57,6 +62,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
 use crate::bookmarks::Bookmarks;
+use crate::downloads::Downloads;
 use crate::history::History;
 use crate::keyutils::keyboard_event_from_winit;
 use crate::pages::PageKind;
@@ -155,6 +161,17 @@ struct Lumox {
     vault: RefCell<Vault>,
     history: RefCell<History>,
     bookmarks: RefCell<Bookmarks>,
+    downloads: RefCell<Downloads>,
+    /// Scripts Servo injects into pages (pop-up blocker, neon controls).
+    content: Rc<servo::UserContentManager>,
+    user_scripts: RefCell<Vec<Rc<servo::UserScript>>>,
+    /// The settings the built-in extensions were last set up for.
+    synced: RefCell<Option<Settings>>,
+    smooth: RefCell<smooth_scroll::SmoothScroll>,
+    /// Where the last smoothed wheel turn happened (device px in the page).
+    smooth_point: Cell<Point2D<f32, DevicePixel>>,
+    /// An optional filter list is still downloading; check again later.
+    lists_pending: Cell<bool>,
     /// The settings as last written to disk, to notice changes.
     saved_settings: RefCell<Settings>,
     /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
@@ -187,11 +204,17 @@ impl Lumox {
             .borrow()
             .upgrade()
             .expect("Lumox is alive while it creates tabs");
-        WebViewBuilder::new(&self.servo, self.page_context.clone())
+        let webview = WebViewBuilder::new(&self.servo, self.page_context.clone())
             .url(url)
             .hidpi_scale_factor(self.scale())
             .delegate(delegate)
-            .build()
+            .user_content_manager(self.content.clone())
+            .build();
+        let zoom = self.settings.borrow().default_zoom;
+        if zoom != 100 {
+            webview.set_page_zoom(zoom as f32 / 100.0);
+        }
+        webview
     }
 
     fn open_tab(&self, url: Url) {
@@ -360,6 +383,12 @@ impl Lumox {
         }
         self.history.borrow_mut().save_if_dirty();
         self.bookmarks.borrow_mut().save_if_dirty();
+        self.downloads.borrow_mut().save_if_dirty();
+        self.save_session();
+        // Picks up filter lists that finished downloading.
+        if self.lists_pending.get() {
+            self.sync_extensions(true);
+        }
 
         // CPU limiter.
         if low_priority != self.applied_low_priority.get() {
@@ -416,6 +445,86 @@ impl Lumox {
             .len();
     }
 
+    /// Set up the built-in extensions for the current settings: user scripts
+    /// (pop-up blocker, neon controls) and the ad-block lists. `force`
+    /// re-checks filter lists that may have finished downloading.
+    fn sync_extensions(&self, force: bool) {
+        let settings = self.settings.borrow().clone();
+        let previous = self.synced.borrow().clone();
+        if !force && previous.as_ref() == Some(&settings) {
+            return;
+        }
+        // Page scripts (apply to pages loaded from now on).
+        let scripts_changed = previous
+            .as_ref()
+            .is_none_or(|p| page_scripts::signature(p) != page_scripts::signature(&settings));
+        if scripts_changed {
+            let mut current = self.user_scripts.borrow_mut();
+            for script in current.drain(..) {
+                self.content.remove_script(script);
+            }
+            for source in page_scripts::scripts(&settings) {
+                let script = Rc::new(servo::UserScript::new(source, None));
+                self.content.add_script(script.clone());
+                current.push(script);
+            }
+        }
+        // Ad-block lists.
+        use filter_lists::{Status, ACCEPTABLE_ADS, ANNOYANCES};
+        let pending = Cell::new(false);
+        let optional = |on: bool, list| {
+            if !on {
+                filter_lists::retry(list);
+                return None;
+            }
+            match filter_lists::ensure(list) {
+                Status::Ready => filter_lists::cached(list),
+                Status::Fetching => {
+                    pending.set(true);
+                    None
+                }
+                Status::Failed(_) => None,
+            }
+        };
+        self.shields.set_lists(shields::ListChoice {
+            easylist: settings.list_easylist,
+            easyprivacy: settings.list_easyprivacy,
+            annoyances: optional(settings.list_annoyances, ANNOYANCES),
+            acceptable_ads: optional(settings.list_acceptable_ads, ACCEPTABLE_ADS),
+            custom: filter_lists::custom(),
+        });
+        self.lists_pending.set(pending.get());
+        *self.synced.borrow_mut() = Some(settings);
+    }
+
+    /// Remember open tabs for "Continue where you left off".
+    fn save_session(&self) {
+        let urls: Vec<String> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.url.as_ref())
+            .filter(|u| !newtab::is_new_tab(u))
+            .map(|u| u.to_string())
+            .collect();
+        storage::save_json("session.json", &urls);
+    }
+
+    /// Save everything before Lumox closes (and clear site data if asked to).
+    fn shutdown(&self) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            tab.refresh();
+        }
+        self.save_session();
+        self.settings.borrow().save();
+        self.history.borrow_mut().save_if_dirty();
+        self.bookmarks.borrow_mut().save_if_dirty();
+        self.downloads.borrow_mut().save_if_dirty();
+        if self.settings.borrow().clear_on_exit {
+            self.clean(false, true, true, false);
+        }
+    }
+
     /// The favicon key of the tab showing this web view.
     fn tab_key(&self, webview: &WebView) -> Option<u64> {
         self.tabs
@@ -467,6 +576,25 @@ impl Lumox {
     /// Lay out the chrome, paint everything, then act on what the user clicked.
     fn redraw(&self) {
         self.housekeeping();
+        self.sync_extensions(false);
+        // Smooth scrolling: send this frame's share of the wheel animation.
+        let step = self.smooth.borrow_mut().tick();
+        if let Some((x, y)) = step {
+            if let Some(webview) = self.active_webview() {
+                webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                    WheelDelta {
+                        x,
+                        y,
+                        z: 0.0,
+                        mode: WheelMode::DeltaPixel,
+                    },
+                    self.smooth_point.get().into(),
+                )));
+            }
+        }
+        if self.smooth.borrow().is_active() {
+            self.window.request_redraw();
+        }
 
         let tab_infos: Vec<TabInfo> = {
             let mut tabs = self.tabs.borrow_mut();
@@ -497,13 +625,18 @@ impl Lumox {
         let commands = {
             let mut chrome = self.chrome.borrow_mut();
             let mut settings = self.settings.borrow_mut();
+            self.stats.borrow_mut().active_downloads = self.downloads.borrow().active_count();
             let stats = self.stats.borrow();
             let mut vault = self.vault.borrow_mut();
             let mut history = self.history.borrow_mut();
             let mut bookmarks = self.bookmarks.borrow_mut();
+            let mut downloads = self.downloads.borrow_mut();
+            downloads.set_folder(&settings.download_dir);
+            downloads.tick();
             // Appearance and search settings take effect immediately.
             ui::apply_theme(settings.palette, settings.glow, settings.motion);
             newtab::set_engine(settings.search_engine);
+            ui::set_glass(settings.glass_blur);
             let page_url = self.current_page();
             if let Some(webview) = &active {
                 let location = match webview.url() {
@@ -529,6 +662,7 @@ impl Lumox {
                 &mut vault,
                 &mut history,
                 &mut bookmarks,
+                &mut downloads,
                 page_url.as_ref().map(|(u, _)| u.as_str()),
                 active
                     .as_ref()
@@ -581,9 +715,7 @@ impl Lumox {
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
             Command::Exit => {
-                self.settings.borrow().save();
-                self.history.borrow_mut().save_if_dirty();
-                self.bookmarks.borrow_mut().save_if_dirty();
+                self.shutdown();
                 std::process::exit(0);
             }
             Command::OpenPage(kind) => self.chrome.borrow_mut().open_page(kind),
@@ -650,6 +782,7 @@ impl Lumox {
             "r" => self.run(Command::Reload),
             "h" => self.run(Command::OpenHistory),
             "d" => self.run(Command::ToggleBookmark),
+            "j" => self.run(Command::OpenPage(PageKind::Downloads)),
             "o" if self.modifiers.get().shift_key() => {
                 self.run(Command::OpenPage(PageKind::Bookmarks))
             }
@@ -724,6 +857,7 @@ impl Lumox {
 
         match &event {
             WindowEvent::CloseRequested => {
+                self.shutdown();
                 event_loop.exit();
                 return;
             }
@@ -817,6 +951,22 @@ impl Lumox {
                 _ => self.handle_mouse_button(&webview, button, state),
             },
             WindowEvent::MouseWheel { delta, .. } => {
+                // Smooth scrolling for mouse wheels (touchpads send pixel deltas).
+                let smooth = {
+                    let s = self.settings.borrow();
+                    s.smooth_scroll
+                        .then_some((s.smooth_step as f64, s.smooth_time, s.smooth_accel))
+                };
+                if let (Some((step, time, accel)), MouseScrollDelta::LineDelta(dx, dy)) =
+                    (smooth, delta)
+                {
+                    self.smooth_point.set(self.mouse_in_page.get());
+                    self.smooth
+                        .borrow_mut()
+                        .add(dx as f64, dy as f64, step, time, accel);
+                    self.window.request_redraw();
+                    return;
+                }
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(dx, dy) => {
                         ((dx * LINE_WIDTH) as f64, (dy * LINE_HEIGHT) as f64)
@@ -924,6 +1074,7 @@ impl WebViewDelegate for Lumox {
             .builder(self.page_context.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(parent.delegate())
+            .user_content_manager(self.content.clone())
             .build();
         self.add_and_activate(webview);
     }
@@ -935,6 +1086,18 @@ impl WebViewDelegate for Lumox {
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         let request = load.request();
         if request.is_for_main_frame {
+            // Links to files are downloaded by Lumox instead of shown.
+            if downloads::is_download(request.url.as_url()) {
+                let url = request.url.as_str().to_string();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                self.downloads.borrow_mut().start(&url);
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    let time = chrome.time();
+                    chrome.show_downloads_popover(time);
+                }
+                self.window.request_redraw();
+            }
             return; // never block navigating to a page the user asked for
         }
         let (block_ads, block_miners) = {
@@ -1028,6 +1191,7 @@ impl ApplicationHandler<WakerEvent> for App {
         servo.setup_logging();
 
         let settings = Settings::load();
+        let content = Rc::new(servo::UserContentManager::new(&servo));
         let lumox = Rc::new(Lumox {
             window,
             servo,
@@ -1040,6 +1204,13 @@ impl ApplicationHandler<WakerEvent> for App {
             saved_settings: RefCell::new(settings),
             history: RefCell::new(History::load()),
             bookmarks: RefCell::new(Bookmarks::load()),
+            downloads: RefCell::new(Downloads::load()),
+            content,
+            user_scripts: RefCell::new(Vec::new()),
+            synced: RefCell::new(None),
+            smooth: RefCell::new(smooth_scroll::SmoothScroll::default()),
+            smooth_point: Cell::new(Point2D::zero()),
+            lists_pending: Cell::new(false),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
             vault: RefCell::new(Vault::load()),
@@ -1052,7 +1223,30 @@ impl ApplicationHandler<WakerEvent> for App {
             applied_low_priority: Cell::new(false),
         });
         *lumox.me.borrow_mut() = Rc::downgrade(&lumox);
-        lumox.open_tab(start_url.clone());
+        lumox.sync_extensions(true);
+        // On startup: an address given on the command line, else Settings › On startup.
+        let explicit = std::env::args().nth(1).is_some();
+        let (startup, startup_url) = {
+            let s = lumox.settings.borrow();
+            (s.startup, s.startup_url.clone())
+        };
+        let restored: Vec<String> = if explicit {
+            Vec::new()
+        } else {
+            match startup {
+                1 => storage::load_json::<Vec<String>>("session.json").unwrap_or_default(),
+                2 if !startup_url.trim().is_empty() => vec![startup_url],
+                _ => Vec::new(),
+            }
+        };
+        if restored.is_empty() {
+            lumox.open_tab(start_url.clone());
+        } else {
+            for url in restored {
+                lumox.open_tab(newtab::resolve_input(&url));
+            }
+            lumox.activate(0);
+        }
 
         *self = App::Running(lumox);
     }

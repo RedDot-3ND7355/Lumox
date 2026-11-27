@@ -94,6 +94,7 @@ impl Sidebar {
     ) -> f32 {
         let time = ctx.input(|i| i.time) as f32;
         let pointer = ctx.pointer_hover_pos();
+        let active_downloads = stats.active_downloads;
 
         // ── Open / auto-hide ────────────────────────────────────────────────
         let edge = Rect::from_min_size(area.min, vec2(EDGE_WIDTH, area.height()));
@@ -296,6 +297,42 @@ impl Sidebar {
                     commands.push(Command::OpenHistory);
                 }
 
+                // Download manager shortcut, under the clock.
+                let dl_center = pos2(clock_center.x, clock_center.y + ICON_SPACING);
+                let dl = ui
+                    .interact(
+                        Rect::from_center_size(dl_center, Vec2::splat(46.0)),
+                        Id::new("lumox_rail_downloads"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Downloads (Ctrl+J)");
+                let dl_color = if dl.hovered() {
+                    Color32::from_rgb(196, 181, 253)
+                } else {
+                    TEXT_DIM
+                };
+                if dl.hovered() {
+                    draw_download(
+                        painter,
+                        dl_center,
+                        Stroke::new(6.0_f32, with_alpha(Color32::from_rgb(139, 92, 246), 50)),
+                    );
+                }
+                draw_download(painter, dl_center, Stroke::new(1.9_f32, dl_color));
+                // A small glowing dot while something is downloading.
+                if active_downloads > 0 {
+                    let dot = pos2(dl_center.x + 9.0, dl_center.y - 9.0);
+                    painter.circle_filled(
+                        dot,
+                        6.0,
+                        with_alpha(Color32::from_rgb(34, 211, 238), 60),
+                    );
+                    painter.circle_filled(dot, 3.5, Color32::from_rgb(34, 211, 238));
+                }
+                if dl.clicked() {
+                    commands.push(Command::OpenPage(crate::pages::PageKind::Downloads));
+                }
+
                 // Pin (auto-hide on/off) at the bottom.
                 let pin_center = pos2(rect.center().x, rect.bottom() - 30.0);
                 let pin = ui
@@ -426,10 +463,14 @@ fn control_panel(ui: &mut egui::Ui, settings: &mut Settings, tabs: &[TabInfo]) {
             "Freeze the least-used tabs beyond a limit",
         );
         ui.add_enabled_ui(settings.tab_limit_enabled, |ui| {
-            ui.add(
-                egui::Slider::new(&mut settings.tab_limit, 2..=30)
-                    .text("loaded tabs")
-                    .trailing_fill(true),
+            crate::pages::neon_slider_u32(
+                ui,
+                "lumox_sb_tablimit",
+                &mut settings.tab_limit,
+                2,
+                30,
+                220.0,
+                " tabs",
             );
         });
         meter(
@@ -476,10 +517,14 @@ fn freezer_panel(
             "Unloads background tabs to free memory. They reload when opened.",
         );
         ui.add_enabled_ui(settings.auto_freeze, |ui| {
-            ui.add(
-                egui::Slider::new(&mut settings.freeze_after_minutes, 1..=60)
-                    .text("minutes idle")
-                    .trailing_fill(true),
+            crate::pages::neon_slider_u32(
+                ui,
+                "lumox_sb_freeze",
+                &mut settings.freeze_after_minutes,
+                1,
+                60,
+                220.0,
+                " min",
             );
         });
     });
@@ -879,6 +924,22 @@ fn draw_key(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
     painter.line_segment([pos2(c.x, c.y), pos2(c.x + 10.0, c.y)], stroke);
     painter.line_segment([pos2(c.x + 7.0, c.y), pos2(c.x + 7.0, c.y + 4.0)], stroke);
     painter.line_segment([pos2(c.x + 10.0, c.y), pos2(c.x + 10.0, c.y + 4.0)], stroke);
+}
+
+fn draw_download(painter: &egui::Painter, c: Pos2, stroke: Stroke) {
+    painter.line_segment([pos2(c.x, c.y - 8.0), pos2(c.x, c.y + 3.0)], stroke);
+    painter.line(
+        vec![
+            pos2(c.x - 5.0, c.y - 2.0),
+            pos2(c.x, c.y + 3.0),
+            pos2(c.x + 5.0, c.y - 2.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(c.x - 7.0, c.y + 8.0), pos2(c.x + 7.0, c.y + 8.0)],
+        stroke,
+    );
 }
 
 fn draw_clock(painter: &egui::Painter, c: Pos2, stroke: Stroke) {

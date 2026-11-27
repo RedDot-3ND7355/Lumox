@@ -62,7 +62,7 @@ impl Popovers {
         let height = match self.current.as_ref()? {
             Popover::SiteInfo(_) => 290.0,
             Popover::Bookmark { .. } => 250.0,
-            Popover::Downloads => 170.0,
+            Popover::Downloads => 300.0,
         };
         Some(Rect::from_min_size(self.anchor, vec2(340.0, height)))
     }
@@ -77,6 +77,7 @@ impl Popovers {
         &mut self,
         ctx: &egui::Context,
         bookmarks: &mut Bookmarks,
+        downloads: &crate::downloads::Downloads,
         commands: &mut Vec<Command>,
     ) {
         let Some(rect) = self.rect() else { return };
@@ -295,6 +296,7 @@ impl Popovers {
                         }
                     }
                     Some(Popover::Downloads) => {
+                        // Header: label + "Show all".
                         painter.text(
                             inner.left_top(),
                             Align2::LEFT_TOP,
@@ -302,36 +304,178 @@ impl Popovers {
                             FontId::monospace(11.0),
                             LABEL,
                         );
-                        // Empty state: a soft arrow tray and a note.
-                        let c = pos2(inner.center().x, inner.top() + 52.0);
-                        let s = Stroke::new(1.8_f32, Color32::from_rgb(139, 92, 246));
-                        painter.line_segment([pos2(c.x, c.y - 14.0), pos2(c.x, c.y + 6.0)], s);
-                        painter.line(
-                            vec![
-                                pos2(c.x - 8.0, c.y - 2.0),
-                                pos2(c.x, c.y + 6.0),
-                                pos2(c.x + 8.0, c.y - 2.0),
-                            ],
-                            s,
+                        let all = Rect::from_min_size(
+                            pos2(inner.right() - 64.0, inner.top() - 4.0),
+                            vec2(64.0, 20.0),
                         );
-                        painter.line_segment(
-                            [pos2(c.x - 12.0, c.y + 14.0), pos2(c.x + 12.0, c.y + 14.0)],
-                            s,
-                        );
+                        let all_r = ui.interact(all, Id::new("lumox_pop_dl_all"), Sense::click());
                         painter.text(
-                            pos2(inner.center().x, c.y + 32.0),
-                            Align2::CENTER_TOP,
-                            "No downloads yet",
-                            FontId::new(14.0, semibold()),
-                            PAGE_TEXT,
+                            all.right_center(),
+                            Align2::RIGHT_CENTER,
+                            "Show all",
+                            FontId::proportional(12.5),
+                            if all_r.hovered() {
+                                PAGE_TEXT
+                            } else {
+                                Color32::from_rgb(165, 180, 252)
+                            },
                         );
-                        painter.text(
-                            pos2(inner.center().x, c.y + 54.0),
-                            Align2::CENTER_TOP,
-                            "Downloading files arrives with Servo's download support",
-                            FontId::proportional(11.5),
-                            MUTED,
+                        let mut open_manager = all_r.clicked();
+                        let mut y = inner.top() + 28.0;
+                        let recent: Vec<&crate::downloads::Item> =
+                            downloads.items.iter().take(3).collect();
+                        if recent.is_empty() {
+                            let c = pos2(inner.center().x, inner.top() + 84.0);
+                            let s = Stroke::new(1.8_f32, Color32::from_rgb(139, 92, 246));
+                            painter.line_segment([pos2(c.x, c.y - 14.0), pos2(c.x, c.y + 6.0)], s);
+                            painter.line(
+                                vec![
+                                    pos2(c.x - 8.0, c.y - 2.0),
+                                    pos2(c.x, c.y + 6.0),
+                                    pos2(c.x + 8.0, c.y - 2.0),
+                                ],
+                                s,
+                            );
+                            painter.line_segment(
+                                [pos2(c.x - 12.0, c.y + 14.0), pos2(c.x + 12.0, c.y + 14.0)],
+                                s,
+                            );
+                            painter.text(
+                                pos2(c.x, c.y + 32.0),
+                                Align2::CENTER_TOP,
+                                "No downloads yet",
+                                FontId::new(14.0, semibold()),
+                                PAGE_TEXT,
+                            );
+                            painter.text(
+                                pos2(c.x, c.y + 54.0),
+                                Align2::CENTER_TOP,
+                                "Links to files download here",
+                                FontId::proportional(11.5),
+                                MUTED,
+                            );
+                        }
+                        for item in recent {
+                            let row = Rect::from_min_size(
+                                pos2(inner.left(), y),
+                                vec2(inner.width(), 58.0),
+                            );
+                            let r = ui.interact(
+                                row,
+                                Id::new(("lumox_pop_dl", item.id)),
+                                Sense::click(),
+                            );
+                            if r.hovered() {
+                                painter.rect_filled(
+                                    row.expand2(vec2(6.0, 0.0)),
+                                    CornerRadius::same(12),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                );
+                            }
+                            if r.clicked() {
+                                if item.state == crate::downloads::State::Done {
+                                    crate::downloads::open_file(&item.path);
+                                } else {
+                                    open_manager = true;
+                                }
+                            }
+                            let status = match item.state {
+                                crate::downloads::State::Done => "Open".to_string(),
+                                crate::downloads::State::Failed => "Failed".into(),
+                                crate::downloads::State::Paused => "Paused".into(),
+                                _ => format!("{}%", (item.fraction() * 100.0).round()),
+                            };
+                            painter.text(
+                                pos2(row.left(), row.top() + 8.0),
+                                Align2::LEFT_TOP,
+                                crate::ui::truncate(&item.name, 30),
+                                FontId::proportional(13.5),
+                                PAGE_TEXT,
+                            );
+                            painter.text(
+                                pos2(row.right(), row.top() + 8.0),
+                                Align2::RIGHT_TOP,
+                                status,
+                                FontId::monospace(12.0),
+                                Color32::from_rgb(165, 180, 252),
+                            );
+                            if item.state != crate::downloads::State::Done {
+                                let track = Rect::from_min_size(
+                                    pos2(row.left(), row.top() + 31.0),
+                                    vec2(row.width(), 4.0),
+                                );
+                                painter.rect_filled(
+                                    track,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                );
+                                let f = item.fraction();
+                                if f > 0.0 {
+                                    let bar = Rect::from_min_size(
+                                        track.min,
+                                        vec2(track.width() * f, 4.0),
+                                    );
+                                    let g = egui::epaint::Shadow {
+                                        offset: [0, 0],
+                                        blur: 10,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(139, 92, 246, 150),
+                                    };
+                                    painter.add(g.as_shape(bar, 2u8));
+                                    crate::ui::gradient_capsule(
+                                        &painter,
+                                        bar,
+                                        &[
+                                            Color32::from_rgb(139, 92, 246),
+                                            Color32::from_rgb(34, 211, 238),
+                                            Color32::from_rgb(236, 72, 153),
+                                        ],
+                                    );
+                                }
+                            }
+                            let meta =
+                                if item.total > 0 && item.state != crate::downloads::State::Done {
+                                    format!(
+                                        "{} of {}",
+                                        crate::downloads::human_size(item.received),
+                                        crate::downloads::human_size(item.total)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        crate::downloads::human_size(item.total.max(item.received)),
+                                        item.host()
+                                    )
+                                };
+                            painter.text(
+                                pos2(row.left(), row.top() + 42.0),
+                                Align2::LEFT_TOP,
+                                meta,
+                                FontId::proportional(11.5),
+                                MUTED,
+                            );
+                            y += 62.0;
+                        }
+                        // Bottom: open the full download manager.
+                        let button = Rect::from_min_size(
+                            pos2(inner.left(), rect.bottom() - 18.0 - 40.0),
+                            vec2(inner.width(), 40.0),
                         );
+                        if pages::ghost_pill(
+                            ui,
+                            button,
+                            "lumox_pop_dl_manager",
+                            "Open download manager",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            open_manager = true;
+                        }
+                        if open_manager {
+                            commands.push(Command::OpenPage(crate::pages::PageKind::Downloads));
+                            close = true;
+                        }
                     }
                     None => {}
                 }

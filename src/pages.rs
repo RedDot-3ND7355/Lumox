@@ -5,7 +5,7 @@
 
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Sense, Stroke,
-    StrokeKind,
+    StrokeKind, Vec2,
 };
 
 use crate::ui::{draw_beam, draw_glow, semibold, spectrum_at, with_alpha, TEXT};
@@ -17,6 +17,7 @@ pub enum PageKind {
     Bookmarks,
     Extensions,
     Settings,
+    Downloads,
 }
 
 pub const PAGE_TEXT: Color32 = Color32::from_rgb(250, 250, 250);
@@ -289,7 +290,9 @@ pub fn side_nav(
 ) -> Option<usize> {
     let time = ui.input(|i| i.time) as f32;
     let painter = ui.painter().clone();
-    let step = 42.0;
+    // 42 px per row, tighter when the window is short.
+    let step = (rect.height() / items.len().max(1) as f32).clamp(30.0, 42.0);
+    let row_h = step - 2.0;
     let target = rect.top() + selected as f32 * step;
     let head = ui
         .ctx()
@@ -298,21 +301,21 @@ pub fn side_nav(
         .ctx()
         .animate_value_with_time(Id::new((id, "tail")), target, 0.6);
     let top = head.min(tail);
-    let bottom = head.max(tail) + 40.0;
+    let bottom = head.max(tail) + row_h;
     let squeeze = ((head - tail).abs() * 0.05).min(8.0);
     let blob = Rect::from_min_max(
         pos2(rect.left() + squeeze, top),
         pos2(rect.right() - squeeze, bottom),
     );
     painter.rect_filled(blob, CornerRadius::same(14), Color32::from_rgb(36, 28, 61));
-    let core = Rect::from_min_size(pos2(rect.left(), head), vec2(rect.width(), 40.0));
+    let core = Rect::from_min_size(pos2(rect.left(), head), vec2(rect.width(), row_h));
     draw_beam(&painter, core, 14.0, time, 1.0);
 
     let mut clicked = None;
     for (i, (label, trailing)) in items.iter().enumerate() {
         let row = Rect::from_min_size(
             pos2(rect.left(), rect.top() + i as f32 * step),
-            vec2(rect.width(), 40.0),
+            vec2(rect.width(), row_h),
         );
         let response = ui.interact(row, Id::new((id, "item", i)), Sense::click());
         let active = i == selected;
@@ -428,4 +431,120 @@ pub fn folder_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
 /// Small dot icon used where a section has no special glyph.
 pub fn dot_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.circle_stroke(c, 5.0, Stroke::new(1.8_f32, color));
+}
+
+/// The mockups' range slider: a 5 px violet→blue→cyan track and a 20 px
+/// glowing white thumb (`box-shadow: 0 0 14px #a5b4fcaa`). Optionally shows
+/// the value in monospace after the track (e.g. "100 px"). Returns true when
+/// the value changed.
+pub fn neon_slider(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    width: f32,
+    label: Option<String>,
+) -> bool {
+    let label_w = if label.is_some() { 64.0 } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width + label_w, 26.0), Sense::hover());
+    let track = Rect::from_min_max(
+        pos2(rect.left() + 10.0, rect.center().y - 2.5),
+        pos2(rect.left() + width - 10.0, rect.center().y + 2.5),
+    );
+    let enabled = ui.is_enabled();
+    let hit = Rect::from_min_max(
+        pos2(rect.left(), rect.top()),
+        pos2(rect.left() + width, rect.bottom()),
+    );
+    let response = ui.interact(
+        hit,
+        Id::new(id),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let mut changed = false;
+    if enabled && (response.dragged() || response.clicked() || response.drag_started()) {
+        if let Some(p) = response.interact_pointer_pos() {
+            let f = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let mut v = min + f * (max - min);
+            if step > 0.0 {
+                v = (v / step).round() * step;
+            }
+            let v = v.clamp(min, max);
+            if (v - *value).abs() > f32::EPSILON {
+                *value = v;
+                changed = true;
+            }
+        }
+    }
+    let painter = ui.painter();
+    let alpha = if enabled { 255 } else { 90 };
+    crate::ui::gradient_capsule(
+        painter,
+        track,
+        &[
+            with_alpha(Color32::from_rgb(139, 92, 246), alpha),
+            with_alpha(Color32::from_rgb(59, 130, 246), alpha),
+            with_alpha(Color32::from_rgb(34, 211, 238), alpha),
+        ],
+    );
+    let f = if max > min {
+        ((*value - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let shown = ui
+        .ctx()
+        .animate_value_with_time(Id::new(id).with("pos"), f, 0.12);
+    let c = pos2(track.left() + track.width() * shown, track.center().y);
+    let grow = ui.ctx().animate_bool_with_time(
+        Id::new(id).with("grow"),
+        enabled && (response.hovered() || response.dragged()),
+        0.25,
+    );
+    let r = 10.0 * (1.0 + 0.1 * grow);
+    if enabled {
+        let glow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(165, 180, 252, (170.0 + 60.0 * grow) as u8),
+        };
+        painter.add(glow.as_shape(Rect::from_center_size(c, Vec2::splat(r * 2.0)), r as u8));
+    }
+    painter.circle_filled(c, r, with_alpha(Color32::from_rgb(244, 244, 245), alpha));
+    if let Some(text) = label {
+        painter.text(
+            pos2(rect.left() + width + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::monospace(12.0),
+            with_alpha(Color32::from_rgb(161, 161, 170), alpha),
+        );
+    }
+    changed
+}
+
+/// `neon_slider` for whole numbers.
+pub fn neon_slider_u32(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut u32,
+    min: u32,
+    max: u32,
+    width: f32,
+    suffix: &str,
+) -> bool {
+    let mut v = *value as f32;
+    let label = (!suffix.is_empty()).then(|| format!("{}{}", value, suffix));
+    let changed = neon_slider(ui, id, &mut v, min as f32, max as f32, 1.0, width, label);
+    if changed {
+        *value = v.round() as u32;
+    }
+    changed
 }

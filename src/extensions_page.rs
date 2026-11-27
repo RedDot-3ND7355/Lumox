@@ -20,6 +20,8 @@ pub struct ExtensionsPage {
 /// What the page asks the chrome to do.
 pub enum ExtensionsAction {
     OpenPanel(SidePanel),
+    /// Settings › Built-in extensions.
+    OpenSettings,
 }
 
 struct Builtin {
@@ -37,7 +39,28 @@ const BUILTINS: [Builtin; 5] = [
         desc: "EasyList and EasyPrivacy filters, applied before the page loads.",
         color: Color32::from_rgb(52, 211, 153),
         available: true,
-        panel: Some(SidePanel::Shields),
+        panel: None,
+    },
+    Builtin {
+        name: "Pop-up blocker",
+        desc: "Stops pop-ups, pop-unders and redirect tabs.",
+        color: Color32::from_rgb(245, 158, 11),
+        available: true,
+        panel: None,
+    },
+    Builtin {
+        name: "Smooth scroll",
+        desc: "Eased mouse-wheel scrolling on every page.",
+        color: Color32::from_rgb(34, 211, 238),
+        available: true,
+        panel: None,
+    },
+    Builtin {
+        name: "Neon controls",
+        desc: "Gives unstyled pages the liquid-glass controls. Off by default.",
+        color: Color32::from_rgb(232, 121, 249),
+        available: true,
+        panel: None,
     },
     Builtin {
         name: "Crypto-mining protection",
@@ -45,27 +68,6 @@ const BUILTINS: [Builtin; 5] = [
         color: Color32::from_rgb(251, 191, 36),
         available: true,
         panel: Some(SidePanel::Shields),
-    },
-    Builtin {
-        name: "Pop-up blocker",
-        desc: "Stops pop-ups, pop-unders and redirect tabs.",
-        color: Color32::from_rgb(245, 158, 11),
-        available: false,
-        panel: None,
-    },
-    Builtin {
-        name: "Smooth scroll",
-        desc: "Eased wheel and keyboard scrolling on every page.",
-        color: Color32::from_rgb(34, 211, 238),
-        available: false,
-        panel: None,
-    },
-    Builtin {
-        name: "Neon controls",
-        desc: "Gives unstyled pages the liquid-glass controls. Off by default.",
-        color: Color32::from_rgb(232, 121, 249),
-        available: false,
-        panel: None,
     },
 ];
 
@@ -171,7 +173,9 @@ impl ExtensionsPage {
                 let on = match b.name {
                     "Ad and tracker blocker" => settings.block_ads,
                     "Crypto-mining protection" => settings.block_miners,
-                    _ => false,
+                    "Pop-up blocker" => settings.block_popups,
+                    "Smooth scroll" => settings.smooth_scroll,
+                    _ => settings.neon_controls,
                 };
                 if let Some(a) = builtin_card(ui, rect, b, on, k) {
                     match a {
@@ -180,12 +184,15 @@ impl ExtensionsPage {
                             "Crypto-mining protection" => {
                                 settings.block_miners = !settings.block_miners
                             }
-                            _ => {}
+                            "Pop-up blocker" => settings.block_popups = !settings.block_popups,
+                            "Smooth scroll" => settings.smooth_scroll = !settings.smooth_scroll,
+                            _ => settings.neon_controls = !settings.neon_controls,
                         },
                         CardAction::Settings => {
-                            if let Some(panel) = b.panel {
-                                action = Some(ExtensionsAction::OpenPanel(panel));
-                            }
+                            action = Some(match b.panel {
+                                Some(panel) => ExtensionsAction::OpenPanel(panel),
+                                None => ExtensionsAction::OpenSettings,
+                            });
                         }
                     }
                 }

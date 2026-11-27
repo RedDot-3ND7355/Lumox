@@ -1,44 +1,91 @@
-//! The Settings page, from the Settings mockup: a left nav with the liquid
-//! highlight and section cards of rows (title + description on the left,
-//! a control on the right).
+//! The Settings page, from the Settings mockup: a liquid side nav with the
+//! mockup's 16 sections, and cards of rows (title + description on the left,
+//! a control on the right). Every section has real settings where Lumox
+//! supports them; features that don't exist yet say "Coming soon".
 
 use std::f32::consts::TAU;
 
-use egui::{pos2, vec2, Align, Color32, Id, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
 
+use crate::filter_lists::{self, Status};
 use crate::newtab::ENGINES;
-use crate::pages::{self, MUTED, PAGE_TEXT};
+use crate::pages::{self, PageKind, MUTED, PAGE_TEXT};
 use crate::settings::Settings;
 use crate::sidebar::Panel as SidePanel;
-use crate::ui::{semibold, PALETTES, TEXT};
+use crate::ui::{semibold, with_alpha, PALETTES, RIM, TEXT};
 
-const SECTIONS: [&str; 9] = [
-    "Appearance",
-    "Search engine",
-    "Built-in extensions",
-    "Performance",
+/// The mockup's sections, in its order.
+const SECTIONS: [&str; 16] = [
+    "You and sync",
+    "Autofill and passwords",
     "Privacy and security",
+    "Performance",
+    "Appearance",
+    "Built-in extensions",
+    "Search engine",
+    "Default browser",
     "On startup",
-    "Downloads",
     "Languages",
+    "Downloads",
+    "Accessibility",
+    "System",
+    "Reset settings",
+    "Extensions",
     "About",
+];
+
+/// Words that find each section from the search box (besides its name).
+const KEYWORDS: [&str; 16] = [
+    "profile sync account import name",
+    "password autofill vault generator payment address",
+    "privacy cookies clear browsing data cleaner shields site data close",
+    "performance memory freeze tab ram cpu saver limit",
+    "theme colour color rim glow motion glass blur tab layout",
+    "ad block adblock tracker filter easylist easyprivacy fanboy acceptable custom pop-up popup smooth scroll neon controls miner crypto",
+    "search engine duckduckgo google bing brave",
+    "default browser",
+    "startup start continue session page",
+    "language spell translate",
+    "download location folder",
+    "accessibility zoom motion focus",
+    "system cpu priority proxy hardware acceleration",
+    "reset defaults restore",
+    "extensions",
+    "about version servo licence license credits welcome",
 ];
 
 #[derive(Default)]
 pub struct SettingsPage {
     section: usize,
+    previous: usize,
     search: String,
+    /// Open custom-filters editor (with its draft text).
+    custom_editor: Option<String>,
+    confirm_reset: bool,
 }
 
 pub enum SettingsAction {
     OpenPanel(SidePanel),
     ShowWelcome,
+    OpenPage(PageKind),
+    OpenPasswords,
 }
 
 impl SettingsPage {
     pub fn open_section(&mut self, name: &str) {
         if let Some(i) = SECTIONS.iter().position(|s| *s == name) {
+            self.go(i);
+        }
+    }
+
+    fn go(&mut self, i: usize) {
+        if i != self.section {
+            self.previous = self.section;
             self.section = i;
+            self.confirm_reset = false;
         }
     }
 
@@ -64,6 +111,7 @@ impl SettingsPage {
                 pos2(page.left() + pad + 292.0, top),
                 vec2((page.width() - 420.0).clamp(220.0, 560.0), 42.0),
             );
+            let before = self.search.clone();
             pages::beam_search(
                 ui,
                 search,
@@ -80,27 +128,28 @@ impl SettingsPage {
                 .on_hover_text("Close (Esc)");
             painter.text(
                 close_rect.center(),
-                egui::Align2::CENTER_CENTER,
+                Align2::CENTER_CENTER,
                 "×",
-                egui::FontId::proportional(18.0),
+                FontId::proportional(18.0),
                 if close_r.hovered() { TEXT } else { MUTED },
             );
-            if close_r.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let editing = self.custom_editor.is_some();
+            if close_r.clicked() || (!editing && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                 close = true;
             }
 
-            // Search jumps to the first section whose name matches.
-            if !self.search.is_empty() {
+            // Search jumps to the first section whose name or keywords match.
+            if self.search != before && !self.search.trim().is_empty() {
                 let q = self.search.to_lowercase();
-                if let Some(i) = SECTIONS.iter().position(|s| s.to_lowercase().contains(&q)) {
-                    self.section = i;
+                if let Some(i) = (0..SECTIONS.len()).find(|&i| {
+                    SECTIONS[i].to_lowercase().contains(q.trim()) || KEYWORDS[i].contains(q.trim())
+                }) {
+                    self.go(i);
                 }
             }
 
-            let nav = Rect::from_min_size(
-                pos2(page.left() + pad, top + 72.0),
-                vec2(268.0, 42.0 * SECTIONS.len() as f32),
-            );
+            let nav_h = (page.bottom() - 16.0 - (top + 72.0)).min(42.0 * SECTIONS.len() as f32);
+            let nav = Rect::from_min_size(pos2(page.left() + pad, top + 72.0), vec2(268.0, nav_h));
             let items: Vec<(String, String)> = SECTIONS
                 .iter()
                 .map(|s| (s.to_string(), String::new()))
@@ -113,7 +162,7 @@ impl SettingsPage {
                 self.section,
                 section_icon,
             ) {
-                self.section = i;
+                self.go(i);
             }
 
             let main = Rect::from_min_max(
@@ -123,16 +172,23 @@ impl SettingsPage {
                     page.bottom() - 16.0,
                 ),
             );
-            // Each section fades and slides in from the side it was chosen from.
+            // Each section slides in (from below going down the list, from above going up).
             let appear = ui.ctx().animate_value_with_time(
-                Id::new("lumox_settings_section"),
+                Id::new("lumox_settings_appear"),
                 self.section as f32,
-                0.35,
+                0.4,
             );
-            let offset = (self.section as f32 - appear).clamp(-1.0, 1.0) * 28.0;
+            let dir = if self.section >= self.previous {
+                1.0
+            } else {
+                -1.0
+            };
+            let progress = 1.0 - ((self.section as f32 - appear).abs()).min(1.0);
+            let offset = (1.0 - progress) * 32.0 * dir;
             let main = main.translate(vec2(0.0, offset));
             ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 14.0);
+                ui.set_opacity(0.35 + 0.65 * progress);
+                ui.spacing_mut().item_spacing = vec2(10.0, 16.0);
                 ui.label(
                     RichText::new(SECTIONS[self.section])
                         .size(26.0)
@@ -140,273 +196,845 @@ impl SettingsPage {
                         .color(PAGE_TEXT),
                 );
                 egui::ScrollArea::vertical()
+                    .id_salt(("lumox_settings_scroll", self.section))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(a) = section(ui, self.section, settings) {
+                        if let Some(a) = self.section_body(ui, settings) {
                             action = Some(a);
                         }
+                        ui.add_space(24.0);
                     });
             });
+
+            if self.custom_editor.is_some() {
+                self.custom_filters_editor(ui, page, settings);
+            }
         });
         (close, action)
     }
-}
 
-fn section(ui: &mut egui::Ui, index: usize, s: &mut Settings) -> Option<SettingsAction> {
-    let mut action = None;
-    pages::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        match SECTIONS[index] {
-            "Appearance" => {
-                row(
-                    ui,
-                    "Theme",
-                    "Black blends the browser into the page edges",
-                    |ui| {
-                        let _ = pages::segmented(
-                            ui,
-                            "lumox_set_theme",
-                            &["Black", "Midnight", "Graphite"],
-                            0,
-                            &[true, false, false],
+    fn section_body(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> Option<SettingsAction> {
+        let mut action = None;
+        match SECTIONS[self.section] {
+            "You and sync" => {
+                card(ui, |ui| {
+                    let name = std::env::var("USERNAME").unwrap_or_else(|_| "You".into());
+                    row(ui, &name, "Local profile on this PC", false, |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        let time = ui.input(|i| i.time) as f32;
+                        crate::ui::conic_rim(ui.painter(), r, 20.0, &RIM, time);
+                        ui.painter()
+                            .circle_filled(r.center(), 18.5, Color32::from_rgb(10, 10, 13));
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            name.chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_default(),
+                            FontId::new(14.0, semibold()),
+                            Color32::WHITE,
                         );
-                    },
-                );
-                row(
-                    ui,
-                    "Rim colours",
-                    "Edge light on tabs, the address bar and focused controls",
-                    |ui| {
-                        for i in (0..PALETTES.len()).rev() {
-                            if swatch(ui, i, s.palette as usize == i).clicked() {
-                                s.palette = i as u8;
+                    });
+                    row(
+                        ui,
+                        "Sync",
+                        "Bookmarks, passwords and settings on all your devices",
+                        false,
+                        soon,
+                    );
+                    row(
+                        ui,
+                        "Import bookmarks",
+                        "From Chrome or Edge on this PC",
+                        true,
+                        |ui| {
+                            if pill(ui, "Import…", true) {
+                                action = Some(SettingsAction::OpenPage(PageKind::Bookmarks));
                             }
-                        }
-                    },
-                );
-                row(
-                    ui,
-                    "Glow intensity",
-                    "How far the neon bleeds past each rim",
-                    |ui| {
-                        let mut pct = (s.glow * 100.0).round() as i32;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut pct, 0..=150)
-                                    .suffix("%")
-                                    .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            s.glow = pct as f32 / 100.0;
-                        }
-                    },
-                );
-                row(
-                    ui,
-                    "Motion",
-                    "Fluid uses spring physics; Reduced slows it; Off stops it",
-                    |ui| {
-                        if let Some(i) = pages::segmented(
-                            ui,
-                            "lumox_set_motion",
-                            &["Fluid", "Reduced", "Off"],
-                            s.motion as usize,
-                            &[true, true, true],
-                        ) {
-                            s.motion = i as u8;
-                        }
-                    },
-                );
-                row(
-                    ui,
-                    "Tab layout",
-                    "Horizontal strip or a vertical sidebar",
-                    |ui| {
-                        let _ = pages::segmented(
-                            ui,
-                            "lumox_set_tabs",
-                            &["Horizontal", "Vertical"],
-                            0,
-                            &[true, false],
-                        );
-                    },
-                );
-                last_row(
-                    ui,
-                    "Keep sidebar open",
-                    "Turn off auto-hide for the liquid sidebar",
-                    |ui| {
-                        let rect = alloc_toggle(ui);
-                        if crate::extensions_page::toggle(
-                            ui,
-                            rect,
-                            "lumox_set_pin",
-                            s.sidebar_pinned,
-                        )
-                        .clicked()
-                        {
-                            s.sidebar_pinned = !s.sidebar_pinned;
-                        }
-                    },
-                );
-            }
-            "Search engine" => {
-                last_row(
-                    ui,
-                    "Search engine used in the address bar",
-                    "Also used by the new-tab search box",
-                    |ui| {
-                        let names: Vec<&str> = ENGINES.iter().map(|e| e.0).collect();
-                        if let Some(i) = pages::segmented(
-                            ui,
-                            "lumox_set_engine",
-                            &names,
-                            s.search_engine as usize,
-                            &[true; 4],
-                        ) {
-                            s.search_engine = i as u8;
-                        }
-                    },
-                );
-            }
-            "Built-in extensions" => {
-                switch_row(
-                    ui,
-                    "Ad and tracker blocking",
-                    "EasyList and EasyPrivacy filters",
-                    "lumox_set_ads",
-                    &mut s.block_ads,
-                    false,
-                );
-                switch_row(
-                    ui,
-                    "Crypto-mining protection",
-                    "Blocks scripts that mine cryptocurrency with your CPU",
-                    "lumox_set_miners",
-                    &mut s.block_miners,
-                    false,
-                );
-                last_row(
-                    ui,
-                    "More built-ins",
-                    "Pop-up blocker, smooth scroll and neon controls are coming",
-                    |ui| {
-                        ui.label(
-                            RichText::new("COMING SOON")
-                                .size(11.0)
-                                .monospace()
-                                .color(MUTED),
-                        );
-                    },
-                );
-            }
-            "Performance" => {
-                switch_row(
-                    ui,
-                    "Freeze idle tabs",
-                    "Unload background tabs to free memory; they reload when opened",
-                    "lumox_set_freeze",
-                    &mut s.auto_freeze,
-                    false,
-                );
-                row(
-                    ui,
-                    "Freeze after",
-                    "Minutes a background tab must sit unused",
-                    |ui| {
-                        ui.add_enabled(
-                            s.auto_freeze,
-                            egui::Slider::new(&mut s.freeze_after_minutes, 1..=60)
-                                .suffix(" min")
-                                .trailing_fill(true),
-                        );
-                    },
-                );
-                switch_row(
-                    ui,
-                    "RAM saver",
-                    "Keep only a limited number of tabs loaded",
-                    "lumox_set_ram",
-                    &mut s.tab_limit_enabled,
-                    false,
-                );
-                row(
-                    ui,
-                    "Loaded tab limit",
-                    "Least-used tabs beyond this are frozen",
-                    |ui| {
-                        ui.add_enabled(
-                            s.tab_limit_enabled,
-                            egui::Slider::new(&mut s.tab_limit, 2..=30).trailing_fill(true),
-                        );
-                    },
-                );
-                switch_row(
-                    ui,
-                    "CPU limiter",
-                    "Run Lumox at lower priority so games and apps come first",
-                    "lumox_set_cpu",
-                    &mut s.low_cpu_priority,
-                    true,
-                );
-            }
-            "Privacy and security" => {
-                row(
-                    ui,
-                    "Clear browsing data",
-                    "Cache, cookies, site storage and history",
-                    |ui| {
-                        if ui.button("Open Cleaner").clicked() {
-                            action = Some(SettingsAction::OpenPanel(SidePanel::Cleaner));
-                        }
-                    },
-                );
-                last_row(
-                    ui,
-                    "Shields",
-                    "Ad, tracker and crypto-miner blocking counters",
-                    |ui| {
-                        if ui.button("Open Shields").clicked() {
-                            action = Some(SettingsAction::OpenPanel(SidePanel::Shields));
-                        }
-                    },
-                );
-            }
-            "About" => {
-                row(
-                    ui,
-                    "Lumox",
-                    &format!(
-                        "Version {} · rendered by Servo 0.8 · built in Rust",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    |_| {},
-                );
-                last_row(ui, "Welcome tour", "See the first-run setup again", |ui| {
-                    if ui.button("Show welcome").clicked() {
-                        action = Some(SettingsAction::ShowWelcome);
-                    }
-                });
-            }
-            other => {
-                last_row(ui, other, "This section arrives in a later build", |ui| {
-                    ui.label(
-                        RichText::new("COMING SOON")
-                            .size(11.0)
-                            .monospace()
-                            .color(MUTED),
+                        },
                     );
                 });
             }
+            "Autofill and passwords" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Password manager",
+                        "Saved passwords, encrypted with your Windows account",
+                        false,
+                        |ui| {
+                            if pill(ui, "Open", true) {
+                                action = Some(SettingsAction::OpenPasswords);
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Payment methods",
+                        "Cards for checkout forms",
+                        false,
+                        soon,
+                    );
+                    row(
+                        ui,
+                        "Addresses and more",
+                        "Fill in forms with saved addresses",
+                        true,
+                        soon,
+                    );
+                });
+            }
+            "Privacy and security" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Clear browsing data",
+                        "Cache, cookies, site storage and history",
+                        false,
+                        |ui| {
+                            if pill(ui, "Open Cleaner", true) {
+                                action = Some(SettingsAction::OpenPanel(SidePanel::Cleaner));
+                            }
+                        },
+                    );
+                    toggle_row(
+                        ui,
+                        "Clear cookies and site data when you close Lumox",
+                        "Signs you out of most sites",
+                        "lumox_set_clearexit",
+                        &mut s.clear_on_exit,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Shields",
+                        "Ad, tracker and crypto-miner blocking counters",
+                        false,
+                        |ui| {
+                            if pill(ui, "Open Shields", true) {
+                                action = Some(SettingsAction::OpenPanel(SidePanel::Shields));
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Site permissions",
+                        "Camera, microphone, location and notifications",
+                        false,
+                        soon,
+                    );
+                    row(
+                        ui,
+                        "Send a \"Do Not Track\" request",
+                        "Ask sites not to track you",
+                        true,
+                        soon,
+                    );
+                });
+            }
+            "Performance" => {
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Freeze idle tabs",
+                        "Unload background tabs to free memory; they reload when opened",
+                        "lumox_set_freeze",
+                        &mut s.auto_freeze,
+                        false,
+                    );
+                    let on = s.auto_freeze;
+                    row(
+                        ui,
+                        "Freeze after",
+                        "Minutes a background tab must sit unused",
+                        false,
+                        |ui| {
+                            ui.add_enabled_ui(on, |ui| {
+                                pages::neon_slider_u32(
+                                    ui,
+                                    "lumox_set_freeze_min",
+                                    &mut s.freeze_after_minutes,
+                                    1,
+                                    60,
+                                    220.0,
+                                    " min",
+                                );
+                            });
+                        },
+                    );
+                    toggle_row(
+                        ui,
+                        "RAM saver",
+                        "Keep only a limited number of tabs loaded",
+                        "lumox_set_ram",
+                        &mut s.tab_limit_enabled,
+                        false,
+                    );
+                    let on = s.tab_limit_enabled;
+                    row(
+                        ui,
+                        "Loaded tab limit",
+                        "Least-used tabs beyond this are frozen",
+                        false,
+                        |ui| {
+                            ui.add_enabled_ui(on, |ui| {
+                                pages::neon_slider_u32(
+                                    ui,
+                                    "lumox_set_tablimit",
+                                    &mut s.tab_limit,
+                                    2,
+                                    30,
+                                    220.0,
+                                    " tabs",
+                                );
+                            });
+                        },
+                    );
+                    toggle_row(
+                        ui,
+                        "CPU limiter",
+                        "Run Lumox at lower priority so games and apps come first",
+                        "lumox_set_cpu",
+                        &mut s.low_cpu_priority,
+                        true,
+                    );
+                });
+            }
+            "Appearance" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Theme",
+                        "Black blends the browser into the page edges",
+                        false,
+                        |ui| {
+                            let _ = pages::segmented(
+                                ui,
+                                "lumox_set_theme",
+                                &["Black", "Midnight", "Graphite"],
+                                0,
+                                &[true, false, false],
+                            );
+                        },
+                    );
+                    row(
+                        ui,
+                        "Rim colours",
+                        "Edge light on tabs, address bar and focused controls",
+                        false,
+                        |ui| {
+                            for i in (0..PALETTES.len()).rev() {
+                                if swatch(ui, i, s.palette as usize == i).clicked() {
+                                    s.palette = i as u8;
+                                }
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Glow intensity",
+                        "How far the neon bleeds past each rim",
+                        false,
+                        |ui| {
+                            // 70 on the slider is Lumox's standard glow (as in the mockup).
+                            let mut pct = (s.glow * 70.0).round().clamp(0.0, 100.0) as u32;
+                            if pages::neon_slider_u32(
+                                ui,
+                                "lumox_set_glow",
+                                &mut pct,
+                                0,
+                                100,
+                                220.0,
+                                "",
+                            ) {
+                                s.glow = pct as f32 / 70.0;
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Motion",
+                        "Fluid uses spring physics; Reduced slows it; Off stops it",
+                        false,
+                        |ui| {
+                            if let Some(i) = pages::segmented(
+                                ui,
+                                "lumox_set_motion",
+                                &["Fluid", "Reduced", "Off"],
+                                s.motion as usize,
+                                &[true, true, true],
+                            ) {
+                                s.motion = i as u8;
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Glass blur",
+                        "Frosting on menus and pop-ups",
+                        false,
+                        |ui| {
+                            pages::neon_slider_u32(
+                                ui,
+                                "lumox_set_glass",
+                                &mut s.glass_blur,
+                                0,
+                                48,
+                                220.0,
+                                "",
+                            );
+                        },
+                    );
+                    row(
+                        ui,
+                        "Tab layout",
+                        "Horizontal strip or a vertical sidebar",
+                        true,
+                        |ui| {
+                            let _ = pages::segmented(
+                                ui,
+                                "lumox_set_tabs",
+                                &["Horizontal", "Vertical"],
+                                0,
+                                &[true, false],
+                            );
+                        },
+                    );
+                });
+            }
+            "Built-in extensions" => {
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Ad and tracker blocking",
+                        "Uses the same filter lists as Adblock Plus",
+                        "lumox_set_ads",
+                        &mut s.block_ads,
+                        false,
+                    );
+                    let enabled = s.block_ads;
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            chip(ui, "EasyList", &mut s.list_easylist, None);
+                            chip(ui, "EasyPrivacy", &mut s.list_easyprivacy, None);
+                            let annoy = s
+                                .list_annoyances
+                                .then(|| filter_lists::ensure(filter_lists::ANNOYANCES));
+                            chip(ui, "Fanboy's Annoyances", &mut s.list_annoyances, annoy);
+                            let aa = s
+                                .list_acceptable_ads
+                                .then(|| filter_lists::ensure(filter_lists::ACCEPTABLE_ADS));
+                            chip(ui, "Acceptable Ads", &mut s.list_acceptable_ads, aa);
+                            let mut open = false;
+                            chip(ui, "+ Custom filters", &mut open, None);
+                            if open {
+                                self.custom_editor = Some(filter_lists::custom());
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    divider(ui);
+                    toggle_row(
+                        ui,
+                        "Crypto-mining protection",
+                        "Blocks scripts that use your CPU to mine cryptocurrency",
+                        "lumox_set_miners",
+                        &mut s.block_miners,
+                        true,
+                    );
+                });
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Pop-up blocking",
+                        "Stops pop-ups, pop-unders and redirect tabs",
+                        "lumox_set_pops",
+                        &mut s.block_popups,
+                        false,
+                    );
+                    let on = s.block_popups;
+                    row(
+                        ui,
+                        "Blocking level",
+                        "Strict also catches pop-ups opened by clicks on the page",
+                        true,
+                        |ui| {
+                            ui.add_enabled_ui(on, |ui| {
+                                if let Some(i) = pages::segmented(
+                                    ui,
+                                    "lumox_set_poplevel",
+                                    &["Standard", "Strict"],
+                                    s.popup_level as usize,
+                                    &[true, true],
+                                ) {
+                                    s.popup_level = i as u8;
+                                }
+                            });
+                        },
+                    );
+                });
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Smooth scrolling",
+                        "Eased mouse-wheel scrolling, with SmoothScroll-style defaults",
+                        "lumox_set_smooth",
+                        &mut s.smooth_scroll,
+                        false,
+                    );
+                    let on = s.smooth_scroll;
+                    row(ui, "Step size", "", false, |ui| {
+                        ui.add_enabled_ui(on, |ui| {
+                            pages::neon_slider_u32(
+                                ui,
+                                "lumox_set_step",
+                                &mut s.smooth_step,
+                                20,
+                                300,
+                                220.0,
+                                " px",
+                            );
+                        });
+                    });
+                    row(ui, "Animation time", "", false, |ui| {
+                        ui.add_enabled_ui(on, |ui| {
+                            pages::neon_slider_u32(
+                                ui,
+                                "lumox_set_time",
+                                &mut s.smooth_time,
+                                100,
+                                1000,
+                                220.0,
+                                " ms",
+                            );
+                        });
+                    });
+                    let mut accel = s.smooth_accel;
+                    row(ui, "Acceleration on fast scroll", "", true, |ui| {
+                        if pill(ui, "Reset to defaults", on) {
+                            s.smooth_step = 100;
+                            s.smooth_time = 400;
+                            s.smooth_accel = true;
+                            accel = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.add_enabled_ui(on, |ui| {
+                            let r = alloc_toggle(ui);
+                            if crate::extensions_page::toggle(ui, r, "lumox_set_accel", accel)
+                                .clicked()
+                            {
+                                accel = !accel;
+                            }
+                        });
+                    });
+                    s.smooth_accel = accel;
+                });
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Neon controls on plain pages",
+                        "Restyles unstyled buttons, inputs, checkboxes and sliders with the liquid-glass look. Pages with their own styling are left alone.",
+                        "lumox_set_neon",
+                        &mut s.neon_controls,
+                        true,
+                    );
+                });
+                note(ui, "Pop-up blocking and neon controls apply to pages you load after changing them.");
+            }
+            "Search engine" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Search engine used in the address bar",
+                        "Also used by the new-tab search box",
+                        false,
+                        |ui| {
+                            let names: Vec<&str> = ENGINES.iter().map(|e| e.0).collect();
+                            if let Some(i) = pages::segmented(
+                                ui,
+                                "lumox_set_engine",
+                                &names,
+                                s.search_engine as usize,
+                                &[true; 4],
+                            ) {
+                                s.search_engine = i as u8;
+                            }
+                        },
+                    );
+                    row(
+                        ui,
+                        "Search suggestions",
+                        "Suggest searches and sites as you type",
+                        true,
+                        soon,
+                    );
+                });
+            }
+            "Default browser" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Default browser",
+                        "Windows chooses which browser opens links from other apps",
+                        true,
+                        |ui| {
+                            if pill(ui, "Make default…", true) {
+                                open_external("ms-settings:defaultapps");
+                            }
+                        },
+                    );
+                });
+                note(ui, "Opens Windows Settings › Default apps, where you can pick Lumox once it's installed.");
+            }
+            "On startup" => {
+                card(ui, |ui| {
+                    let options = [
+                        "Open the new tab page",
+                        "Continue where you left off",
+                        "Open a specific page",
+                    ];
+                    for (i, label) in options.iter().enumerate() {
+                        let last = i == options.len() - 1 && s.startup != 2;
+                        let selected = s.startup as usize == i;
+                        row(ui, label, "", last, |ui| {
+                            if radio(ui, ("lumox_set_startup", i), selected) {
+                                s.startup = i as u8;
+                            }
+                        });
+                    }
+                    if s.startup == 2 {
+                        row(ui, "Page", "Opened when Lumox starts", true, |ui| {
+                            text_field(
+                                ui,
+                                "lumox_set_startup_url",
+                                &mut s.startup_url,
+                                "https://example.com",
+                                300.0,
+                            );
+                        });
+                    }
+                });
+            }
+            "Languages" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Preferred languages",
+                        "English (United States)",
+                        false,
+                        soon,
+                    );
+                    row(
+                        ui,
+                        "Spell check",
+                        "Check spelling when you type on web pages",
+                        false,
+                        soon,
+                    );
+                    row(
+                        ui,
+                        "Offer to translate",
+                        "Pages in languages you don't read",
+                        true,
+                        soon,
+                    );
+                });
+            }
+            "Downloads" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Location",
+                        "Leave empty for your Downloads folder",
+                        false,
+                        |ui| {
+                            text_field(
+                                ui,
+                                "lumox_set_dldir",
+                                &mut s.download_dir,
+                                &crate::downloads::default_folder().display().to_string(),
+                                300.0,
+                            );
+                        },
+                    );
+                    row(ui, "Ask where to save each file", "", false, soon);
+                    row(
+                        ui,
+                        "Download manager",
+                        "Pause, resume and open your downloads (Ctrl+J)",
+                        true,
+                        |ui| {
+                            if pill(ui, "Open", true) {
+                                action = Some(SettingsAction::OpenPage(PageKind::Downloads));
+                            }
+                        },
+                    );
+                });
+            }
+            "Accessibility" => {
+                card(ui, |ui| {
+                    row(ui, "Page zoom", "Default zoom for new tabs", false, |ui| {
+                        let levels = [90u32, 100, 110, 125, 150];
+                        let names = ["90%", "100%", "110%", "125%", "150%"];
+                        let current = levels
+                            .iter()
+                            .position(|z| *z == s.default_zoom)
+                            .unwrap_or(1);
+                        if let Some(i) =
+                            pages::segmented(ui, "lumox_set_zoom", &names, current, &[true; 5])
+                        {
+                            s.default_zoom = levels[i];
+                        }
+                    });
+                    row(
+                        ui,
+                        "Reduce motion",
+                        "Calmer animations everywhere in Lumox",
+                        false,
+                        |ui| {
+                            if let Some(i) = pages::segmented(
+                                ui,
+                                "lumox_set_motion2",
+                                &["Fluid", "Reduced", "Off"],
+                                s.motion as usize,
+                                &[true, true, true],
+                            ) {
+                                s.motion = i as u8;
+                            }
+                        },
+                    );
+                    row(ui, "Highlight the focused object", "", true, soon);
+                });
+            }
+            "System" => {
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Run Lumox at lower priority",
+                        "CPU limiter: other apps get the processor first",
+                        "lumox_set_cpu2",
+                        &mut s.low_cpu_priority,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Use graphics acceleration",
+                        "Servo always renders on the GPU",
+                        false,
+                        |ui| {
+                            ui.add_enabled_ui(false, |ui| {
+                                let r = alloc_toggle(ui);
+                                let _ =
+                                    crate::extensions_page::toggle(ui, r, "lumox_set_gpu", true);
+                            });
+                        },
+                    );
+                    row(
+                        ui,
+                        "Proxy settings",
+                        "Lumox uses your computer's proxy settings",
+                        true,
+                        |ui| {
+                            if pill(ui, "Open…", true) {
+                                open_external("ms-settings:network-proxy");
+                            }
+                        },
+                    );
+                });
+            }
+            "Reset settings" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Restore settings to their original defaults",
+                        "Bookmarks, history and passwords are kept",
+                        true,
+                        |ui| {
+                            if self.confirm_reset {
+                                if pill(ui, "Reset", true) {
+                                    let keep_welcome = s.welcome_done;
+                                    *s = Settings::default();
+                                    s.welcome_done = keep_welcome;
+                                    self.confirm_reset = false;
+                                }
+                                ui.add_space(8.0);
+                                if pill(ui, "Cancel", true) {
+                                    self.confirm_reset = false;
+                                }
+                            } else if pill(ui, "Reset settings…", true) {
+                                self.confirm_reset = true;
+                            }
+                        },
+                    );
+                });
+            }
+            "Extensions" => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Manage extensions",
+                        "Built-in extensions and, later, the store",
+                        true,
+                        |ui| {
+                            if pill(ui, "Open", true) {
+                                action = Some(SettingsAction::OpenPage(PageKind::Extensions));
+                            }
+                        },
+                    );
+                });
+            }
+            _ => {
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Lumox",
+                        &format!(
+                            "Version {} · rendered by Servo 0.8 · built in Rust",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        false,
+                        |_| {},
+                    );
+                    row(
+                        ui,
+                        "Welcome tour",
+                        "See the first-run setup again",
+                        false,
+                        |ui| {
+                            if pill(ui, "Show welcome", true) {
+                                action = Some(SettingsAction::ShowWelcome);
+                            }
+                        },
+                    );
+                    row(ui, "Credits", "Servo (MPL-2.0), egui (MIT/Apache-2.0), adblock-rust (MPL-2.0), EasyList and EasyPrivacy, NoCoin, Inter and JetBrains Mono (OFL)", true, |_| {});
+                });
+            }
         }
-    });
-    action
+        action
+    }
+
+    /// A glass sheet for editing custom ad-block filters (Adblock Plus syntax).
+    fn custom_filters_editor(&mut self, ui: &mut egui::Ui, page: Rect, s: &mut Settings) {
+        let Some(draft) = self.custom_editor.as_mut() else {
+            return;
+        };
+        // Catch clicks on the dimmed page behind the sheet.
+        let _ = ui.interact(page, Id::new("lumox_custom_block"), Sense::click());
+        let painter = ui.painter().clone();
+        painter.rect_filled(page, CornerRadius::ZERO, Color32::from_black_alpha(150));
+        let sheet = Rect::from_center_size(
+            page.center(),
+            vec2(
+                620.0_f32.min(page.width() - 40.0),
+                460.0_f32.min(page.height() - 40.0),
+            ),
+        );
+        crate::passwords::glass(&painter, sheet, 22.0);
+        let inner = sheet.shrink(24.0);
+        painter.text(
+            inner.left_top(),
+            Align2::LEFT_TOP,
+            "Custom filters",
+            FontId::new(18.0, semibold()),
+            PAGE_TEXT,
+        );
+        painter.text(
+            pos2(inner.left(), inner.top() + 28.0),
+            Align2::LEFT_TOP,
+            "One rule per line, Adblock Plus syntax (e.g. ||ads.example.com^)",
+            FontId::proportional(12.5),
+            MUTED,
+        );
+        let field = Rect::from_min_max(
+            pos2(inner.left(), inner.top() + 56.0),
+            pos2(inner.right(), inner.bottom() - 56.0),
+        );
+        painter.rect_filled(field, CornerRadius::same(14), Color32::from_rgb(10, 10, 13));
+        painter.rect_stroke(
+            field,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            StrokeKind::Inside,
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(field.shrink(10.0)), |ui| {
+            let v = ui.visuals_mut();
+            v.extreme_bg_color = Color32::TRANSPARENT;
+            v.widgets.inactive.bg_stroke = Stroke::NONE;
+            v.widgets.hovered.bg_stroke = Stroke::NONE;
+            v.widgets.active.bg_stroke = Stroke::NONE;
+            v.selection.stroke = Stroke::NONE;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(draft)
+                        .font(FontId::monospace(12.5))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(14),
+                );
+            });
+        });
+        let save = Rect::from_min_size(
+            pos2(inner.right() - 100.0, inner.bottom() - 40.0),
+            vec2(100.0, 40.0),
+        );
+        let cancel = Rect::from_min_size(pos2(save.left() - 110.0, save.top()), vec2(100.0, 40.0));
+        if pages::white_pill(ui, save, "lumox_custom_save", "Save").clicked() {
+            filter_lists::save_custom(draft);
+            s.custom_filters_rev = s.custom_filters_rev.wrapping_add(1);
+            self.custom_editor = None;
+            return;
+        }
+        if pages::ghost_pill(ui, cancel, "lumox_custom_cancel", "Cancel", true).clicked()
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.custom_editor = None;
+        }
+    }
 }
 
-/// One settings row: title + description on the left, control on the right, divider below.
-fn row(ui: &mut egui::Ui, title: &str, sub: &str, control: impl FnOnce(&mut egui::Ui)) {
-    row_inner(ui, title, sub, control);
+// ── Building blocks ──────────────────────────────────────────────────────────
+
+/// The mockup's `.card`.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    pages::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+        add(ui);
+    });
+}
+
+/// One `.it` row: title + description on the left, control on the right,
+/// a hairline below unless it's the last row of its card.
+fn row(ui: &mut egui::Ui, title: &str, sub: &str, last: bool, control: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(15.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(if sub.is_empty() { 26.0 } else { 40.0 });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+            ui.set_max_width((ui.available_width() * 0.5).max(260.0));
+            ui.label(
+                RichText::new(title)
+                    .size(14.0)
+                    .color(Color32::from_rgb(244, 244, 245)),
+            );
+            if !sub.is_empty() {
+                ui.label(
+                    RichText::new(sub)
+                        .size(12.5)
+                        .color(Color32::from_rgb(139, 139, 149)),
+                );
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(15.0);
+    if !last {
+        divider(ui);
+    }
+}
+
+fn divider(ui: &mut egui::Ui) {
     let r = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [pos2(r.left(), r.top()), pos2(r.right(), r.top())],
@@ -414,82 +1042,280 @@ fn row(ui: &mut egui::Ui, title: &str, sub: &str, control: impl FnOnce(&mut egui
     );
 }
 
-fn last_row(ui: &mut egui::Ui, title: &str, sub: &str, control: impl FnOnce(&mut egui::Ui)) {
-    row_inner(ui, title, sub, control);
-}
-
-fn row_inner(ui: &mut egui::Ui, title: &str, sub: &str, control: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.set_min_height(48.0);
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() * 0.5).max(240.0));
-            ui.label(
-                RichText::new(title)
-                    .size(14.0)
-                    .color(Color32::from_rgb(244, 244, 245)),
-            );
-            ui.label(
-                RichText::new(sub)
-                    .size(12.5)
-                    .color(Color32::from_rgb(139, 139, 149)),
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
-    ui.add_space(8.0);
-}
-
-fn switch_row(ui: &mut egui::Ui, title: &str, sub: &str, id: &str, value: &mut bool, last: bool) {
-    let body = |ui: &mut egui::Ui| {
+fn toggle_row(ui: &mut egui::Ui, title: &str, sub: &str, id: &str, value: &mut bool, last: bool) {
+    row(ui, title, sub, last, |ui| {
         let rect = alloc_toggle(ui);
         if crate::extensions_page::toggle(ui, rect, id, *value).clicked() {
             *value = !*value;
         }
-    };
-    if last {
-        last_row(ui, title, sub, body);
-    } else {
-        row(ui, title, sub, body);
-    }
+    });
 }
 
 fn alloc_toggle(ui: &mut egui::Ui) -> Rect {
     ui.allocate_exact_size(vec2(44.0, 26.0), Sense::hover()).0
 }
 
-/// A round colour swatch for a rim palette, drawn as a little colour wheel.
-fn swatch(ui: &mut egui::Ui, index: usize, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
-    let response = response.on_hover_text(PALETTES[index].0);
+/// "COMING SOON" in place of a control that doesn't exist yet.
+fn soon(ui: &mut egui::Ui) {
+    ui.label(
+        RichText::new("COMING SOON")
+            .size(11.0)
+            .monospace()
+            .color(MUTED),
+    );
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(12.0).color(MUTED));
+}
+
+/// The mockup's `.lk` link button: a 32 px outlined pill.
+fn pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let w = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), Color32::WHITE)
+        .size()
+        .x
+        + 28.0;
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(w, 32.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("h"), response.hovered() && enabled, 0.25);
+    let painter = ui.painter();
+    if hover > 0.01 {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(139, 92, 246, (60.0 * hover) as u8),
+        };
+        painter.add(g.as_shape(rect, 16u8));
+    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * hover) as u8),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(16),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 31)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        if enabled {
+            Color32::from_rgb(212, 212, 216)
+        } else {
+            Color32::from_rgb(82, 82, 91)
+        },
+    );
+    enabled && response.clicked()
+}
+
+/// The mockup's filter-list `.chip`; shows when a list is downloading or failed.
+fn chip(ui: &mut egui::Ui, label: &str, on: &mut bool, status: Option<Status>) {
+    let text = match &status {
+        Some(Status::Fetching) => format!("{label} · downloading"),
+        Some(Status::Failed(_)) => format!("{label} · couldn't download"),
+        _ => label.to_string(),
+    };
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.clone(), FontId::proportional(12.5), Color32::WHITE)
+        .size()
+        .x
+        + 28.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+    let response = match &status {
+        Some(Status::Failed(e)) => response.on_hover_text(e.as_str()),
+        _ => response,
+    };
+    if response.clicked() {
+        *on = !*on;
+    }
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("on"), *on, 0.35);
+    let pop = 1.0 + 0.06 * (t * std::f32::consts::PI).sin();
+    let rect = Rect::from_center_size(rect.center(), rect.size() * pop);
+    let painter = ui.painter();
+    let violet = Color32::from_rgb(139, 92, 246);
+    if t > 0.01 {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 14,
+            spread: 0,
+            color: with_alpha(violet, (85.0 * t) as u8),
+        };
+        painter.add(g.as_shape(rect, 16u8));
+    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(16),
+        with_alpha(violet, (34.0 * t) as u8),
+    );
+    let border = crate::ui::lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+        violet,
+        t,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(16),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let fg = crate::ui::lerp_color(Color32::from_rgb(161, 161, 170), Color32::WHITE, t);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(12.5),
+        fg,
+    );
+}
+
+/// A round option button: violet→cyan dot when chosen.
+fn radio(ui: &mut egui::Ui, id: (&str, usize), selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let _ = id;
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("on"), selected, 0.3);
     let painter = ui.painter();
     let c = rect.center();
+    painter.circle_stroke(
+        c,
+        10.0,
+        Stroke::new(
+            1.5_f32,
+            crate::ui::lerp_color(
+                Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+                Color32::from_rgb(139, 92, 246),
+                t,
+            ),
+        ),
+    );
+    if t > 0.01 {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(139, 92, 246, (150.0 * t) as u8),
+        };
+        painter.add(g.as_shape(Rect::from_center_size(c, Vec2::splat(12.0)), 6u8));
+        let inner = Rect::from_center_size(c, Vec2::splat(12.0 * t));
+        crate::ui::gradient_rect(
+            painter,
+            inner,
+            6.0 * t,
+            135.0,
+            &[
+                Color32::from_rgb(139, 92, 246),
+                Color32::from_rgb(34, 211, 238),
+            ],
+        );
+    }
+    response.clicked()
+}
+
+/// A single-line field in the dark capsule style.
+fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let id = Id::new(id);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(18), Color32::from_rgb(10, 10, 13));
+    let border = if focused {
+        Color32::from_rgb(139, 92, 246)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+    };
+    if focused {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(139, 92, 246, 85),
+        };
+        painter.add(g.as_shape(rect, 18u8));
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(18),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.center().y - 9.0),
+        pos2(rect.right() - 14.0, rect.center().y + 9.0),
+    );
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.extreme_bg_color = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.bg_stroke = Stroke::NONE;
+        v.widgets.active.bg_stroke = Stroke::NONE;
+        v.selection.stroke = Stroke::NONE;
+        ui.put(
+            inner,
+            egui::TextEdit::singleline(text)
+                .id(id)
+                .font(FontId::monospace(12.5))
+                .margin(egui::Margin::ZERO)
+                .hint_text(crate::ui::truncate(hint, 40)),
+        );
+    });
+}
+
+/// The mockup's `.sw` rim swatch: a 40 px conic disc; chosen = coloured ring,
+/// glow and a slight grow.
+fn swatch(ui: &mut egui::Ui, index: usize, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::click());
+    let response = response.on_hover_text(PALETTES[index].0);
+    let painter = ui.painter();
     let grow = ui
         .ctx()
-        .animate_bool_with_time(Id::new(("lumox_swatch", index)), selected, 0.3);
-    let r = 18.0 + 2.0 * grow;
-    let colors = PALETTES[index].1;
+        .animate_bool_with_time(Id::new(("lumox_swatch", index)), selected, 0.45);
+    let c = rect.center();
+    let r = 20.0 * (1.0 + 0.08 * grow);
+    let tint = [
+        Color32::from_rgb(139, 92, 246),
+        Color32::from_rgb(34, 211, 238),
+        Color32::from_rgb(244, 63, 94),
+        Color32::WHITE,
+    ][index];
     if grow > 0.01 {
         let glow = egui::epaint::Shadow {
             offset: [0, 0],
             blur: 22,
             spread: 0,
-            color: crate::ui::with_alpha(colors[0], (160.0 * grow) as u8),
+            color: with_alpha(tint, (200.0 * grow) as u8),
         };
         painter.add(glow.as_shape(Rect::from_center_size(c, Vec2::splat(r * 2.0)), r as u8));
     }
-    // Wedges around the circle blend through the palette.
-    let steps = 36;
+    let stops: Vec<Color32> = if index == 0 {
+        RIM.to_vec()
+    } else {
+        PALETTES[index].1.to_vec()
+    };
+    let steps = 48;
     for k in 0..steps {
         let a0 = TAU * k as f32 / steps as f32 - TAU / 4.0;
         let a1 = TAU * (k + 1) as f32 / steps as f32 - TAU / 4.0;
-        let t = k as f32 / steps as f32 * (colors.len() - 1) as f32;
-        let i = t.floor() as usize;
-        let color = crate::ui::lerp_color(
-            colors[i],
-            colors[(i + 1).min(colors.len() - 1)],
-            t - i as f32,
-        );
+        let color = crate::ui::gradient_at(&stops, (k as f32 + 0.5) / steps as f32);
         let p = |a: f32| Pos2::new(c.x + r * a.cos(), c.y + r * a.sin());
         painter.add(egui::Shape::convex_polygon(
             vec![c, p(a0), p(a1)],
@@ -497,62 +1323,180 @@ fn swatch(ui: &mut egui::Ui, index: usize, selected: bool) -> egui::Response {
             Stroke::NONE,
         ));
     }
-    if selected {
-        painter.circle_stroke(c, r + 3.0, Stroke::new(2.0_f32, Color32::WHITE));
+    if grow > 0.01 {
+        // 2 px black gap, then a 2 px ring in the palette colour.
+        painter.circle_stroke(c, r + 1.0, Stroke::new(2.0_f32, Color32::BLACK));
+        painter.circle_stroke(
+            c,
+            r + 3.0,
+            Stroke::new(2.0_f32, with_alpha(tint, (255.0 * grow) as u8)),
+        );
     }
     response
 }
 
+/// Open a Windows Settings page (or any URI) with the system handler.
+fn open_external(uri: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(uri).spawn();
+    #[cfg(not(windows))]
+    let _ = uri;
+}
+
+/// The mockup's nav icons (24-unit SVG paths at 17 px).
 fn section_icon(painter: &egui::Painter, i: usize, c: Pos2, color: Color32) {
-    let s = Stroke::new(1.8_f32, color);
+    let k = 17.0 / 24.0;
+    let p = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k);
+    let s = Stroke::new(1.6_f32, color);
+    let circle = |x: f32, y: f32, r: f32| painter.circle_stroke(p(x, y), r * k, s);
+    let line = |pts: &[(f32, f32)]| painter.line(pts.iter().map(|&(x, y)| p(x, y)).collect(), s);
+    let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
+        let pts: Vec<Pos2> = (0..=16)
+            .map(|n| {
+                let a = (a0 + (a1 - a0) * n as f32 / 16.0).to_radians();
+                p(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        painter.line(pts, s);
+    };
     match SECTIONS[i] {
-        "Appearance" => {
-            painter.circle_stroke(c, 7.0, s);
-            painter.circle_filled(pos2(c.x - 2.5, c.y - 2.0), 1.6, color);
-            painter.circle_filled(pos2(c.x + 2.5, c.y - 2.0), 1.6, color);
+        "You and sync" => {
+            circle(12.0, 8.0, 4.0);
+            arc(12.0, 21.0, 8.0, 180.0, 360.0);
         }
-        "Search engine" => {
-            painter.circle_stroke(pos2(c.x - 1.0, c.y - 1.0), 5.5, s);
-            painter.line_segment([pos2(c.x + 3.0, c.y + 3.0), pos2(c.x + 7.0, c.y + 7.0)], s);
+        "Autofill and passwords" => {
+            circle(15.0, 11.0, 4.0);
+            line(&[(11.1, 12.0), (3.0, 12.0), (3.0, 15.0)]);
+            line(&[(6.0, 12.0), (6.0, 15.0)]);
+            line(&[(9.0, 12.0), (9.0, 15.0)]);
         }
-        "Built-in extensions" | "Privacy and security" => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    pos2(c.x, c.y - 8.0),
-                    pos2(c.x + 7.0, c.y - 5.0),
-                    pos2(c.x + 6.0, c.y + 2.0),
-                    pos2(c.x, c.y + 8.0),
-                    pos2(c.x - 6.0, c.y + 2.0),
-                    pos2(c.x - 7.0, c.y - 5.0),
-                ],
-                s,
+        "Privacy and security" => {
+            let mut pts = vec![p(12.0, 3.0), p(20.0, 6.0), p(20.0, 12.0)];
+            pts.extend(crate::ui::cubic(
+                p(20.0, 12.0),
+                p(20.0, 16.5),
+                p(16.6, 20.2),
+                p(12.0, 21.0),
+                10,
             ));
+            pts.extend(crate::ui::cubic(
+                p(12.0, 21.0),
+                p(7.4, 20.2),
+                p(4.0, 16.5),
+                p(4.0, 12.0),
+                10,
+            ));
+            pts.push(p(4.0, 6.0));
+            painter.add(egui::Shape::closed_line(pts, s));
         }
         "Performance" => {
             painter.add(egui::Shape::closed_line(
                 vec![
-                    pos2(c.x + 1.0, c.y - 8.0),
-                    pos2(c.x - 5.0, c.y + 1.0),
-                    pos2(c.x, c.y + 1.0),
-                    pos2(c.x - 1.0, c.y + 8.0),
-                    pos2(c.x + 5.0, c.y - 1.0),
-                    pos2(c.x, c.y - 1.0),
+                    p(13.0, 2.0),
+                    p(4.0, 14.0),
+                    p(11.0, 14.0),
+                    p(10.0, 22.0),
+                    p(19.0, 10.0),
+                    p(12.0, 10.0),
                 ],
                 s,
             ));
         }
+        "Appearance" => {
+            circle(12.0, 12.0, 9.0);
+            painter.circle_filled(p(8.5, 10.0), 1.3, color);
+            painter.circle_filled(p(12.0, 7.5), 1.3, color);
+            painter.circle_filled(p(15.5, 10.0), 1.3, color);
+        }
+        "Built-in extensions" => {
+            line(&[(9.0, 4.0), (13.0, 4.0), (13.0, 7.0)]);
+            arc(15.0, 7.0, 2.0, 180.0, 0.0);
+            line(&[
+                (17.0, 7.0),
+                (17.0, 4.0),
+                (20.0, 4.0),
+                (20.0, 10.0),
+                (17.0, 10.0),
+            ]);
+            arc(17.0, 12.0, 2.0, 270.0, 90.0);
+            line(&[
+                (17.0, 14.0),
+                (20.0, 14.0),
+                (20.0, 20.0),
+                (4.0, 20.0),
+                (4.0, 14.0),
+                (7.0, 14.0),
+            ]);
+            arc(7.0, 12.0, 2.0, 90.0, -90.0);
+            line(&[(7.0, 10.0), (4.0, 10.0), (4.0, 4.0), (9.0, 4.0)]);
+        }
+        "Search engine" => {
+            circle(11.0, 11.0, 7.0);
+            line(&[(20.0, 20.0), (16.0, 16.0)]);
+        }
+        "Default browser" => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 5.0), p(21.0, 19.0)),
+                CornerRadius::same(2),
+                s,
+                StrokeKind::Middle,
+            );
+            line(&[(3.0, 9.0), (21.0, 9.0)]);
+        }
+        "On startup" => {
+            line(&[(12.0, 3.0), (12.0, 12.0)]);
+            arc(12.0, 13.0, 8.0, -45.0, 225.0);
+        }
+        "Languages" => {
+            line(&[(3.0, 5.0), (13.0, 5.0)]);
+            line(&[(8.0, 3.0), (8.0, 5.0)]);
+            line(&[(5.0, 9.0), (8.5, 13.0), (12.0, 15.0)]);
+            line(&[(11.0, 5.0), (9.0, 10.0), (4.0, 14.0)]);
+            line(&[(13.0, 21.0), (17.0, 11.0), (21.0, 21.0)]);
+            line(&[(14.5, 18.0), (19.5, 18.0)]);
+        }
         "Downloads" => {
-            painter.line_segment([pos2(c.x, c.y - 7.0), pos2(c.x, c.y + 3.0)], s);
-            painter.line(
+            line(&[(12.0, 4.0), (12.0, 15.0)]);
+            line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)]);
+            line(&[(5.0, 20.0), (19.0, 20.0)]);
+        }
+        "Accessibility" => {
+            circle(12.0, 4.0, 2.0);
+            line(&[(4.0, 8.0), (12.0, 10.0), (20.0, 8.0)]);
+            line(&[(12.0, 10.0), (12.0, 15.0), (9.0, 21.0)]);
+            line(&[(12.0, 15.0), (15.0, 21.0)]);
+        }
+        "System" => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 4.0), p(20.0, 16.0)),
+                CornerRadius::same(1),
+                s,
+                StrokeKind::Middle,
+            );
+            line(&[(8.0, 20.0), (16.0, 20.0)]);
+            line(&[(12.0, 16.0), (12.0, 20.0)]);
+        }
+        "Reset settings" => {
+            arc(12.0, 12.0, 8.0, 180.0, 495.0);
+            line(&[(4.0, 4.0), (4.0, 9.0), (9.0, 9.0)]);
+        }
+        "Extensions" => {
+            painter.add(egui::Shape::closed_line(
                 vec![
-                    pos2(c.x - 4.0, c.y - 1.0),
-                    pos2(c.x, c.y + 3.0),
-                    pos2(c.x + 4.0, c.y - 1.0),
+                    p(12.0, 2.0),
+                    p(21.0, 7.0),
+                    p(21.0, 17.0),
+                    p(12.0, 22.0),
+                    p(3.0, 17.0),
+                    p(3.0, 7.0),
                 ],
                 s,
-            );
-            painter.line_segment([pos2(c.x - 6.0, c.y + 7.0), pos2(c.x + 6.0, c.y + 7.0)], s);
+            ));
         }
-        _ => pages::dot_icon(painter, c, color),
+        _ => {
+            circle(12.0, 12.0, 9.0);
+            line(&[(12.0, 11.0), (12.0, 16.0)]);
+            painter.circle_filled(p(12.0, 8.0), 1.2, color);
+        }
     }
 }

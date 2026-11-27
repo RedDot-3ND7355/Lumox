@@ -3,6 +3,7 @@
 //!   * EasyList + EasyPrivacy (easylist.to; GPL-3.0-or-later OR CC-BY-SA-3.0)
 //!   * NoCoin (MIT, github.com/hoshsadiq/adblock-nocoin-list)
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use adblock::lists::{FilterSet, ParseOptions};
@@ -21,18 +22,50 @@ pub enum Blocked {
     Miner,
 }
 
+/// Which ad-block lists are in use (Settings › Built-in extensions).
+#[derive(Clone, PartialEq, Default)]
+pub struct ListChoice {
+    pub easylist: bool,
+    pub easyprivacy: bool,
+    /// Text of the optional lists, when switched on and fetched.
+    pub annoyances: Option<String>,
+    pub acceptable_ads: Option<String>,
+    pub custom: String,
+}
+
 pub struct Shields {
-    ads: Engine,
+    ads: RefCell<Engine>,
     miners: Engine,
+    choice: RefCell<ListChoice>,
 }
 
 impl Shields {
     pub fn new() -> Self {
         let started = Instant::now();
-        let ads = engine_from(&[EASYLIST, EASYPRIVACY]);
+        let choice = ListChoice {
+            easylist: true,
+            easyprivacy: true,
+            ..Default::default()
+        };
+        let ads = build_ads(&choice);
         let miners = engine_from(&[NOCOIN]);
         info!("Shields ready in {:?}", started.elapsed());
-        Self { ads, miners }
+        Self {
+            ads: RefCell::new(ads),
+            miners,
+            choice: RefCell::new(choice),
+        }
+    }
+
+    /// Rebuild the ad engine if the chosen lists changed.
+    pub fn set_lists(&self, choice: ListChoice) {
+        if *self.choice.borrow() == choice {
+            return;
+        }
+        let started = Instant::now();
+        *self.ads.borrow_mut() = build_ads(&choice);
+        info!("Ad filters rebuilt in {:?}", started.elapsed());
+        *self.choice.borrow_mut() = choice;
     }
 
     /// Decide whether a sub-resource request should be blocked.
@@ -61,11 +94,31 @@ impl Shields {
         if block_miners && blocks(&self.miners, &request) {
             return Some(Blocked::Miner);
         }
-        if block_ads && blocks(&self.ads, &request) {
+        if block_ads && blocks(&self.ads.borrow(), &request) {
             return Some(Blocked::Ad);
         }
         None
     }
+}
+
+fn build_ads(choice: &ListChoice) -> Engine {
+    let mut lists: Vec<&str> = Vec::new();
+    if choice.easylist {
+        lists.push(EASYLIST);
+    }
+    if choice.easyprivacy {
+        lists.push(EASYPRIVACY);
+    }
+    if let Some(text) = &choice.annoyances {
+        lists.push(text);
+    }
+    if let Some(text) = &choice.acceptable_ads {
+        lists.push(text);
+    }
+    if !choice.custom.trim().is_empty() {
+        lists.push(&choice.custom);
+    }
+    engine_from(&lists)
 }
 
 fn engine_from(lists: &[&str]) -> Engine {

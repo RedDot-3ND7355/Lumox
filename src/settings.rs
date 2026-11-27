@@ -39,6 +39,41 @@ pub struct Settings {
     pub search_engine: u8,
     /// The first-run welcome has been completed.
     pub welcome_done: bool,
+
+    // ── Built-in extensions ──
+    /// Optional filter lists, fetched on first use: Fanboy's Annoyances, Acceptable Ads.
+    pub list_annoyances: bool,
+    pub list_acceptable_ads: bool,
+    /// EasyList and EasyPrivacy can be switched off individually.
+    pub list_easylist: bool,
+    pub list_easyprivacy: bool,
+    pub block_popups: bool,
+    /// 0 Standard (pop-ups need a click), 1 Strict (no script pop-ups at all).
+    pub popup_level: u8,
+    pub smooth_scroll: bool,
+    /// SmoothScroll-style defaults: 100 px step, 400 ms, acceleration on.
+    pub smooth_step: u32,
+    pub smooth_time: u32,
+    pub smooth_accel: bool,
+    /// Restyle unstyled pages' controls (off by default).
+    pub neon_controls: bool,
+
+    // ── Appearance ──
+    /// Frosting on menus and pop-ups, 0–48 (only changes how see-through glass is).
+    pub glass_blur: u32,
+
+    // ── Startup, downloads, accessibility, privacy ──
+    /// 0 New tab page, 1 Continue where you left off, 2 Open a specific page.
+    pub startup: u8,
+    pub startup_url: String,
+    /// Where downloads are saved; empty = the Windows Downloads folder.
+    pub download_dir: String,
+    /// Default page zoom for new tabs, percent.
+    pub default_zoom: u32,
+    /// Clear cookies and site data when Lumox closes.
+    pub clear_on_exit: bool,
+    /// Bumped whenever custom filters are saved, so the ad engine rebuilds.
+    pub custom_filters_rev: u32,
 }
 
 impl Default for Settings {
@@ -57,6 +92,24 @@ impl Default for Settings {
             motion: 0,
             search_engine: 0,
             welcome_done: false,
+            list_annoyances: false,
+            list_acceptable_ads: false,
+            list_easylist: true,
+            list_easyprivacy: true,
+            block_popups: true,
+            popup_level: 0,
+            smooth_scroll: true,
+            smooth_step: 100,
+            smooth_time: 400,
+            smooth_accel: true,
+            neon_controls: false,
+            glass_blur: 26,
+            startup: 0,
+            startup_url: String::new(),
+            download_dir: String::new(),
+            default_zoom: 100,
+            clear_on_exit: false,
+            custom_filters_rev: 0,
         }
     }
 }
@@ -80,4 +133,6 @@ pub struct Stats {
     pub http_cache_entries: usize,
     pub sites_with_data: usize,
     pub last_clean: Option<String>,
+    pub active_downloads: usize,
+    pub blocked_popups: u64,
 }
