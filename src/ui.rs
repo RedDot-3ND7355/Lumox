@@ -133,6 +133,8 @@ pub struct Chrome {
     star_anchor: Pos2,
     /// Where the web page is drawn, in logical pixels.
     content_rect: Rect,
+    /// The whole window in logical pixels, when it can be resized from its edges.
+    window_screen: Rect,
 }
 
 impl Drop for Chrome {
@@ -194,6 +196,7 @@ impl Chrome {
             lock_anchor: Pos2::ZERO,
             star_anchor: Pos2::ZERO,
             content_rect: Rect::NOTHING,
+            window_screen: Rect::NOTHING,
         }
     }
 
@@ -225,6 +228,7 @@ impl Chrome {
             || self.page.is_some()
             || self.popovers.rect().is_some_and(|r| r.contains(p))
             || self.app_menu.rect().is_some_and(|r| r.contains(p))
+            || (self.window_screen.is_positive() && resize_edge(self.window_screen, p).is_some())
             || self.history_window.is_open()
             || !self.content_rect.contains(p)
             || self.sidebar.covers(p)
@@ -367,8 +371,10 @@ impl Chrome {
             app_menu,
             favicons,
             profile_initial,
+            window_screen,
             ..
         } = self;
+        *window_screen = Rect::NOTHING;
         let mut menu_anchor = None;
         let mut downloads_anchor = None;
         if !settings.welcome_done {
@@ -397,6 +403,32 @@ impl Chrome {
                         }
                         if icon_button(ui, Icon::Plus, "New tab").clicked() {
                             commands.push(Command::NewTab);
+                        }
+                        // Empty strip: drag to move the window, double-click to maximize.
+                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0;
+                        let free = (ui.available_width() - controls_w - 8.0).max(0.0);
+                        let (_, drag) =
+                            ui.allocate_exact_size(vec2(free, 38.0), Sense::click_and_drag());
+                        if drag.double_clicked() {
+                            window.set_maximized(!window.is_maximized());
+                        } else if drag.drag_started() {
+                            let _ = window.drag_window();
+                        }
+                        // Window buttons, drawn like the mockup's .ib buttons.
+                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                        if icon_button(ui, Icon::Minimize, "Minimize").clicked() {
+                            window.set_minimized(true);
+                        }
+                        let max_label = if window.is_maximized() {
+                            "Restore"
+                        } else {
+                            "Maximize"
+                        };
+                        if icon_button(ui, Icon::Maximize, max_label).clicked() {
+                            window.set_maximized(!window.is_maximized());
+                        }
+                        if icon_button(ui, Icon::Close, "Close").clicked() {
+                            commands.push(Command::Exit);
                         }
                     });
                 });
@@ -509,6 +541,25 @@ impl Chrome {
                     });
                 });
             *toolbar_height = toolbar.response.rect.max.y;
+
+            // Without the Windows frame, resize from the window's edges ourselves.
+            if !window.is_maximized() {
+                let size = window.inner_size();
+                let ppp = ctx.pixels_per_point();
+                let screen = Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(size.width as f32 / ppp, size.height as f32 / ppp),
+                );
+                *window_screen = screen;
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if let Some((dir, icon)) = resize_edge(screen, pos) {
+                        ctx.set_cursor_icon(icon);
+                        if ctx.input(|i| i.pointer.primary_pressed()) {
+                            let _ = window.drag_resize_window(dir);
+                        }
+                    }
+                }
+            }
             let now = ctx.input(|i| i.time);
             if let Some(anchor) = menu_anchor {
                 app_menu.toggle(anchor, now);
@@ -794,10 +845,13 @@ enum Icon {
     Extensions,
     Downloads,
     Menu,
+    Minimize,
+    Maximize,
+    Close,
 }
 
 /// Points along a cubic Bézier (for SVG `c` commands).
-fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, n: usize) -> Vec<Pos2> {
+pub(crate) fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, n: usize) -> Vec<Pos2> {
     (1..=n)
         .map(|i| {
             let t = i as f32 / n as f32;
@@ -981,6 +1035,26 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
             painter.line_segment([p(12.0, 4.0), p(12.0, 15.0)], stroke);
             painter.line(vec![p(7.0, 10.0), p(12.0, 15.0), p(17.0, 10.0)], stroke);
             painter.line_segment([p(5.0, 20.0), p(19.0, 20.0)], stroke);
+        }
+        Icon::Minimize => {
+            painter.line_segment([p(5.0, 12.0), p(19.0, 12.0)], stroke);
+        }
+        Icon::Maximize => {
+            // <rect x=5 y=5 w=14 h=14 rx=3/> at 13 px.
+            let k2 = 13.0 / 18.0;
+            let q = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k * k2, c.y + (y - 12.0) * k * k2);
+            painter.rect_stroke(
+                Rect::from_min_max(q(5.0, 5.0), q(19.0, 19.0)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::Close => {
+            let k2 = 14.0 / 18.0;
+            let q = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k * k2, c.y + (y - 12.0) * k * k2);
+            painter.line_segment([q(6.0, 6.0), q(18.0, 18.0)], stroke);
+            painter.line_segment([q(18.0, 6.0), q(6.0, 18.0)], stroke);
         }
         Icon::Menu => {
             for y in [5.0, 12.0, 19.0] {
@@ -1783,4 +1857,34 @@ pub(crate) fn page_cursor(cursor: servo::Cursor) -> egui::CursorIcon {
         C::ZoomIn => E::ZoomIn,
         C::ZoomOut => E::ZoomOut,
     }
+}
+
+/// Which window edge (if any) the pointer is on, for resizing a frameless window.
+fn resize_edge(
+    screen: Rect,
+    pos: Pos2,
+) -> Option<(winit::window::ResizeDirection, egui::CursorIcon)> {
+    use egui::CursorIcon as C;
+    use winit::window::ResizeDirection as D;
+    const EDGE: f32 = 5.0;
+    const CORNER: f32 = 14.0;
+    let left = pos.x - screen.left() <= EDGE;
+    let right = screen.right() - pos.x <= EDGE;
+    let top = pos.y - screen.top() <= EDGE;
+    let bottom = screen.bottom() - pos.y <= EDGE;
+    let near_left = pos.x - screen.left() <= CORNER;
+    let near_right = screen.right() - pos.x <= CORNER;
+    let near_top = pos.y - screen.top() <= CORNER;
+    let near_bottom = screen.bottom() - pos.y <= CORNER;
+    Some(match () {
+        _ if (top && near_left) || (left && near_top) => (D::NorthWest, C::ResizeNorthWest),
+        _ if (top && near_right) || (right && near_top) => (D::NorthEast, C::ResizeNorthEast),
+        _ if (bottom && near_left) || (left && near_bottom) => (D::SouthWest, C::ResizeSouthWest),
+        _ if (bottom && near_right) || (right && near_bottom) => (D::SouthEast, C::ResizeSouthEast),
+        _ if top => (D::North, C::ResizeNorth),
+        _ if bottom => (D::South, C::ResizeSouth),
+        _ if left => (D::West, C::ResizeWest),
+        _ if right => (D::East, C::ResizeEast),
+        _ => return None,
+    })
 }

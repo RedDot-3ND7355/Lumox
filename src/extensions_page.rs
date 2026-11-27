@@ -157,7 +157,7 @@ impl ExtensionsPage {
             let cols = if inner_w > 1100.0 { 5 } else { 3 };
             let gap = 16.0;
             let card_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
-            let card_h = 184.0;
+            let card_h = 204.0;
             for (k, b) in shown.iter().enumerate() {
                 let col = k % cols;
                 let row = k / cols;
@@ -263,28 +263,40 @@ fn builtin_card(
         StrokeKind::Inside,
     );
 
-    // Tinted icon tile with a glowing ring.
+    // Tinted icon tile with the extension's own icon (the mockup's SVG paths).
     let tile = Rect::from_min_size(rect.min + vec2(20.0, 20.0), Vec2::splat(40.0));
-    painter.rect_filled(tile, CornerRadius::same(12), with_alpha(b.color, 36));
-    painter.circle_stroke(tile.center(), 9.0, Stroke::new(2.0_f32, b.color));
-    painter.circle_filled(tile.center(), 3.0, b.color);
-    painter.text(
-        pos2(tile.right() + 12.0, tile.center().y),
-        Align2::LEFT_CENTER,
-        b.name,
-        FontId::new(14.5, semibold()),
+    painter.rect_filled(tile, CornerRadius::same(12), with_alpha(b.color, 34));
+    ext_icon(&painter, b.name, tile.center(), b.color);
+
+    // Name: 15 px SemiBold, wrapping onto a second line when the card is narrow.
+    let name_w = rect.right() - 20.0 - (tile.right() + 12.0);
+    let name = painter.layout(
+        b.name.to_string(),
+        FontId::new(15.0, semibold()),
+        Color32::from_rgb(250, 250, 250),
+        name_w.max(40.0),
+    );
+    let name_h = name.size().y;
+    painter.galley(
+        pos2(tile.right() + 12.0, tile.center().y - name_h / 2.0),
+        name,
         Color32::from_rgb(250, 250, 250),
     );
 
-    // Description, wrapped.
-    let galley = painter.layout(
+    // Description (13 px, line-height 1.5), 16 px below the header.
+    let header_bottom = tile.bottom().max(tile.center().y + name_h / 2.0);
+    let mut job = egui::text::LayoutJob::simple(
         b.desc.to_string(),
         FontId::proportional(13.0),
         Color32::from_rgb(161, 161, 170),
         rect.width() - 40.0,
     );
+    if let Some(section) = job.sections.first_mut() {
+        section.format.line_height = Some(19.5);
+    }
+    let galley = painter.layout_job(job);
     painter.galley(
-        rect.min + vec2(20.0, 76.0),
+        pos2(rect.left() + 20.0, header_bottom + 16.0),
         galley,
         Color32::from_rgb(161, 161, 170),
     );
@@ -379,4 +391,79 @@ fn knob(painter: &egui::Painter, c: Pos2) {
     };
     painter.add(glow.as_shape(Rect::from_center_size(c, Vec2::splat(20.0)), 10u8));
     painter.circle_filled(c, 10.0, Color32::WHITE);
+}
+
+/// The mockup's icon for each built-in (24-unit SVG paths drawn at 20 px).
+fn ext_icon(painter: &egui::Painter, name: &str, c: Pos2, color: Color32) {
+    let k = 20.0 / 24.0;
+    let p = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k);
+    let s = Stroke::new(1.7_f32, color);
+    match name {
+        "Ad and tracker blocker" => {
+            let mut pts = vec![p(12.0, 3.0), p(20.0, 6.0), p(20.0, 12.0)];
+            pts.extend(crate::ui::cubic(
+                p(20.0, 12.0),
+                p(20.0, 16.5),
+                p(16.6, 20.2),
+                p(12.0, 21.0),
+                12,
+            ));
+            pts.extend(crate::ui::cubic(
+                p(12.0, 21.0),
+                p(7.4, 20.2),
+                p(4.0, 16.5),
+                p(4.0, 12.0),
+                12,
+            ));
+            pts.push(p(4.0, 6.0));
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+        "Pop-up blocker" => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 4.0), p(20.0, 20.0)),
+                CornerRadius::same(1),
+                s,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(9.0, 9.0), p(15.0, 15.0)], s);
+            painter.line_segment([p(15.0, 9.0), p(9.0, 15.0)], s);
+        }
+        "Smooth scroll" => {
+            painter.line_segment([p(12.0, 4.0), p(12.0, 20.0)], s);
+            painter.line(vec![p(7.0, 9.0), p(12.0, 4.0), p(17.0, 9.0)], s);
+            painter.line(vec![p(7.0, 15.0), p(12.0, 20.0), p(17.0, 15.0)], s);
+        }
+        "Neon controls" => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(12.0, 3.0),
+                    p(14.5, 8.5),
+                    p(20.0, 11.0),
+                    p(14.5, 13.5),
+                    p(12.0, 19.0),
+                    p(9.5, 13.5),
+                    p(4.0, 11.0),
+                    p(9.5, 8.5),
+                ],
+                s,
+            ));
+        }
+        _ => {
+            // Crypto-mining protection: a chip with pins.
+            painter.rect_stroke(
+                Rect::from_min_max(p(7.0, 7.0), p(17.0, 17.0)),
+                CornerRadius::same(1),
+                s,
+                StrokeKind::Middle,
+            );
+            for x in [9.0, 15.0] {
+                painter.line_segment([p(x, 3.0), p(x, 7.0)], s);
+                painter.line_segment([p(x, 17.0), p(x, 21.0)], s);
+            }
+            for y in [9.0, 15.0] {
+                painter.line_segment([p(3.0, y), p(7.0, y)], s);
+                painter.line_segment([p(17.0, y), p(21.0, y)], s);
+            }
+        }
+    }
 }

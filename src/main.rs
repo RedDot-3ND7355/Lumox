@@ -988,14 +988,18 @@ impl ApplicationHandler<WakerEvent> for App {
         let attributes = Window::default_attributes()
             .with_theme(Some(winit::window::Theme::Dark))
             .with_title("Lumox")
+            // Lumox draws its own title-bar buttons in the tab strip (like the mockup).
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(560.0, 360.0))
             .with_visible(false); // shown once the chrome is ready
                                   // Windows 11: black title bar and a violet hairline border, to match Lumox.
         #[cfg(windows)]
         let attributes = {
-            use winit::platform::windows::{Color, WindowAttributesExtWindows};
+            use winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows};
             attributes
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round)
                 .with_title_background_color(Some(Color::from_rgb(0, 0, 0)))
                 .with_title_text_color(Color::from_rgb(228, 228, 235))
                 .with_border_color(Some(Color::from_rgb(52, 38, 96)))
