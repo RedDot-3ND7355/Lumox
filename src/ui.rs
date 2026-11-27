@@ -128,6 +128,8 @@ pub enum Command {
     GroupSite(usize),
     /// Reopen the last closed tab (Ctrl+Shift+T).
     ReopenClosed,
+    /// Fill the saved login with this username into the page.
+    FillLogin(String),
     /// Save (or update) a login from a sign-in form: site, username, password.
     SavePassword(String, String, String),
     /// Find in page.
@@ -204,6 +206,9 @@ pub struct Chrome {
     find_result: String,
     find_rect: Rect,
     find_focus: bool,
+    /// Several saved logins for this site: (usernames, field in page coords).
+    login_picker: Option<(Vec<String>, Rect)>,
+    login_picker_rect: Rect,
 }
 
 /// The second pane of split view, for drawing.
@@ -288,6 +293,8 @@ impl Chrome {
             find_result: String::new(),
             find_rect: Rect::NOTHING,
             find_focus: false,
+            login_picker: None,
+            login_picker_rect: Rect::NOTHING,
         }
     }
 
@@ -338,6 +345,7 @@ impl Chrome {
             || self.popovers.rect().is_some_and(|r| r.contains(p))
             || self.suggest.rect().is_some_and(|r| r.contains(p))
             || self.find_rect.contains(p)
+            || self.login_picker_rect.contains(p)
             || self
                 .egui
                 .egui_ctx
@@ -420,6 +428,11 @@ impl Chrome {
             anchor,
             time,
         );
+    }
+
+    /// The page has an empty sign-in field and several saved logins.
+    pub fn offer_logins(&mut self, users: Vec<String>, field: Rect) {
+        self.login_picker = Some((users, field));
     }
 
     /// Ctrl+F: show the find bar (or focus it again).
@@ -531,6 +544,7 @@ impl Chrome {
         self.popovers.close();
         self.app_menu.close();
         self.suggest.close();
+        self.login_picker = None;
     }
 
     pub fn wants_repaint(&self) -> bool {
@@ -608,6 +622,8 @@ impl Chrome {
             find_result,
             find_rect,
             find_focus,
+            login_picker,
+            login_picker_rect,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1085,6 +1101,19 @@ impl Chrome {
                     find_text.clear();
                     find_result.clear();
                     commands.push(Command::CloseFind);
+                }
+            }
+            // Which saved login to fill (several for this site).
+            *login_picker_rect = Rect::NOTHING;
+            if let Some((users, field)) = login_picker.clone() {
+                let anchor = field.translate(content_rect.min.to_vec2());
+                match login_picker_ui(ctx, anchor, &users) {
+                    LoginPick::Open(r) => *login_picker_rect = r,
+                    LoginPick::Picked(user) => {
+                        commands.push(Command::FillLogin(user));
+                        *login_picker = None;
+                    }
+                    LoginPick::Closed => *login_picker = None,
                 }
             }
             // Typing in the new-tab search box (sent over from the page).
@@ -1736,6 +1765,123 @@ pub(crate) fn brand(ui: &mut egui::Ui) {
         FontId::new(14.0, semibold()),
         TEXT,
     );
+}
+
+enum LoginPick {
+    Open(Rect),
+    Picked(String),
+    Closed,
+}
+
+/// The login picker: a glass list with a neon rim under the sign-in field,
+/// a row per saved account and a springing highlight.
+fn login_picker_ui(ctx: &egui::Context, field: Rect, users: &[String]) -> LoginPick {
+    const ROW: f32 = 46.0;
+    let width = field.width().clamp(260.0, 380.0);
+    let rect = Rect::from_min_size(
+        pos2(field.left(), field.bottom() + 8.0),
+        vec2(width, users.len() as f32 * ROW + 48.0),
+    );
+    let mut result = LoginPick::Open(rect);
+    egui::Area::new(Id::new("lumox_login_picker"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            let time = ui.input(|i| i.time) as f32;
+            let painter = ui.painter().clone();
+            let haze = egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 36,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(124, 58, 237, 60),
+            };
+            painter.add(haze.as_shape(r, 18u8));
+            crate::passwords::glass(&painter, r, 18.0);
+            draw_beam(&painter, r, 18.0, time, 1.0);
+            painter.text(
+                pos2(r.left() + 18.0, r.top() + 22.0),
+                Align2::LEFT_CENTER,
+                "SIGN IN AS",
+                FontId::monospace(11.0),
+                TEXT_DIM,
+            );
+            let list = Rect::from_min_max(
+                pos2(r.left() + 8.0, r.top() + 40.0),
+                pos2(r.right() - 8.0, r.bottom() - 8.0),
+            );
+            let hover = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|p| list.contains(*p))
+                .map(|p| (((p.y - list.top()) / ROW) as usize).min(users.len() - 1));
+            if let Some(h) = hover {
+                let y = list.top() + h as f32 * ROW;
+                let sy = crate::tabs::spring_value(ctx, Id::new("lumox_login_hl"), y, 0.45, y);
+                let hl = Rect::from_min_size(pos2(list.left(), sy), vec2(list.width(), ROW));
+                painter.rect_filled(
+                    hl,
+                    CornerRadius::same(12),
+                    Color32::from_rgba_unmultiplied(139, 92, 246, 46),
+                );
+            }
+            for (k, user) in users.iter().enumerate() {
+                let row = Rect::from_min_size(
+                    pos2(list.left(), list.top() + k as f32 * ROW),
+                    vec2(list.width(), ROW),
+                );
+                let resp = ui.interact(row, Id::new(("lumox_login_row", k)), Sense::click());
+                let badge = Rect::from_center_size(
+                    pos2(row.left() + 24.0, row.center().y),
+                    vec2(28.0, 28.0),
+                );
+                painter.circle_filled(
+                    badge.center(),
+                    14.0,
+                    with_alpha(spectrum_at(k as f32 * 0.23 % 1.0), 70),
+                );
+                let initial = user
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".into());
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    initial,
+                    FontId::new(13.0, semibold()),
+                    TEXT,
+                );
+                painter.text(
+                    pos2(row.left() + 48.0, row.center().y - 7.0),
+                    Align2::LEFT_CENTER,
+                    truncate(
+                        if user.is_empty() {
+                            "(no username)"
+                        } else {
+                            user
+                        },
+                        34,
+                    ),
+                    FontId::proportional(14.0),
+                    TEXT,
+                );
+                painter.text(
+                    pos2(row.left() + 48.0, row.center().y + 10.0),
+                    Align2::LEFT_CENTER,
+                    "••••••••",
+                    FontId::monospace(11.0),
+                    TEXT_DIM,
+                );
+                if resp.clicked() {
+                    result = LoginPick::Picked(user.clone());
+                }
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                result = LoginPick::Closed;
+            }
+            crate::ui::mark_popup(ui);
+        });
+    result
 }
 
 /// The find-in-page bar: a glass capsule with a neon rim at the top right of

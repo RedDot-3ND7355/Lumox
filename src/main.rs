@@ -520,33 +520,63 @@ impl Lumox {
 
     /// Fill a saved login into the page's sign-in form (https only).
     fn autofill(&self, webview: &WebView) {
-        if !self.settings.borrow().autofill {
-            return;
+        // Logins exist for this site: watch the page for sign-in fields, now
+        // and whenever new ones appear (pop-ups, two-step sign-ins).
+        if !self.logins_for(webview).is_empty() {
+            webview.evaluate_javascript(AUTOFILL_WATCH_JS, |_| {});
         }
-        let Some(url) = webview.url() else { return };
+    }
+
+    /// Saved logins for the page's site (https only, Autofill on).
+    fn logins_for(&self, webview: &WebView) -> Vec<(String, String)> {
+        if !self.settings.borrow().autofill || storage::mode() == storage::Mode::Guest {
+            return Vec::new();
+        }
+        let Some(url) = webview.url() else {
+            return Vec::new();
+        };
         if url.scheme() != "https" {
-            return;
+            return Vec::new();
         }
         let Some(host) = url
             .host_str()
             .map(|h| h.trim_start_matches("www.").to_string())
         else {
-            return;
+            return Vec::new();
         };
-        let login = {
-            let vault = self.vault.borrow();
-            vault
-                .logins()
-                .iter()
-                .find(|l| host == l.site || host.ends_with(&format!(".{}", l.site)))
-                .map(|l| (l.username.clone(), l.password.clone()))
-        };
-        let Some((user, pass)) = login else { return };
+        self.vault
+            .borrow()
+            .logins()
+            .iter()
+            .filter(|l| host == l.site || host.ends_with(&format!(".{}", l.site)))
+            .map(|l| (l.username.clone(), l.password.clone()))
+            .collect()
+    }
+
+    /// Fill one login into the page's sign-in form.
+    fn fill_login(&self, webview: &WebView, user: &str, pass: &str) {
         let (u, p) = (
-            serde_json::to_string(&user).unwrap_or_default(),
-            serde_json::to_string(&pass).unwrap_or_default(),
+            serde_json::to_string(user).unwrap_or_default(),
+            serde_json::to_string(pass).unwrap_or_default(),
         );
         webview.evaluate_javascript(format!("{AUTOFILL_JS}({u},{p})"), |_| {});
+    }
+
+    /// The page found an empty sign-in field (see AUTOFILL_WATCH_JS): fill the
+    /// only login, or offer a picker when there are several.
+    fn sign_in_field(&self, webview: &WebView, field: egui::Rect) {
+        let logins = self.logins_for(webview);
+        match logins.len() {
+            0 => {}
+            1 => self.fill_login(webview, &logins[0].0, &logins[0].1),
+            _ => {
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    let users = logins.into_iter().map(|(u, _)| u).collect();
+                    chrome.offer_logins(users, field);
+                }
+                self.window.request_redraw();
+            }
+        }
     }
 
     /// Hide generic ad elements the pages reported (see `apply_cosmetic`).
@@ -1472,6 +1502,18 @@ impl Lumox {
                     None => vault.add(login),
                 }
             }
+            Command::FillLogin(user) => {
+                if let Some(webview) = self.focused_webview() {
+                    let pass = self
+                        .logins_for(&webview)
+                        .into_iter()
+                        .find(|(u, _)| *u == user)
+                        .map(|(_, p)| p);
+                    if let Some(pass) = pass {
+                        self.fill_login(&webview, &user, &pass);
+                    }
+                }
+            }
             Command::ReopenClosed => {
                 let url = self.closed.borrow_mut().pop();
                 if let Some(url) = url {
@@ -2220,6 +2262,24 @@ impl WebViewDelegate for Lumox {
         // The new-tab search box talking to Lumox (see newtab::SUGGEST_JS).
         if request.url.as_url().host_str() == Some("lumox.internal") {
             // A sign-in form was sent: read the login from the page.
+            if request.url.as_url().path() == "/pwfield" {
+                let pairs: std::collections::HashMap<String, String> =
+                    request.url.as_url().query_pairs().into_owned().collect();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                let num = |k: &str| {
+                    pairs
+                        .get(k)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(0.0)
+                };
+                let field = egui::Rect::from_min_size(
+                    egui::pos2(num("x"), num("y")),
+                    egui::vec2(num("w"), num("h")),
+                );
+                self.sign_in_field(&webview, field);
+                return;
+            }
             if request.url.as_url().path() == "/pw" {
                 let response = WebResourceResponse::new(request.url.as_url().clone());
                 load.intercept(response).cancel();
@@ -2539,14 +2599,33 @@ impl ApplicationHandler<WakerEvent> for App {
     }
 }
 
-/// Fill a sign-in form: `(username, password)`, with a violet ring on the
-/// filled password field. Fields the user already typed in are left alone.
-const AUTOFILL_JS: &str = r#"(function(u,p){var pw=document.querySelector('input[type=password]');
-if(!pw||pw.value)return;var inputs=[].slice.call(document.querySelectorAll('input'));
-for(var i=inputs.indexOf(pw)-1;i>=0;i--){var t=(inputs[i].type||'text').toLowerCase();
-if(t==='text'||t==='email'||t==='tel'){if(!inputs[i].value&&u){inputs[i].value=u;inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}break;}}
-pw.value=p;pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));
-pw.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';})"#;
+/// Fill a sign-in form: `(username, password)`, with a violet ring on each
+/// filled field. Fields the user already typed in are left alone. A step
+/// that only asks for the username (two-step sign-ins) gets just that.
+const AUTOFILL_JS: &str = r#"(function(u,p){
+function ring(el){el.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';}
+function put(el,v){el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));ring(el);}
+function shown(el){var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}
+var pw=[].slice.call(document.querySelectorAll('input[type=password]')).filter(shown)[0];
+var inputs=[].slice.call(document.querySelectorAll('input')).filter(shown);
+var user=null;
+if(pw){for(var i=inputs.indexOf(pw)-1;i>=0;i--){var t=(inputs[i].type||'text').toLowerCase();
+if(t==='text'||t==='email'||t==='tel'){user=inputs[i];break;}}}
+else{user=document.querySelector('input[autocomplete~=username],input[type=email],input[name*=user i],input[name*=login i],input[id*=user i],input[id*=email i]');
+if(user&&!shown(user))user=null;}
+if(user&&!user.value&&u)put(user,u);
+if(pw&&!pw.value)put(pw,p);})"#;
+
+/// Watches the page for empty sign-in fields (also ones added later) and
+/// tells Lumox where they are, so it can fill them or offer a login picker.
+const AUTOFILL_WATCH_JS: &str = r#"(function(){if(window.__lumoxWatch)return;window.__lumoxWatch=1;var last=null;
+function shown(el){var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}
+function check(){var f=[].slice.call(document.querySelectorAll('input[type=password]')).filter(shown)[0]||
+[].slice.call(document.querySelectorAll('input[autocomplete~=username],input[type=email],input[name*=user i],input[name*=login i]')).filter(shown)[0];
+if(!f||f.value||f===last)return;last=f;var r=f.getBoundingClientRect();
+new Image().src='https://lumox.internal/pwfield?x='+r.left+'&y='+r.top+'&w='+r.width+'&h='+r.height+'&t='+Date.now();}
+var timer=0;new MutationObserver(function(){clearTimeout(timer);timer=setTimeout(check,250);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','hidden']});
+check();})()"#;
 
 /// Find in page: `(query, dir)` highlights every match in neon, moves the
 /// current one by `dir` (0 = first) and returns "current/total".
