@@ -124,6 +124,7 @@ impl Chrome {
             options.fallback_theme = egui::Theme::Dark;
         });
         egui.egui_ctx.set_visuals(lumox_visuals());
+        egui.egui_ctx.set_fonts(lumox_fonts());
         window.set_visible(true);
 
         Self {
@@ -251,7 +252,7 @@ impl Chrome {
                                 commands.push(cmd);
                             }
                         }
-                        if icon_button(ui, "+", "New tab").clicked() {
+                        if icon_button(ui, Icon::Plus, "New tab").clicked() {
                             commands.push(Command::NewTab);
                         }
                     });
@@ -270,7 +271,7 @@ impl Chrome {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                         if ui
-                            .add_enabled_ui(can_go_back, |ui| icon_button(ui, "⏴", "Back"))
+                            .add_enabled_ui(can_go_back, |ui| icon_button(ui, Icon::Back, "Back"))
                             .inner
                             .clicked()
                         {
@@ -278,14 +279,16 @@ impl Chrome {
                             commands.push(Command::Back);
                         }
                         if ui
-                            .add_enabled_ui(can_go_forward, |ui| icon_button(ui, "⏵", "Forward"))
+                            .add_enabled_ui(can_go_forward, |ui| {
+                                icon_button(ui, Icon::Forward, "Forward")
+                            })
                             .inner
                             .clicked()
                         {
                             *location_dirty = false;
                             commands.push(Command::Forward);
                         }
-                        if icon_button(ui, "↻", "Reload").clicked() {
+                        if icon_button(ui, Icon::Reload, "Reload").clicked() {
                             *location_dirty = false;
                             commands.push(Command::Reload);
                         }
@@ -303,6 +306,9 @@ impl Chrome {
                             commands.push(cmd);
                         }
                         ui.add_space(6.0);
+                        if icon_button(ui, Icon::Shield, "Shields").clicked() {
+                            sidebar.open_panel(SidePanel::Shields);
+                        }
                         ui.menu_button(egui::RichText::new("•••").size(13.0), |ui| {
                             ui.set_min_width(220.0);
                             if ui.button("New tab              Ctrl+T").clicked() {
@@ -417,6 +423,60 @@ impl Chrome {
     }
 }
 
+/// The mockups' fonts, bundled: Inter for interface text (plus a SemiBold
+/// family for headings) and JetBrains Mono for addresses and counters.
+/// egui's own fonts stay behind them as fallbacks (symbols, emoji).
+fn lumox_fonts() -> egui::FontDefinitions {
+    use egui::{FontData, FontFamily};
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    };
+    add("Inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    add(
+        "Inter SemiBold",
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    );
+    add(
+        "JetBrains Mono",
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    );
+
+    let fallbacks_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let fallbacks_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    let with = |first: &str, rest: &[String]| -> Vec<String> {
+        std::iter::once(first.to_owned())
+            .chain(rest.iter().cloned())
+            .collect()
+    };
+    fonts
+        .families
+        .insert(FontFamily::Proportional, with("Inter", &fallbacks_prop));
+    fonts.families.insert(
+        FontFamily::Monospace,
+        with("JetBrains Mono", &fallbacks_mono),
+    );
+    fonts
+        .families
+        .insert(semibold(), with("Inter SemiBold", &fallbacks_prop));
+    fonts
+}
+
+/// Font family for headings and titles (Inter SemiBold).
+pub(crate) fn semibold() -> egui::FontFamily {
+    egui::FontFamily::Name("Inter SemiBold".into())
+}
+
 fn lumox_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
@@ -436,13 +496,84 @@ fn lumox_visuals() -> egui::Visuals {
 
 // ── Widgets ──────────────────────────────────────────────────────────────────
 
-fn icon_button(ui: &mut egui::Ui, glyph: &str, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(glyph).size(16.0))
-            .frame(false)
-            .min_size(Vec2::splat(34.0)),
-    )
-    .on_hover_text(label)
+#[derive(Clone, Copy)]
+enum Icon {
+    Back,
+    Forward,
+    Reload,
+    Plus,
+    Shield,
+}
+
+/// A 36×36 toolbar button with a hand-drawn stroke icon (like the mockup's SVGs)
+/// and a soft violet glow on hover.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let response = response.on_hover_text(label);
+    let painter = ui.painter();
+    let enabled = ui.is_enabled();
+    if response.hovered() && enabled {
+        let glow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(139, 92, 246, 60),
+        };
+        painter.add(glow.as_shape(rect.shrink(6.0), 12u8));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        );
+    }
+    let color = match (icon, enabled, response.hovered()) {
+        (_, false, _) => Color32::from_rgb(70, 70, 78),
+        (Icon::Shield, true, _) => Color32::from_rgb(34, 211, 238),
+        (_, true, true) => Color32::WHITE,
+        (_, true, false) => Color32::from_rgb(161, 161, 170),
+    };
+    let stroke = Stroke::new(2.0_f32, color);
+    let c = rect.center();
+    // Icons are drawn on a 24-unit grid (like the SVGs), scaled to 18 px.
+    let k = 18.0 / 24.0;
+    let p = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k);
+    match icon {
+        Icon::Back => {
+            painter.line(vec![p(15.0, 6.0), p(9.0, 12.0), p(15.0, 18.0)], stroke);
+        }
+        Icon::Forward => {
+            painter.line(vec![p(9.0, 6.0), p(15.0, 12.0), p(9.0, 18.0)], stroke);
+        }
+        Icon::Reload => {
+            // Arc from about 30° round to 330°, with an arrow head at the top right.
+            let arc: Vec<Pos2> = (0..=28)
+                .map(|i| {
+                    let a = (-50.0_f32).to_radians() + (i as f32 / 28.0) * 300.0_f32.to_radians();
+                    p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+                })
+                .collect();
+            painter.line(arc, stroke);
+            painter.line(vec![p(20.0, 4.5), p(20.0, 10.0), p(14.5, 10.0)], stroke);
+        }
+        Icon::Plus => {
+            painter.line_segment([p(12.0, 5.0), p(12.0, 19.0)], stroke);
+            painter.line_segment([p(5.0, 12.0), p(19.0, 12.0)], stroke);
+        }
+        Icon::Shield => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(12.0, 3.0),
+                    p(20.0, 6.0),
+                    p(20.0, 12.0),
+                    p(12.0, 21.0),
+                    p(4.0, 12.0),
+                    p(4.0, 6.0),
+                ],
+                stroke,
+            ));
+        }
+    }
+    response
 }
 
 /// One tab: a rounded pill. The active tab gets the spectrum glow and travelling beam.
@@ -460,19 +591,43 @@ fn tab_pill(ui: &mut egui::Ui, index: usize, tab: &TabInfo, active: bool) -> Opt
         painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE_HOVER);
     }
 
-    // Favicon stand-in: a small glowing dot (spinner tint while loading).
-    let dot_center = pos2(rect.left() + 18.0, rect.center().y);
-    let dot_color = if tab.loading {
+    // Favicon stand-in: a rounded letter tile in the site's own neon colour
+    // (the tile shimmers through the spectrum while the page loads).
+    let tile = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(18.0));
+    let hash = tab
+        .title
+        .bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let tile_color = if tab.loading {
         spectrum_at(time * 0.8)
+    } else if tab.title == "New Tab" {
+        Color32::from_rgb(228, 228, 231)
     } else {
-        TEXT_DIM
+        spectrum_at((hash % 1000) as f32 / 1000.0)
     };
-    painter.circle_filled(dot_center, 4.0, dot_color);
+    painter.rect_filled(tile, CornerRadius::same(6), tile_color);
+    let letter = if tab.title == "New Tab" {
+        "+".to_string()
+    } else {
+        tab.title
+            .chars()
+            .next()
+            .unwrap_or('•')
+            .to_uppercase()
+            .to_string()
+    };
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        letter,
+        FontId::new(10.5, semibold()),
+        Color32::BLACK,
+    );
 
     // Title.
     let title_color = if active { TEXT } else { TEXT_DIM };
     let title_rect = Rect::from_min_max(
-        pos2(rect.left() + 32.0, rect.top()),
+        pos2(rect.left() + 38.0, rect.top()),
         pos2(rect.right() - 30.0, rect.bottom()),
     );
     let galley = ui.painter().layout(
@@ -530,7 +685,7 @@ fn address_bar(
     loading: bool,
 ) -> Option<Command> {
     let height = 42.0;
-    let width = ui.available_width() - 48.0; // leave room for the ⋮ menu
+    let width = ui.available_width() - 96.0; // leave room for the shield and ••• menu
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect.expand(16.0));
     let radius = height / 2.0;
@@ -561,7 +716,28 @@ fn address_bar(
         if loading { 3.0 } else { 1.0 },
     );
 
-    let inner = rect.shrink2(vec2(18.0, 8.0));
+    // Padlock: green on https pages.
+    if location.starts_with("https://") && !*location_dirty {
+        let green = Color32::from_rgb(52, 211, 153);
+        let lc = pos2(rect.left() + 22.0, rect.center().y);
+        let body = Rect::from_center_size(pos2(lc.x, lc.y + 2.5), vec2(11.0, 8.0));
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(2),
+            Stroke::new(1.7_f32, green),
+            StrokeKind::Middle,
+        );
+        let arc: Vec<Pos2> = (0..=12)
+            .map(|i| {
+                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 12.0;
+                pos2(lc.x + 3.5 * a.cos(), lc.y - 1.5 + 4.0 * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(arc, Stroke::new(1.7_f32, green)));
+    }
+
+    let mut inner = rect.shrink2(vec2(18.0, 8.0));
+    inner.min.x += 20.0;
     let mut command = None;
     ui.scope(|ui| {
         // Borderless, transparent text field: the capsule above is the visible frame.

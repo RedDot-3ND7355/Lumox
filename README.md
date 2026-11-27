@@ -102,3 +102,9 @@ Lumox's rendering setup and keyboard handling are adapted from Servo's
 (dual-licensed GPL-3.0-or-later / CC BY-SA 3.0) and the
 [NoCoin list](https://github.com/hoshsadiq/adblock-nocoin-list) (MIT), used by the
 built-in ad blocker and crypto-mining protection.
+
+## Fonts
+
+`assets/fonts/` bundles [Inter](https://github.com/rsms/inter) and
+[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the
+SIL Open Font License 1.1 (license files alongside).

@@ -594,7 +594,12 @@ fn shields_panel(ui: &mut egui::Ui, settings: &mut Settings, stats: &Stats) {
 
 fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(title)
+                .size(20.0)
+                .family(crate::ui::semibold())
+                .color(TEXT),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(sub.to_uppercase())
@@ -634,7 +639,12 @@ fn neon_switch(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 56.0);
-            ui.label(RichText::new(title).size(14.5).strong().color(TEXT));
+            ui.label(
+                RichText::new(title)
+                    .size(14.5)
+                    .family(crate::ui::semibold())
+                    .color(TEXT),
+            );
             ui.label(RichText::new(sub).size(12.0).color(TEXT_DIM));
         });
         let (rect, response) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());

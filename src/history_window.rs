@@ -95,7 +95,12 @@ impl HistoryWindow {
 
                     // Header.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("History").size(24.0).strong().color(TEXT));
+                        ui.label(
+                            RichText::new("History")
+                                .size(24.0)
+                                .family(crate::ui::semibold())
+                                .color(TEXT),
+                        );
                         ui.label(
                             RichText::new(format!("{} pages", history.visits().len()))
                                 .size(12.0)

@@ -131,7 +131,12 @@ impl PasswordManager {
 
     fn header(&mut self, ui: &mut egui::Ui, vault: &mut Vault) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Passwords").size(24.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("Passwords")
+                    .size(24.0)
+                    .family(crate::ui::semibold())
+                    .color(TEXT),
+            );
             ui.add_space(6.0);
             let (badge, color) = if vault.is_encrypted_on_disk() {
                 ("🔒 Vault encrypted with your Windows account", GOOD)
@@ -424,7 +429,12 @@ impl PasswordManager {
                 } else {
                     "Add login"
                 };
-                ui.label(RichText::new(title).size(18.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new(title)
+                        .size(18.0)
+                        .family(crate::ui::semibold())
+                        .color(TEXT),
+                );
                 field_label(ui, "Site");
                 ui.add(
                     egui::TextEdit::singleline(&mut editor.site)
@@ -506,7 +516,12 @@ impl PasswordManager {
             let login = vault.logins()[index].clone();
             let health = vault.health()[index];
 
-            ui.label(RichText::new(&login.site).size(18.0).strong().color(TEXT));
+            ui.label(
+                RichText::new(&login.site)
+                    .size(18.0)
+                    .family(crate::ui::semibold())
+                    .color(TEXT),
+            );
             field_label(ui, "Username");
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&login.username).size(14.0).color(TEXT));
