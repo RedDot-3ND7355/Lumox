@@ -424,43 +424,41 @@ impl DownloadPage {
                     .collect();
                 let mut action: Option<(u64, &'static str)> = None;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if shown.is_empty() {
-                                ui.add_space(40.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(if downloads.items.is_empty() {
-                                            "No downloads yet"
-                                        } else {
-                                            "Nothing here"
-                                        })
-                                        .size(15.0)
-                                        .color(Color32::from_rgb(244, 244, 245)),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Links to files (zip, exe, pdf, …) download here.",
-                                        )
-                                        .size(12.5)
-                                        .color(WHITE_A),
-                                    );
-                                });
-                            }
-                            for (k, &i) in shown.iter().enumerate() {
-                                let item = &downloads.items[i];
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 86.0),
-                                    Sense::hover(),
+                    crate::pages::neon_scroll(ui, "lumox_dl_scroll", None, |ui| {
+                        if shown.is_empty() {
+                            ui.add_space(40.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if downloads.items.is_empty() {
+                                        "No downloads yet"
+                                    } else {
+                                        "Nothing here"
+                                    })
+                                    .size(15.0)
+                                    .color(Color32::from_rgb(244, 244, 245)),
                                 );
-                                ui.add_space(12.0);
-                                if let Some(a) = card(ui, rect, item, k, time) {
-                                    action = Some((item.id, a));
-                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Links to files (zip, exe, pdf, …) download here.",
+                                    )
+                                    .size(12.5)
+                                    .color(WHITE_A),
+                                );
+                            });
+                        }
+                        for (k, &i) in shown.iter().enumerate() {
+                            let item = &downloads.items[i];
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 86.0),
+                                Sense::hover(),
+                            );
+                            ui.add_space(12.0);
+                            if let Some(a) = card(ui, rect, item, k, time) {
+                                action = Some((item.id, a));
                             }
-                        });
+                        }
+                    });
                 });
                 if let Some((id, a)) = action {
                     match a {

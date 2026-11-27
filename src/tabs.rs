@@ -158,42 +158,41 @@ pub fn vertical(
             .rect_filled(r, CornerRadius::same(12), INDICATOR);
         draw_beam(ui.painter(), r, 12.0, time, 1.0);
     }
-    egui::ScrollArea::vertical()
-        .max_height(ui.available_height() - 50.0)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-            for &index in &shown {
-                let tab = &tabs[index];
-                let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
-                let active_tab = index == active;
-                if response.hovered() && !active_tab {
-                    ui.painter().rect_filled(
-                        rect,
-                        CornerRadius::same(12),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                    );
-                }
-                let favicon = favicons.get(&tab.key).map(|t| t.id());
-                tab_body(
-                    ui,
+    let list_h = ui.available_height() - 50.0;
+    crate::pages::neon_scroll(ui, "lumox_vtab_scroll", Some(list_h), |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        for &index in &shown {
+            let tab = &tabs[index];
+            let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+            let active_tab = index == active;
+            if response.hovered() && !active_tab {
+                ui.painter().rect_filled(
                     rect,
-                    index,
-                    tab,
-                    active_tab,
-                    favicon,
-                    time,
-                    commands,
-                    response.hovered() || active_tab,
+                    CornerRadius::same(12),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
                 );
-                if response.clicked() {
-                    commands.push(Command::ActivateTab(index));
-                }
-                if response.middle_clicked() {
-                    commands.push(Command::CloseTab(index));
-                }
-                response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
             }
-        });
+            let favicon = favicons.get(&tab.key).map(|t| t.id());
+            tab_body(
+                ui,
+                rect,
+                index,
+                tab,
+                active_tab,
+                favicon,
+                time,
+                commands,
+                response.hovered() || active_tab,
+            );
+            if response.clicked() {
+                commands.push(Command::ActivateTab(index));
+            }
+            if response.middle_clicked() {
+                commands.push(Command::CloseTab(index));
+            }
+            response.context_menu(|ui| tab_menu(ui, index, tabs.len(), tab, commands));
+        }
+    });
     let (r, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(

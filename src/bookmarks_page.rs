@@ -255,123 +255,121 @@ impl BookmarksPage {
         }
 
         let mut remove = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let cols = 3;
-                let gap = 16.0;
-                let w = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
-                for chunk in entries.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(gap, 0.0);
-                        for (fi, ii) in chunk {
-                            let b = &bookmarks.folders[*fi].items[*ii];
-                            let (rect, response) =
-                                ui.allocate_exact_size(vec2(w, 76.0), Sense::click());
-                            let lift = ui.ctx().animate_bool_with_time(
-                                Id::new(("lumox_bm_lift", fi, ii)),
-                                response.hovered(),
-                                0.2,
-                            );
-                            let card = rect.translate(vec2(0.0, -3.0 * lift));
-                            let painter = ui.painter();
-                            if lift > 0.01 {
-                                let glow = egui::epaint::Shadow {
-                                    offset: [0, 0],
-                                    blur: 28,
-                                    spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(
-                                        139,
-                                        92,
-                                        246,
-                                        (70.0 * lift) as u8,
-                                    ),
-                                };
-                                painter.add(glow.as_shape(card, 18u8));
-                            }
-                            painter.rect_filled(card, CornerRadius::same(18), CARD);
-                            let border = if lift > 0.5 {
-                                Color32::from_rgb(139, 92, 246)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        crate::pages::neon_scroll(ui, "lumox_bm_scroll", None, |ui| {
+            let cols = 3;
+            let gap = 16.0;
+            let w = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
+            for chunk in entries.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+                    for (fi, ii) in chunk {
+                        let b = &bookmarks.folders[*fi].items[*ii];
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(w, 76.0), Sense::click());
+                        let lift = ui.ctx().animate_bool_with_time(
+                            Id::new(("lumox_bm_lift", fi, ii)),
+                            response.hovered(),
+                            0.2,
+                        );
+                        let card = rect.translate(vec2(0.0, -3.0 * lift));
+                        let painter = ui.painter();
+                        if lift > 0.01 {
+                            let glow = egui::epaint::Shadow {
+                                offset: [0, 0],
+                                blur: 28,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(
+                                    139,
+                                    92,
+                                    246,
+                                    (70.0 * lift) as u8,
+                                ),
                             };
-                            painter.rect_stroke(
-                                card,
-                                CornerRadius::same(18),
-                                Stroke::new(1.0_f32, border),
-                                StrokeKind::Inside,
-                            );
-
-                            let host = url::Url::parse(&b.url)
-                                .ok()
-                                .and_then(|u| {
-                                    u.host_str()
-                                        .map(|h| h.trim_start_matches("www.").to_string())
-                                })
-                                .unwrap_or_default();
-                            let tile = Rect::from_center_size(
-                                pos2(card.left() + 36.0, card.center().y),
-                                Vec2::splat(36.0),
-                            );
-                            pages::letter_tile(
-                                painter,
-                                tile,
-                                &host,
-                                &b.title
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('•')
-                                    .to_uppercase()
-                                    .to_string(),
-                            );
-                            let chars = ((w - 110.0) / 7.5).max(8.0) as usize;
-                            painter.text(
-                                pos2(card.left() + 66.0, card.center().y - 9.0),
-                                Align2::LEFT_CENTER,
-                                truncate(&b.title, chars),
-                                FontId::proportional(14.0),
-                                Color32::from_rgb(244, 244, 245),
-                            );
-                            painter.text(
-                                pos2(card.left() + 66.0, card.center().y + 10.0),
-                                Align2::LEFT_CENTER,
-                                truncate(&host, chars),
-                                FontId::proportional(12.0),
-                                Color32::from_rgb(139, 139, 149),
-                            );
-
-                            // Remove button on hover.
-                            let x_rect = Rect::from_center_size(
-                                pos2(card.right() - 18.0, card.top() + 18.0),
-                                Vec2::splat(22.0),
-                            );
-                            let x = ui
-                                .interact(x_rect, Id::new(("lumox_bm_x", fi, ii)), Sense::click())
-                                .on_hover_text("Remove bookmark");
-                            if response.hovered() || x.hovered() {
-                                ui.painter().circle_filled(
-                                    x_rect.center(),
-                                    11.0,
-                                    with_alpha(Color32::WHITE, if x.hovered() { 30 } else { 14 }),
-                                );
-                                ui.painter().text(
-                                    x_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "×",
-                                    FontId::proportional(14.0),
-                                    TEXT,
-                                );
-                            }
-                            if x.clicked() {
-                                remove = Some((*fi, *ii));
-                            } else if response.clicked() {
-                                commands.push(Command::OpenUrl(b.url.clone()));
-                            }
+                            painter.add(glow.as_shape(card, 18u8));
                         }
-                    });
-                    ui.add_space(gap);
-                }
-            });
+                        painter.rect_filled(card, CornerRadius::same(18), CARD);
+                        let border = if lift > 0.5 {
+                            Color32::from_rgb(139, 92, 246)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                        };
+                        painter.rect_stroke(
+                            card,
+                            CornerRadius::same(18),
+                            Stroke::new(1.0_f32, border),
+                            StrokeKind::Inside,
+                        );
+
+                        let host = url::Url::parse(&b.url)
+                            .ok()
+                            .and_then(|u| {
+                                u.host_str()
+                                    .map(|h| h.trim_start_matches("www.").to_string())
+                            })
+                            .unwrap_or_default();
+                        let tile = Rect::from_center_size(
+                            pos2(card.left() + 36.0, card.center().y),
+                            Vec2::splat(36.0),
+                        );
+                        pages::letter_tile(
+                            painter,
+                            tile,
+                            &host,
+                            &b.title
+                                .chars()
+                                .next()
+                                .unwrap_or('•')
+                                .to_uppercase()
+                                .to_string(),
+                        );
+                        let chars = ((w - 110.0) / 7.5).max(8.0) as usize;
+                        painter.text(
+                            pos2(card.left() + 66.0, card.center().y - 9.0),
+                            Align2::LEFT_CENTER,
+                            truncate(&b.title, chars),
+                            FontId::proportional(14.0),
+                            Color32::from_rgb(244, 244, 245),
+                        );
+                        painter.text(
+                            pos2(card.left() + 66.0, card.center().y + 10.0),
+                            Align2::LEFT_CENTER,
+                            truncate(&host, chars),
+                            FontId::proportional(12.0),
+                            Color32::from_rgb(139, 139, 149),
+                        );
+
+                        // Remove button on hover.
+                        let x_rect = Rect::from_center_size(
+                            pos2(card.right() - 18.0, card.top() + 18.0),
+                            Vec2::splat(22.0),
+                        );
+                        let x = ui
+                            .interact(x_rect, Id::new(("lumox_bm_x", fi, ii)), Sense::click())
+                            .on_hover_text("Remove bookmark");
+                        if response.hovered() || x.hovered() {
+                            ui.painter().circle_filled(
+                                x_rect.center(),
+                                11.0,
+                                with_alpha(Color32::WHITE, if x.hovered() { 30 } else { 14 }),
+                            );
+                            ui.painter().text(
+                                x_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                FontId::proportional(14.0),
+                                TEXT,
+                            );
+                        }
+                        if x.clicked() {
+                            remove = Some((*fi, *ii));
+                        } else if response.clicked() {
+                            commands.push(Command::OpenUrl(b.url.clone()));
+                        }
+                    }
+                });
+                ui.add_space(gap);
+            }
+        });
         if let Some((fi, ii)) = remove {
             bookmarks.remove(fi, ii);
         }

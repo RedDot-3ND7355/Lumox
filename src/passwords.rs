@@ -495,7 +495,7 @@ impl PasswordManager {
             .collect();
         let mut picked = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            crate::pages::neon_scroll(ui, "lumox_pw_scroll", None, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
                 if shown.is_empty() {
                     ui.add_space(40.0);

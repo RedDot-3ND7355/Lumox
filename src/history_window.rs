@@ -453,40 +453,38 @@ impl HistoryWindow {
             }
         }
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 22.0);
-                for (_, label, rows) in groups {
-                    egui::Frame::default()
-                        .fill(CARD)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        ))
-                        .corner_radius(CornerRadius::same(20))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(14.0);
-                                ui.label(
-                                    RichText::new(label.to_uppercase())
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(Color32::from_rgb(139, 139, 149)),
-                                );
-                            });
-                            ui.add_space(8.0);
-                            for i in rows {
-                                self.row(ui, history, i, commands);
-                            }
+        crate::pages::neon_scroll(ui, "lumox_hist_scroll", None, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 22.0);
+            for (_, label, rows) in groups {
+                egui::Frame::default()
+                    .fill(CARD)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    ))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(label.to_uppercase())
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(Color32::from_rgb(139, 139, 149)),
+                            );
                         });
-                }
-                ui.add_space(20.0);
-            });
+                        ui.add_space(8.0);
+                        for i in rows {
+                            self.row(ui, history, i, commands);
+                        }
+                    });
+            }
+            ui.add_space(20.0);
+        });
     }
 
     /// One visit: checkbox · time · favicon square · title · domain.

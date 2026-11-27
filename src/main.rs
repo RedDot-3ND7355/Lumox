@@ -95,6 +95,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .install_default()
         .expect("Failed to install crypto provider");
 
+    // Servo logs every request the ad blocker cancels as an error; keep the
+    // console for real problems.
+    if std::env::var_os("RUST_LOG").is_none() {
+        std::env::set_var(
+            "RUST_LOG",
+            "error,script::dom::html::scripting::htmlscriptelement=off,\
+             script::scripting::script_module=off,script::dom::bindings::error=off",
+        );
+    }
+
     // lumox [--private | --guest] [--profile NAME] [address]
     let mut mode = storage::Mode::Normal;
     let mut profile = None;

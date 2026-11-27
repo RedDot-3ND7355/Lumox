@@ -560,3 +560,126 @@ pub fn neon_slider_u32(
     }
     changed
 }
+
+/// A vertical scroll area with Lumox's own scrollbar: a slim capsule filled
+/// with the rim gradient that glows brighter while you scroll, hover or drag
+/// it. The wheel is read directly (whatever layer is under the pointer within
+/// the area), so pages drawn over the web content always scroll.
+pub fn neon_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    max_height: Option<f32>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let id = ui.id().with(("lumox_neon_scroll", id_salt));
+    let ctx = ui.ctx().clone();
+    let mut offset: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let max_prev: f32 = ctx.data(|d| d.get_temp(id.with("max"))).unwrap_or(0.0);
+    let height = max_height
+        .unwrap_or(f32::INFINITY)
+        .min(ui.available_height())
+        .max(0.0);
+    let outer = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let hovered = pointer.is_some_and(|p| outer.contains(p));
+    let wheel = if hovered {
+        ctx.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    if wheel != 0.0 {
+        offset -= wheel;
+        ctx.data_mut(|d| d.insert_temp(id.with("active"), ctx.input(|i| i.time)));
+        if max_prev > 0.0 {
+            ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        }
+    }
+    offset = offset.clamp(0.0, max_prev.max(0.0));
+
+    let output = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .max_height(height)
+        .enable_scrolling(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .vertical_scroll_offset(offset)
+        .show(ui, add);
+    let view = output.inner_rect;
+    let content = output.content_size.y;
+    let max = (content - view.height()).max(0.0);
+    ctx.data_mut(|d| d.insert_temp(id.with("max"), max));
+
+    if max > 0.5 {
+        let track = Rect::from_min_max(
+            pos2(view.right() - 10.0, view.top() + 4.0),
+            pos2(view.right() - 2.0, view.bottom() - 4.0),
+        );
+        let thumb_h = (view.height() / content * track.height()).clamp(36.0, track.height());
+        let travel = (track.height() - thumb_h).max(1.0);
+        let response = ui.interact(track, id.with("bar"), Sense::click_and_drag());
+        if response.dragged() {
+            offset += response.drag_delta().y * max / travel;
+            ctx.data_mut(|d| d.insert_temp(id.with("active"), ctx.input(|i| i.time)));
+        } else if response.clicked() {
+            if let Some(p) = response.interact_pointer_pos() {
+                offset = ((p.y - track.top() - thumb_h / 2.0) / travel) * max;
+            }
+        }
+        offset = offset.clamp(0.0, max);
+        let y = track.top() + offset / max * travel;
+        let time = ctx.input(|i| i.time);
+        let last: f64 = ctx.data(|d| d.get_temp(id.with("active"))).unwrap_or(-10.0);
+        let busy = time - last < 0.9 || response.dragged();
+        let lit = ctx.animate_bool_with_time(id.with("lit"), busy || response.hovered(), 0.25);
+        let shown = ctx.animate_bool_with_time(id.with("shown"), hovered || busy, 0.35);
+        if busy {
+            ctx.request_repaint();
+        }
+        let w = 3.0 + 2.5 * lit;
+        let thumb = Rect::from_min_size(pos2(track.right() - 2.0 - w, y), vec2(w, thumb_h));
+        let painter = ui.painter().with_clip_rect(view.expand(12.0));
+        let colors = crate::ui::palette_colors();
+        let alpha = 0.35 + 0.65 * shown;
+        // Soft neon halo.
+        let halo = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: (10.0 + 14.0 * lit) as u8,
+            spread: 0,
+            color: crate::ui::with_alpha(colors[1], (40.0 + 120.0 * lit * alpha) as u8),
+        };
+        painter.add(halo.as_shape(thumb, CornerRadius::same((w / 2.0) as u8)));
+        vertical_gradient_capsule(&painter, thumb, &colors, alpha);
+    }
+    ctx.data_mut(|d| d.insert_temp(id, offset));
+    output.inner
+}
+
+/// A capsule filled top-to-bottom with `colors`, at `alpha` opacity.
+fn vertical_gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32], alpha: f32) {
+    let r = rect.width() / 2.0;
+    let fade = |c: Color32| c.gamma_multiply(alpha);
+    let at = |t: f32| -> Color32 {
+        let t = t.clamp(0.0, 1.0) * (colors.len() - 1) as f32;
+        let i = (t.floor() as usize).min(colors.len() - 2);
+        crate::ui::lerp_color(colors[i], colors[i + 1], t - i as f32)
+    };
+    let top = rect.top() + r;
+    let bottom = rect.bottom() - r;
+    painter.circle_filled(pos2(rect.center().x, top), r, fade(at(0.0)));
+    painter.circle_filled(pos2(rect.center().x, bottom), r, fade(at(1.0)));
+    let mut mesh = egui::Mesh::default();
+    const N: usize = 12;
+    for k in 0..=N {
+        let t = k as f32 / N as f32;
+        let y = top + (bottom - top) * t;
+        let c = fade(at(t));
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+        if k > 0 {
+            let b = (2 * k) as u32;
+            mesh.add_triangle(b - 2, b - 1, b);
+            mesh.add_triangle(b - 1, b, b + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}

@@ -195,15 +195,17 @@ impl SettingsPage {
                         .family(semibold())
                         .color(PAGE_TEXT),
                 );
-                egui::ScrollArea::vertical()
-                    .id_salt(("lumox_settings_scroll", self.section))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                crate::pages::neon_scroll(
+                    ui,
+                    ("lumox_settings_scroll", self.section),
+                    None,
+                    |ui| {
                         if let Some(a) = self.section_body(ui, settings) {
                             action = Some(a);
                         }
                         ui.add_space(24.0);
-                    });
+                    },
+                );
             });
 
             if self.custom_editor.is_some() {

@@ -2134,11 +2134,12 @@ fn conic_stroke(
     let breathe = 0.6 + 0.4 * (time * TAU / 3.2).sin().abs();
     let glow = glow_strength() * 0.7;
     let c = rect.center();
-    const N: usize = 160;
+    // About one segment per 5 px of rim, so wide (maximised) bars stay smooth.
+    let n = (((rect.width() + rect.height()) * 2.0 / 5.0) as usize).clamp(96, 1200);
     let edge = rect.shrink(0.75);
     let mut prev = point_on_rounded_rect(edge, radius, 0.0);
-    for k in 1..=N {
-        let p = point_on_rounded_rect(edge, radius, k as f32 / N as f32);
+    for k in 1..=n {
+        let p = point_on_rounded_rect(edge, radius, k as f32 / n as f32);
         let mid = pos2((prev.x + p.x) / 2.0, (prev.y + p.y) / 2.0);
         // CSS conic angles start at the top and go clockwise.
         let a = (mid.x - c.x).atan2(-(mid.y - c.y)) / TAU;

@@ -958,156 +958,152 @@ fn freezer_panel(
         });
     });
     let ice = Color32::from_rgb(125, 211, 252);
-    egui::ScrollArea::vertical()
-        .max_height(ui.available_height() - 30.0)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-            for (i, tab) in tabs.iter().enumerate() {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-                let t = ui.ctx().animate_bool_with_time(
-                    Id::new(("lumox_frz_t", tab.key)),
-                    tab.frozen,
-                    0.5,
+    let list_h = ui.available_height() - 30.0;
+    crate::pages::neon_scroll(ui, "lumox_frz_scroll", Some(list_h), |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+        for (i, tab) in tabs.iter().enumerate() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            let t =
+                ui.ctx()
+                    .animate_bool_with_time(Id::new(("lumox_frz_t", tab.key)), tab.frozen, 0.5);
+            let painter = ui.painter();
+            if t > 0.01 {
+                let g = egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur: 18,
+                    spread: 0,
+                    color: with_alpha(ice, (51.0 * t) as u8),
+                };
+                painter.add(g.as_shape(r, 14u8));
+            }
+            painter.rect_filled(
+                r,
+                CornerRadius::same(14),
+                crate::ui::lerp_color(Color32::from_black_alpha(51), with_alpha(ice, 20), t),
+            );
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(14),
+                Stroke::new(
+                    1.0_f32,
+                    crate::ui::lerp_color(
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        with_alpha(ice, 85),
+                        t,
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+            // Colour square (greyed when frozen).
+            let seed = tab.host.as_deref().unwrap_or(&tab.title);
+            let hash = seed
+                .bytes()
+                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+            let mut c = crate::ui::spectrum_at((hash % 1000) as f32 / 1000.0);
+            if tab.frozen {
+                c = crate::ui::lerp_color(c, Color32::from_rgb(200, 220, 235), 0.7);
+            }
+            painter.rect_filled(
+                Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), Vec2::splat(18.0)),
+                CornerRadius::same(5),
+                c,
+            );
+            let fg = if tab.frozen {
+                Color32::from_rgb(186, 230, 253)
+            } else {
+                Color32::from_rgb(244, 244, 245)
+            };
+            painter.text(
+                pos2(r.left() + 42.0, r.top() + 12.0),
+                Align2::LEFT_TOP,
+                truncate(&tab.title, 30),
+                FontId::proportional(13.5),
+                fg,
+            );
+            let state = if i == active {
+                "Active tab"
+            } else if tab.frozen {
+                "Frozen"
+            } else {
+                "Loaded"
+            };
+            painter.text(
+                pos2(r.left() + 42.0, r.top() + 31.0),
+                Align2::LEFT_TOP,
+                state,
+                FontId::monospace(11.5),
+                if tab.frozen {
+                    ice
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 153)
+                },
+            );
+            if i != active {
+                let label = if tab.frozen { "Wake" } else { "Freeze" };
+                let w = 64.0;
+                let b = Rect::from_min_size(
+                    pos2(r.right() - 12.0 - w, r.center().y - 15.0),
+                    vec2(w, 30.0),
                 );
+                let resp = ui.interact(b, Id::new(("lumox_frz_btn", tab.key)), Sense::click());
                 let painter = ui.painter();
-                if t > 0.01 {
+                if tab.frozen {
                     let g = egui::epaint::Shadow {
                         offset: [0, 0],
-                        blur: 18,
+                        blur: 12,
                         spread: 0,
-                        color: with_alpha(ice, (51.0 * t) as u8),
+                        color: with_alpha(ice, 85),
                     };
-                    painter.add(g.as_shape(r, 14u8));
+                    painter.add(g.as_shape(b, 15u8));
                 }
                 painter.rect_filled(
-                    r,
-                    CornerRadius::same(14),
-                    crate::ui::lerp_color(Color32::from_black_alpha(51), with_alpha(ice, 20), t),
+                    b,
+                    CornerRadius::same(15),
+                    if tab.frozen {
+                        with_alpha(ice, 26)
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            if resp.hovered() { 26 } else { 13 },
+                        )
+                    },
                 );
                 painter.rect_stroke(
-                    r,
-                    CornerRadius::same(14),
+                    b,
+                    CornerRadius::same(15),
                     Stroke::new(
                         1.0_f32,
-                        crate::ui::lerp_color(
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                            with_alpha(ice, 85),
-                            t,
-                        ),
+                        if tab.frozen {
+                            with_alpha(ice, 102)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+                        },
                     ),
                     StrokeKind::Inside,
                 );
-                // Colour square (greyed when frozen).
-                let seed = tab.host.as_deref().unwrap_or(&tab.title);
-                let hash = seed
-                    .bytes()
-                    .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-                let mut c = crate::ui::spectrum_at((hash % 1000) as f32 / 1000.0);
-                if tab.frozen {
-                    c = crate::ui::lerp_color(c, Color32::from_rgb(200, 220, 235), 0.7);
-                }
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), Vec2::splat(18.0)),
-                    CornerRadius::same(5),
-                    c,
-                );
-                let fg = if tab.frozen {
-                    Color32::from_rgb(186, 230, 253)
-                } else {
-                    Color32::from_rgb(244, 244, 245)
-                };
                 painter.text(
-                    pos2(r.left() + 42.0, r.top() + 12.0),
-                    Align2::LEFT_TOP,
-                    truncate(&tab.title, 30),
-                    FontId::proportional(13.5),
-                    fg,
-                );
-                let state = if i == active {
-                    "Active tab"
-                } else if tab.frozen {
-                    "Frozen"
-                } else {
-                    "Loaded"
-                };
-                painter.text(
-                    pos2(r.left() + 42.0, r.top() + 31.0),
-                    Align2::LEFT_TOP,
-                    state,
-                    FontId::monospace(11.5),
+                    b.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(12.0),
                     if tab.frozen {
-                        ice
+                        Color32::from_rgb(224, 242, 254)
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 153)
+                        Color32::from_rgb(228, 228, 231)
                     },
                 );
-                if i != active {
-                    let label = if tab.frozen { "Wake" } else { "Freeze" };
-                    let w = 64.0;
-                    let b = Rect::from_min_size(
-                        pos2(r.right() - 12.0 - w, r.center().y - 15.0),
-                        vec2(w, 30.0),
-                    );
-                    let resp = ui.interact(b, Id::new(("lumox_frz_btn", tab.key)), Sense::click());
-                    let painter = ui.painter();
-                    if tab.frozen {
-                        let g = egui::epaint::Shadow {
-                            offset: [0, 0],
-                            blur: 12,
-                            spread: 0,
-                            color: with_alpha(ice, 85),
-                        };
-                        painter.add(g.as_shape(b, 15u8));
-                    }
-                    painter.rect_filled(
-                        b,
-                        CornerRadius::same(15),
-                        if tab.frozen {
-                            with_alpha(ice, 26)
-                        } else {
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                if resp.hovered() { 26 } else { 13 },
-                            )
-                        },
-                    );
-                    painter.rect_stroke(
-                        b,
-                        CornerRadius::same(15),
-                        Stroke::new(
-                            1.0_f32,
-                            if tab.frozen {
-                                with_alpha(ice, 102)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 38)
-                            },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    painter.text(
-                        b.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(12.0),
-                        if tab.frozen {
-                            Color32::from_rgb(224, 242, 254)
-                        } else {
-                            Color32::from_rgb(228, 228, 231)
-                        },
-                    );
-                    if resp.clicked() {
-                        commands.push(if tab.frozen {
-                            Command::WakeTab(i)
-                        } else {
-                            Command::FreezeTab(i)
-                        });
-                    }
+                if resp.clicked() {
+                    commands.push(if tab.frozen {
+                        Command::WakeTab(i)
+                    } else {
+                        Command::FreezeTab(i)
+                    });
                 }
             }
-        });
+        }
+    });
 }
 
 fn shields_panel(
