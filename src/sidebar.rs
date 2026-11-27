@@ -592,7 +592,7 @@ fn shields_panel(ui: &mut egui::Ui, settings: &mut Settings, stats: &Stats) {
 
 // ── Small neon widgets ───────────────────────────────────────────────────────
 
-fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
+pub(crate) fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
@@ -611,7 +611,7 @@ fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
     });
 }
 
-fn note(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .size(12.0)
@@ -619,7 +619,7 @@ fn note(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::default()
         .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 80))
         .stroke(Stroke::new(
@@ -635,7 +635,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A glowing on/off switch with a title and a one-line description.
-fn neon_switch(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
+pub(crate) fn neon_switch(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 56.0);
@@ -672,7 +672,7 @@ fn neon_switch(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
     });
 }
 
-fn neon_check(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
+pub(crate) fn neon_check(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
     let response = ui
         .horizontal(|ui| {
             let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
@@ -714,7 +714,7 @@ fn neon_check(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &str) {
 }
 
 /// A pill button with a travelling beam around it.
-fn neon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+pub(crate) fn neon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 46.0),
         if enabled {
@@ -746,7 +746,7 @@ fn neon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response 
     response
 }
 
-fn meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
+pub(crate) fn meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(
@@ -807,7 +807,7 @@ fn glass(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
 }
 
 /// Overshooting ease for the springy "liquid" feel.
-fn back_out(t: f32) -> f32 {
+pub(crate) fn back_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let c1 = 1.70158;
     let c3 = c1 + 1.0;

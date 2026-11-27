@@ -28,6 +28,17 @@ pub struct Settings {
 
     /// Keep the sidebar open instead of auto-hiding it.
     pub sidebar_pinned: bool,
+
+    /// Rim colours: 0 Spectrum, 1 Aurora, 2 Sunset, 3 Mono.
+    pub palette: u8,
+    /// How strong the neon glow is, 0.0–1.5.
+    pub glow: f32,
+    /// 0 Fluid, 1 Reduced, 2 Off.
+    pub motion: u8,
+    /// 0 DuckDuckGo, 1 Google, 2 Bing, 3 Brave Search.
+    pub search_engine: u8,
+    /// The first-run welcome has been completed.
+    pub welcome_done: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +52,11 @@ impl Default for Settings {
             tab_limit: 8,
             low_cpu_priority: false,
             sidebar_pinned: false,
+            palette: 0,
+            glow: 1.0,
+            motion: 0,
+            search_engine: 0,
+            welcome_done: false,
         }
     }
 }

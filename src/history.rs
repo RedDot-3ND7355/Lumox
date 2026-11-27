@@ -71,13 +71,6 @@ impl History {
         self.dirty = true;
     }
 
-    pub fn remove(&mut self, index: usize) {
-        if index < self.visits.len() {
-            self.visits.remove(index);
-            self.dirty = true;
-        }
-    }
-
     /// Remove several visits at once, by their index in `visits()`.
     pub fn remove_many(&mut self, indices: &[usize]) {
         let mut sorted = indices.to_vec();
@@ -102,29 +95,6 @@ impl History {
             crate::storage::save_json(FILE, self);
             self.dirty = false;
         }
-    }
-}
-
-/// "just now", "5 min ago", "3 h ago", "2 days ago"
-pub fn ago(time: u64, now: u64) -> String {
-    let secs = now.saturating_sub(time);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => format!("{} days ago", secs / 86_400),
-    }
-}
-
-/// Group label for the history window.
-pub fn group(time: u64, now: u64) -> &'static str {
-    match now.saturating_sub(time) {
-        0..=3599 => "Last hour",
-        3600..=86_399 => "Today",
-        86_400..=172_799 => "Yesterday",
-        172_800..=604_799 => "This week",
-        _ => "Older",
     }
 }
 

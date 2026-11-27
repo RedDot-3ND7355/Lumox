@@ -61,10 +61,33 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
 </script>
 </body></html>"##;
 
+/// Search engines Lumox offers: (name, search URL, query parameter).
+pub const ENGINES: [(&str, &str, &str); 4] = [
+    ("DuckDuckGo", "https://duckduckgo.com/", "q"),
+    ("Google", "https://www.google.com/search", "q"),
+    ("Bing", "https://www.bing.com/search", "q"),
+    ("Brave Search", "https://search.brave.com/search", "q"),
+];
+static ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Pick the search engine (index into `ENGINES`), from Settings.
+pub fn set_engine(index: u8) {
+    ENGINE.store(
+        index.min(ENGINES.len() as u8 - 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn engine() -> (&'static str, &'static str, &'static str) {
+    ENGINES[ENGINE.load(std::sync::atomic::Ordering::Relaxed) as usize]
+}
+
 pub fn new_tab_url() -> Url {
+    // The page's search box uses the search engine chosen in Settings.
+    let html = NEW_TAB_HTML.replace("https://duckduckgo.com/", engine().1);
     Url::parse(&format!(
         "data:text/html;charset=utf-8,{}",
-        percent_encode(NEW_TAB_HTML)
+        percent_encode(&html)
     ))
     .expect("new-tab data URL is valid")
 }
@@ -106,7 +129,8 @@ pub fn resolve_input(input: &str) -> Url {
             return url;
         }
     }
-    let mut search = Url::parse("https://duckduckgo.com/").unwrap();
-    search.query_pairs_mut().append_pair("q", text);
+    let (_, base, param) = engine();
+    let mut search = Url::parse(base).unwrap();
+    search.query_pairs_mut().append_pair(param, text);
     search
 }

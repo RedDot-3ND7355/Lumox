@@ -12,18 +12,25 @@
 //!
 //!     cargo run --release -- https://example.com
 
+mod bookmarks;
+mod bookmarks_page;
+mod extensions_page;
 mod history;
 mod history_window;
 mod keyutils;
 mod newtab;
+mod pages;
 mod passwords;
+mod popovers;
 mod settings;
+mod settings_page;
 mod shields;
 mod sidebar;
 mod storage;
 mod system;
 mod ui;
 mod vault;
+mod welcome;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -48,8 +55,11 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
+use crate::bookmarks::Bookmarks;
 use crate::history::History;
 use crate::keyutils::keyboard_event_from_winit;
+use crate::pages::PageKind;
+use crate::popovers::SiteSummary;
 use crate::settings::{Settings, Stats};
 use crate::shields::{Blocked, Shields};
 use crate::ui::{Chrome, Command, TabInfo};
@@ -138,6 +148,7 @@ struct Lumox {
     shields: Shields,
     vault: RefCell<Vault>,
     history: RefCell<History>,
+    bookmarks: RefCell<Bookmarks>,
     /// The settings as last written to disk, to notice changes.
     saved_settings: RefCell<Settings>,
     /// Handle to ourselves, used when a tab must be (re)created from `&self` code.
@@ -342,6 +353,7 @@ impl Lumox {
             }
         }
         self.history.borrow_mut().save_if_dirty();
+        self.bookmarks.borrow_mut().save_if_dirty();
 
         // CPU limiter.
         if low_priority != self.applied_low_priority.get() {
@@ -398,6 +410,45 @@ impl Lumox {
             .len();
     }
 
+    /// Address and title of the active tab, unless it is the new-tab page.
+    fn current_page(&self) -> Option<(String, String)> {
+        let webview = self.active_webview()?;
+        let url = webview.url()?;
+        if newtab::is_new_tab(&url) || !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some((url.to_string(), tab_title(&webview)))
+    }
+
+    /// What the active site has stored, for the site-info popover.
+    fn site_summary(&self, cleared: bool) -> Option<SiteSummary> {
+        let url = self.active_webview()?.url()?;
+        let host = url.host_str()?.to_string();
+        let bare = host.trim_start_matches("www.").to_string();
+        let site = self
+            .servo
+            .site_data_manager()
+            .site_data(StorageType::all())
+            .into_iter()
+            .find(|s| {
+                let name = s.name();
+                host == name || host.ends_with(&format!(".{name}")) || name.ends_with(&bare)
+            });
+        let types = site
+            .as_ref()
+            .map(|s| s.storage_types())
+            .unwrap_or(StorageType::empty());
+        Some(SiteSummary {
+            secure: url.scheme() == "https",
+            site: site.map(|s| s.name()).or_else(|| Some(bare.clone())),
+            cookies: types.contains(StorageType::Cookies),
+            local_storage: types.contains(StorageType::Local),
+            session_storage: types.contains(StorageType::Session),
+            cleared,
+            host,
+        })
+    }
+
     /// Lay out the chrome, paint everything, then act on what the user clicked.
     fn redraw(&self) {
         self.housekeeping();
@@ -428,6 +479,11 @@ impl Lumox {
             let stats = self.stats.borrow();
             let mut vault = self.vault.borrow_mut();
             let mut history = self.history.borrow_mut();
+            let mut bookmarks = self.bookmarks.borrow_mut();
+            // Appearance and search settings take effect immediately.
+            ui::apply_theme(settings.palette, settings.glow, settings.motion);
+            newtab::set_engine(settings.search_engine);
+            let page_url = self.current_page();
             if let Some(webview) = &active {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
@@ -451,6 +507,8 @@ impl Lumox {
                 &stats,
                 &mut vault,
                 &mut history,
+                &mut bookmarks,
+                page_url.as_ref().map(|(u, _)| u.as_str()),
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -497,6 +555,44 @@ impl Lumox {
             Command::FreezeTab(index) => self.freeze(index),
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
+            Command::OpenPage(kind) => self.chrome.borrow_mut().open_page(kind),
+            Command::ToggleBookmark => {
+                if let Some((url, title)) = self.current_page() {
+                    let mut bookmarks = self.bookmarks.borrow_mut();
+                    let mut chrome = self.chrome.borrow_mut();
+                    if bookmarks.contains(&url) {
+                        // Already saved: show the editor instead of silently removing it.
+                        let saved = bookmarks
+                            .folders
+                            .iter()
+                            .flat_map(|f| f.items.iter())
+                            .find(|b| b.url == url)
+                            .map(|b| b.title.clone())
+                            .unwrap_or(title);
+                        let time = chrome.time();
+                        chrome.show_bookmark_added(url, saved, time);
+                    } else {
+                        bookmarks.toggle(&url, &title);
+                        let time = chrome.time();
+                        chrome.show_bookmark_added(url, title, time);
+                    }
+                }
+            }
+            Command::OpenSiteInfo => {
+                if let Some(summary) = self.site_summary(false) {
+                    let mut chrome = self.chrome.borrow_mut();
+                    let time = chrome.time();
+                    chrome.show_site_info(summary, time);
+                }
+            }
+            Command::ClearSite(site) => {
+                self.servo
+                    .site_data_manager()
+                    .clear_site_data(&[site.as_str()], StorageType::all());
+                if let Some(summary) = self.site_summary(true) {
+                    self.chrome.borrow_mut().update_site_info(summary);
+                }
+            }
             Command::OpenUrl(url) => self.open_tab(newtab::resolve_input(&url)),
             Command::Clean {
                 cache,
@@ -522,6 +618,10 @@ impl Lumox {
             "l" => self.chrome.borrow_mut().focus_location(),
             "r" => self.run(Command::Reload),
             "h" => self.run(Command::OpenHistory),
+            "d" => self.run(Command::ToggleBookmark),
+            "o" if self.modifiers.get().shift_key() => {
+                self.run(Command::OpenPage(PageKind::Bookmarks))
+            }
             _ => return false,
         }
         self.window.request_redraw();
@@ -858,6 +958,7 @@ impl ApplicationHandler<WakerEvent> for App {
             settings: RefCell::new(settings.clone()),
             saved_settings: RefCell::new(settings),
             history: RefCell::new(History::load()),
+            bookmarks: RefCell::new(Bookmarks::load()),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
             vault: RefCell::new(Vault::load()),

@@ -7,6 +7,7 @@
 
 use std::f32::consts::TAU;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use egui::text::{CCursor, CCursorRange};
@@ -19,12 +20,19 @@ use egui_glow::{CallbackFn, EguiGlow};
 use egui_winit::EventResponse;
 use euclid::{Point2D, Rect as ERect, Size2D};
 
+use crate::bookmarks::Bookmarks;
+use crate::bookmarks_page::BookmarksPage;
+use crate::extensions_page::{ExtensionsAction, ExtensionsPage};
 use crate::history::History;
 use crate::history_window::HistoryWindow;
+use crate::pages::PageKind;
 use crate::passwords::PasswordManager;
+use crate::popovers::{Popover, Popovers, SiteSummary};
 use crate::settings::{Settings, Stats};
+use crate::settings_page::{SettingsAction, SettingsPage};
 use crate::sidebar::{Panel as SidePanel, Sidebar};
 use crate::vault::Vault;
+use crate::welcome::Welcome;
 use servo::{LoadStatus, OffscreenRenderingContext, RenderingContext, WebView};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -63,6 +71,14 @@ pub enum Command {
     OpenHistory,
     /// Open this address in a new tab.
     OpenUrl(String),
+    /// Show one of the full pages (Bookmarks, Extensions, Settings).
+    OpenPage(PageKind),
+    /// Star: bookmark the current page, or remove it.
+    ToggleBookmark,
+    /// Padlock: show what the site has stored.
+    OpenSiteInfo,
+    /// Clear cookies and storage for this site (Servo's site name).
+    ClearSite(String),
     /// Cleaner: clear the chosen kinds of browsing data.
     Clean {
         cache: bool,
@@ -91,6 +107,18 @@ pub struct Chrome {
     sidebar: Sidebar,
     passwords: PasswordManager,
     history_window: HistoryWindow,
+    /// Bookmarks, Extensions or Settings, when one is showing over the page.
+    page: Option<PageKind>,
+    bookmarks_page: BookmarksPage,
+    extensions_page: ExtensionsPage,
+    settings_page: SettingsPage,
+    welcome: Welcome,
+    /// The welcome is showing (first run, or reopened from Settings).
+    welcome_open: bool,
+    popovers: Popovers,
+    /// Where popovers hang from: under the padlock and under the star.
+    lock_anchor: Pos2,
+    star_anchor: Pos2,
     /// Where the web page is drawn, in logical pixels.
     content_rect: Rect,
 }
@@ -137,6 +165,15 @@ impl Chrome {
             sidebar: Sidebar::default(),
             passwords: PasswordManager::default(),
             history_window: HistoryWindow::default(),
+            page: None,
+            bookmarks_page: BookmarksPage::default(),
+            extensions_page: ExtensionsPage::default(),
+            settings_page: SettingsPage::default(),
+            welcome: Welcome::default(),
+            welcome_open: false,
+            popovers: Popovers::default(),
+            lock_anchor: Pos2::ZERO,
+            star_anchor: Pos2::ZERO,
             content_rect: Rect::NOTHING,
         }
     }
@@ -165,6 +202,9 @@ impl Chrome {
     pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
         let p = pos2(x, y);
         self.passwords.is_open()
+            || self.welcome_open
+            || self.page.is_some()
+            || self.popovers.rect().is_some_and(|r| r.contains(p))
             || self.history_window.is_open()
             || !self.content_rect.contains(p)
             || self.sidebar.covers(p)
@@ -172,12 +212,56 @@ impl Chrome {
 
     pub fn open_passwords(&mut self) {
         self.history_window.close();
+        self.page = None;
         self.passwords.open();
     }
 
     pub fn open_history(&mut self) {
+        self.open_page(PageKind::History);
+    }
+
+    /// Show one full page; only one is open at a time.
+    pub fn open_page(&mut self, kind: PageKind) {
         self.passwords.close();
-        self.history_window.open();
+        self.popovers.close();
+        if kind == PageKind::History {
+            self.page = None;
+            self.history_window.open();
+            return;
+        }
+        self.history_window.close();
+        if kind == PageKind::Bookmarks && self.page != Some(kind) {
+            self.bookmarks_page.on_open();
+        }
+        self.page = Some(kind);
+    }
+
+    pub fn close_pages(&mut self) {
+        self.page = None;
+        self.history_window.close();
+    }
+
+    pub fn show_site_info(&mut self, summary: SiteSummary, time: f64) {
+        let anchor = pos2(self.lock_anchor.x - 18.0, self.lock_anchor.y);
+        self.popovers.open(Popover::SiteInfo(summary), anchor, time);
+    }
+
+    pub fn update_site_info(&mut self, summary: SiteSummary) {
+        self.popovers.update_site(summary);
+    }
+
+    pub fn show_bookmark_added(&mut self, url: String, title: String, time: f64) {
+        let anchor = pos2(self.star_anchor.x - 320.0, self.star_anchor.y);
+        self.popovers
+            .open(Popover::Bookmark { url, title }, anchor, time);
+    }
+
+    pub fn close_popover(&mut self) {
+        self.popovers.close();
+    }
+
+    pub fn time(&self) -> f64 {
+        self.egui.egui_ctx.input(|i| i.time)
     }
 
     /// Top-left corner of the web page, in logical px.
@@ -214,6 +298,8 @@ impl Chrome {
         stats: &Stats,
         vault: &mut Vault,
         history: &mut History,
+        bookmarks: &mut Bookmarks,
+        page_url: Option<&str>,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -231,8 +317,21 @@ impl Chrome {
             content_rect: content_rect_out,
             passwords,
             history_window,
+            page,
+            bookmarks_page,
+            extensions_page,
+            settings_page,
+            welcome,
+            welcome_open,
+            popovers,
+            lock_anchor,
+            star_anchor,
             ..
         } = self;
+        if !settings.welcome_done {
+            *welcome_open = true;
+        }
+        let bookmarked = page_url.map(|u| bookmarks.contains(u));
 
         egui.run(window, |ctx| {
             // ── Tab strip ────────────────────────────────────────────────────
@@ -296,14 +395,24 @@ impl Chrome {
 
                         let loading =
                             matches!(load_status, LoadStatus::Started | LoadStatus::HeadParsed);
-                        if let Some(cmd) = address_bar(
+                        let out = address_bar(
                             ui,
                             location,
                             location_dirty,
                             focus_location_next_frame,
                             loading,
-                        ) {
+                            bookmarked,
+                        );
+                        if let Some(cmd) = out.command {
                             commands.push(cmd);
+                        }
+                        *lock_anchor = out.lock_anchor;
+                        *star_anchor = out.star_anchor;
+                        if out.lock_clicked {
+                            commands.push(Command::OpenSiteInfo);
+                        }
+                        if out.star_clicked {
+                            commands.push(Command::ToggleBookmark);
                         }
                         ui.add_space(6.0);
                         if icon_button(ui, Icon::Shield, "Shields").clicked() {
@@ -322,6 +431,14 @@ impl Chrome {
                             }
                             if ui.button("History                Ctrl+H").clicked() {
                                 commands.push(Command::OpenHistory);
+                                ui.close();
+                            }
+                            if ui.button("Bookmarks    Ctrl+Shift+O").clicked() {
+                                commands.push(Command::OpenPage(PageKind::Bookmarks));
+                                ui.close();
+                            }
+                            if ui.button("Extensions").clicked() {
+                                commands.push(Command::OpenPage(PageKind::Extensions));
                                 ui.close();
                             }
                             if ui.button("Cleaner").clicked() {
@@ -344,6 +461,11 @@ impl Chrome {
                             };
                             if ui.button(pin_label).clicked() {
                                 settings.sidebar_pinned = !settings.sidebar_pinned;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Settings").clicked() {
+                                commands.push(Command::OpenPage(PageKind::Settings));
                                 ui.close();
                             }
                         });
@@ -373,9 +495,62 @@ impl Chrome {
             passwords.show(ctx, screen, vault);
             // History is a page over the web content (the toolbar and sidebar stay usable).
             let history_out = history_window.show(ctx, content_rect, history, &mut commands);
-            // Keep the sidebar (rail + panel) above the History page.
+            // Bookmarks / Extensions / Settings pages.
+            let mut side_action = None;
+            let showing = *page;
+            match showing {
+                Some(PageKind::Bookmarks) => {
+                    if bookmarks_page.show(ctx, content_rect, bookmarks, &mut commands) {
+                        *page = None;
+                    }
+                }
+                Some(PageKind::Extensions) => {
+                    let (close, action) = extensions_page.show(ctx, content_rect, settings);
+                    if close {
+                        *page = None;
+                    }
+                    if let Some(ExtensionsAction::OpenPanel(p)) = action {
+                        side_action = Some(p);
+                    }
+                }
+                Some(PageKind::Settings) => {
+                    let (close, action) = settings_page.show(ctx, content_rect, settings);
+                    if close {
+                        *page = None;
+                    }
+                    match action {
+                        Some(SettingsAction::OpenPanel(p)) => side_action = Some(p),
+                        Some(SettingsAction::ShowWelcome) => {
+                            welcome.restart();
+                            *welcome_open = true;
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+            if let Some(p) = side_action {
+                sidebar.open_panel(p);
+            }
+            // Keep the sidebar (rail + panel) above the pages.
             for layer in ["lumox_rail", "lumox_panel_area"] {
                 ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
+            }
+            // Popovers hang over everything except the welcome.
+            popovers.show(ctx, bookmarks, &mut commands);
+            ctx.move_to_top(LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("lumox_popover"),
+            ));
+            if *welcome_open {
+                let full = Rect::from_min_max(pos2(0.0, 0.0), below_toolbar.max);
+                if welcome.show(ctx, full, settings, bookmarks) {
+                    *welcome_open = false;
+                }
+                ctx.move_to_top(LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("lumox_welcome"),
+                ));
             }
             if history_out.open_cleaner {
                 history_window.close();
@@ -393,6 +568,8 @@ impl Chrome {
                 )
             }) {
                 history_window.close();
+                *page = None;
+                popovers.close();
             }
             let scale = ctx.pixels_per_point();
             if let Some(webview) = active_webview {
@@ -705,10 +882,24 @@ fn address_bar(
     location_dirty: &mut bool,
     focus_next_frame: &mut bool,
     loading: bool,
-) -> Option<Command> {
+    bookmarked: Option<bool>,
+) -> AddressOut {
     let height = 42.0;
     let width = ui.available_width() - 96.0; // leave room for the shield and ••• menu
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let lock_rect =
+        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(26.0));
+    let star_rect = Rect::from_center_size(
+        pos2(rect.right() - 24.0, rect.center().y),
+        Vec2::splat(28.0),
+    );
+    let mut out = AddressOut {
+        command: None,
+        lock_clicked: false,
+        star_clicked: false,
+        lock_anchor: pos2(lock_rect.left(), rect.bottom() + 10.0),
+        star_anchor: pos2(star_rect.right(), rect.bottom() + 10.0),
+    };
     let painter = ui.painter_at(rect.expand(16.0));
     let radius = height / 2.0;
     let time = ui.input(|i| i.time) as f32;
@@ -738,7 +929,83 @@ fn address_bar(
         if loading { 3.0 } else { 1.0 },
     );
 
-    // Padlock: green on https pages.
+    // Padlock: green on https pages, clickable for site info.
+    let on_site =
+        (location.starts_with("https://") || location.starts_with("http://")) && !*location_dirty;
+    if on_site {
+        let r = ui
+            .interact(lock_rect, Id::new("lumox_lock"), Sense::click())
+            .on_hover_text("View site information");
+        if r.hovered() {
+            painter.rect_filled(
+                lock_rect,
+                CornerRadius::same(13),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+        }
+        out.lock_clicked = r.clicked();
+    }
+    if !location.starts_with("https://") && on_site {
+        // Plain http: an amber open padlock.
+        let amber = Color32::from_rgb(245, 158, 11);
+        let lc = pos2(rect.left() + 22.0, rect.center().y);
+        let body = Rect::from_center_size(pos2(lc.x, lc.y + 2.5), vec2(11.0, 8.0));
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(2),
+            Stroke::new(1.7_f32, amber),
+            StrokeKind::Middle,
+        );
+        let arc: Vec<Pos2> = (0..=12)
+            .map(|i| {
+                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 12.0;
+                pos2(lc.x + 3.5 * a.cos(), lc.y - 4.0 + 4.0 * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(arc, Stroke::new(1.7_f32, amber)));
+    }
+    // Star: bookmark this page.
+    if let Some(saved) = bookmarked {
+        let r = ui
+            .interact(star_rect, Id::new("lumox_star"), Sense::click())
+            .on_hover_text(if saved {
+                "Edit bookmark (Ctrl+D)"
+            } else {
+                "Bookmark this page (Ctrl+D)"
+            });
+        let gold = Color32::from_rgb(251, 191, 36);
+        if r.hovered() {
+            painter.rect_filled(
+                star_rect,
+                CornerRadius::same(14),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+        }
+        let outline = if saved {
+            gold
+        } else if r.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(161, 161, 170)
+        };
+        if saved {
+            let g = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 14,
+                spread: 0,
+                color: with_alpha(gold, 90),
+            };
+            painter.add(g.as_shape(star_rect.shrink(8.0), 6u8));
+        }
+        star(
+            &painter,
+            star_rect.center(),
+            8.0,
+            saved.then_some(gold),
+            outline,
+        );
+        out.star_clicked = r.clicked();
+    }
     if location.starts_with("https://") && !*location_dirty {
         let green = Color32::from_rgb(52, 211, 153);
         let lc = pos2(rect.left() + 22.0, rect.center().y);
@@ -760,6 +1027,9 @@ fn address_bar(
 
     let mut inner = rect.shrink2(vec2(18.0, 8.0));
     inner.min.x += 20.0;
+    if bookmarked.is_some() {
+        inner.max.x -= 26.0;
+    }
     let mut command = None;
     ui.scope(|ui| {
         // Borderless, transparent text field: the capsule above is the visible frame.
@@ -804,17 +1074,114 @@ fn address_bar(
             command = Some(Command::Go(location.clone()));
         }
     });
-    command
+    out.command = command;
+    out
+}
+
+struct AddressOut {
+    command: Option<Command>,
+    lock_clicked: bool,
+    star_clicked: bool,
+    lock_anchor: Pos2,
+    star_anchor: Pos2,
+}
+
+/// A five-pointed star, filled when `fill` is set.
+pub(crate) fn star(
+    painter: &egui::Painter,
+    c: Pos2,
+    r: f32,
+    fill: Option<Color32>,
+    outline: Color32,
+) {
+    let points: Vec<Pos2> = (0..10)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            pos2(c.x + rr * a.cos(), c.y + rr * a.sin())
+        })
+        .collect();
+    if let Some(fill) = fill {
+        // Fill as triangles from the centre (the star isn't convex).
+        for i in 0..10 {
+            painter.add(egui::Shape::convex_polygon(
+                vec![c, points[i], points[(i + 1) % 10]],
+                fill,
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.add(egui::Shape::closed_line(
+        points,
+        Stroke::new(1.6_f32, outline),
+    ));
 }
 
 // ── Neon effects ─────────────────────────────────────────────────────────────
 
 /// Pick a colour along the cyan → violet → pink spectrum (t wraps every 1.0).
+// ── Theme (rim colours, glow strength, motion), set from Settings ─────────────
+
+pub(crate) const PALETTES: [(&str, [Color32; 4]); 4] = [
+    ("Spectrum", SPECTRUM),
+    (
+        "Aurora",
+        [
+            Color32::from_rgb(16, 185, 129),
+            Color32::from_rgb(34, 211, 238),
+            Color32::from_rgb(99, 102, 241),
+            Color32::from_rgb(16, 185, 129),
+        ],
+    ),
+    (
+        "Sunset",
+        [
+            Color32::from_rgb(244, 63, 94),
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(236, 72, 153),
+            Color32::from_rgb(244, 63, 94),
+        ],
+    ),
+    (
+        "Mono",
+        [
+            Color32::from_rgb(255, 255, 255),
+            Color32::from_rgb(113, 113, 122),
+            Color32::from_rgb(228, 228, 231),
+            Color32::from_rgb(255, 255, 255),
+        ],
+    ),
+];
+static PALETTE: AtomicU8 = AtomicU8::new(0);
+static GLOW_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+static MOTION: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn apply_theme(palette: u8, glow: f32, motion: u8) {
+    PALETTE.store(palette.min(PALETTES.len() as u8 - 1), Ordering::Relaxed);
+    GLOW_BITS.store(glow.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    MOTION.store(motion.min(2), Ordering::Relaxed);
+}
+
+/// Glow strength multiplier from Settings › Appearance.
+pub(crate) fn glow_strength() -> f32 {
+    f32::from_bits(GLOW_BITS.load(Ordering::Relaxed))
+}
+
+/// Animation speed multiplier: Fluid 1, Reduced 0.35, Off 0.
+pub(crate) fn motion_scale() -> f32 {
+    match MOTION.load(Ordering::Relaxed) {
+        0 => 1.0,
+        1 => 0.35,
+        _ => 0.0,
+    }
+}
+
 pub(crate) fn spectrum_at(t: f32) -> Color32 {
-    let t = t.rem_euclid(1.0) * (SPECTRUM.len() - 1) as f32;
+    let colors = PALETTES[PALETTE.load(Ordering::Relaxed) as usize].1;
+    let t = t.rem_euclid(1.0) * (colors.len() - 1) as f32;
     let i = t.floor() as usize;
     let f = t - i as f32;
-    lerp_color(SPECTRUM[i], SPECTRUM[(i + 1).min(SPECTRUM.len() - 1)], f)
+    lerp_color(colors[i], colors[(i + 1).min(colors.len() - 1)], f)
 }
 
 pub(crate) fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
@@ -828,6 +1195,11 @@ pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 
 /// A soft, breathing halo of spectrum light around a rounded rect.
 pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: f32) {
+    let time = time * motion_scale();
+    let strength = glow_strength();
+    if strength <= 0.01 {
+        return;
+    }
     // Real soft shadows (blurred), tinted with the spectrum: a wide haze and a tighter halo.
     let breathe = 0.7 + 0.3 * (time * TAU / 3.2).sin();
     let color = spectrum_at(time * 0.08);
@@ -837,7 +1209,7 @@ pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: 
             offset: [0, 0],
             blur,
             spread,
-            color: with_alpha(color, (alpha * breathe) as u8),
+            color: with_alpha(color, (alpha * breathe * strength).min(255.0) as u8),
         };
         painter.add(shadow.as_shape(rect, corner));
     }
@@ -846,6 +1218,7 @@ pub(crate) fn draw_glow(painter: &egui::Painter, rect: Rect, radius: f32, time: 
 /// A streak of spectrum light travelling around the edge of a rounded rect,
 /// like a conic-gradient border: bright at the head, fading to nothing at the tail.
 pub(crate) fn draw_beam(painter: &egui::Painter, rect: Rect, radius: f32, time: f32, speed: f32) {
+    let time = time * motion_scale();
     // Faint resting rim.
     painter.rect_stroke(
         rect,
