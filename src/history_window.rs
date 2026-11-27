@@ -15,8 +15,6 @@ use crate::ui::{
     draw_beam, draw_glow, semibold, spectrum_at, truncate, with_alpha, Command, TEXT, TEXT_DIM,
 };
 
-const VIOLET: Color32 = Color32::from_rgb(139, 92, 246);
-const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 const PINK: Color32 = Color32::from_rgb(236, 72, 153);
 const CARD: Color32 = Color32::from_rgb(8, 8, 11);
 const FAINT: Color32 = Color32::from_rgb(113, 113, 122);
@@ -521,51 +519,7 @@ impl HistoryWindow {
             Id::new(("lumox_history_cb", i)),
             Sense::click(),
         );
-        let t = ui.ctx().animate_bool_with_time(cb_r.id, selected, 0.2);
-        if t > 0.01 {
-            let glow = egui::epaint::Shadow {
-                offset: [0, 0],
-                blur: 12,
-                spread: 0,
-                color: with_alpha(VIOLET, (150.0 * t) as u8),
-            };
-            painter.add(glow.as_shape(cb, 6u8));
-            painter.rect_filled(
-                cb,
-                CornerRadius::same(6),
-                with_alpha(VIOLET, (255.0 * t) as u8),
-            );
-            painter.rect_filled(
-                Rect::from_min_max(pos2(cb.center().x, cb.top()), cb.max),
-                CornerRadius {
-                    nw: 0,
-                    sw: 0,
-                    ne: 6,
-                    se: 6,
-                },
-                with_alpha(CYAN, (200.0 * t) as u8),
-            );
-            let c = cb.center();
-            painter.line(
-                vec![
-                    pos2(c.x - 5.0, c.y),
-                    pos2(c.x - 1.5, c.y + 4.0),
-                    pos2(c.x + 5.0, c.y - 4.0),
-                ],
-                Stroke::new(2.4_f32, with_alpha(Color32::WHITE, (255.0 * t) as u8)),
-            );
-        }
-        if t < 0.99 {
-            painter.rect_stroke(
-                cb,
-                CornerRadius::same(6),
-                Stroke::new(
-                    1.5_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (64.0 * (1.0 - t)) as u8),
-                ),
-                StrokeKind::Inside,
-            );
-        }
+        crate::ui::draw_checkbox(ui.ctx(), &painter, cb, cb_r.id, selected);
 
         // Time, favicon square, title, domain.
         let lt = local_time(visit.time);

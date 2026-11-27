@@ -337,6 +337,7 @@ impl Chrome {
         history: &mut History,
         bookmarks: &mut Bookmarks,
         page_url: Option<&str>,
+        page_cursor: egui::CursorIcon,
     ) -> Vec<Command> {
         self.rendering_context
             .make_current()
@@ -675,6 +676,19 @@ impl Chrome {
                 });
             }
 
+            // Over the web page (not over any of Lumox's own UI), show the
+            // cursor the page asked for: hand on links, I-beam on text, etc.
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                let over_ui = ctx
+                    .layer_id_at(pos)
+                    .is_some_and(|l| l.order != egui::Order::Background)
+                    || app_menu.rect().is_some_and(|r| r.contains(pos))
+                    || popovers.rect().is_some_and(|r| r.contains(pos));
+                if content_rect.contains(pos) && !over_ui && page.is_none() && !*welcome_open {
+                    ctx.set_cursor_icon(page_cursor);
+                }
+            }
+
             // Keep the beams moving.
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         });
@@ -751,6 +765,8 @@ pub(crate) fn semibold() -> egui::FontFamily {
 
 fn lumox_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
+    // Everything clickable in the chrome shows the hand cursor.
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.panel_fill = BG;
     v.window_fill = SURFACE;
     v.extreme_bg_color = SURFACE;
@@ -1635,4 +1651,136 @@ pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Co
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A rounded rect filled with a CSS-style `linear-gradient(<angle>deg, …)`.
+pub(crate) fn gradient_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    angle_deg: f32,
+    colors: &[Color32],
+) {
+    let a = angle_deg.to_radians();
+    // CSS: 0deg points up, 90deg right (y grows downwards here).
+    let dir = vec2(a.sin(), -a.cos());
+    let len = (rect.width() * a.sin()).abs() + (rect.height() * a.cos()).abs();
+    let c = rect.center();
+    let color = |p: Pos2| gradient_at(colors, ((p - c).dot(dir) / len.max(0.001)) + 0.5);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(c, color(c));
+    const N: usize = 64;
+    for k in 0..=N {
+        let p = point_on_rounded_rect(rect, radius, k as f32 / N as f32);
+        mesh.colored_vertex(p, color(p));
+        if k > 0 {
+            mesh.add_triangle(0, k as u32, k as u32 + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The mockups' `.cb` checkbox (20 px, radius 6). Ticked: a 135° violet→cyan
+/// gradient, `0 0 12px #8b5cf699` glow and a white tick, with a springy pop.
+/// Unticked: a faint white outline.
+pub(crate) fn draw_checkbox(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    id: Id,
+    on: bool,
+) {
+    let violet = Color32::from_rgb(139, 92, 246);
+    let cyan = Color32::from_rgb(34, 211, 238);
+    let t = ctx.animate_bool_with_time(id.with("cb"), on, 0.35);
+    let pop = if on {
+        1.0 + 0.12 * (t * std::f32::consts::PI).sin()
+    } else {
+        1.0
+    };
+    let cb = Rect::from_center_size(rect.center(), rect.size() * pop);
+    if t > 0.01 {
+        let glow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(
+                139,
+                92,
+                246,
+                (153.0 * t * glow_strength().min(1.0)) as u8,
+            ),
+        };
+        painter.add(glow.as_shape(cb, 6u8));
+        let a = (255.0 * t) as u8;
+        gradient_rect(
+            painter,
+            cb,
+            6.0,
+            135.0,
+            &[with_alpha(violet, a), with_alpha(cyan, a)],
+        );
+        // <path d="M5 12l5 5 9-10"/> in a 12 px box, stroke 3.5 → about 1.8 px.
+        let c = cb.center();
+        let k = 0.5 * pop;
+        let q = |x: f32, y: f32| pos2(c.x + (x - 12.0) * k, c.y + (y - 12.0) * k);
+        painter.line(
+            vec![q(5.0, 12.0), q(10.0, 17.0), q(19.0, 7.0)],
+            Stroke::new(1.9_f32, with_alpha(Color32::WHITE, a)),
+        );
+    }
+    if t < 0.99 {
+        painter.rect_stroke(
+            cb,
+            CornerRadius::same(6),
+            Stroke::new(
+                1.5_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (64.0 * (1.0 - t)) as u8),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// Servo's cursor for the page, as egui's cursor icon.
+pub(crate) fn page_cursor(cursor: servo::Cursor) -> egui::CursorIcon {
+    use egui::CursorIcon as E;
+    use servo::Cursor as C;
+    match cursor {
+        C::None => E::None,
+        C::Default => E::Default,
+        C::Pointer => E::PointingHand,
+        C::ContextMenu => E::ContextMenu,
+        C::Help => E::Help,
+        C::Progress => E::Progress,
+        C::Wait => E::Wait,
+        C::Cell => E::Cell,
+        C::Crosshair => E::Crosshair,
+        C::Text => E::Text,
+        C::VerticalText => E::VerticalText,
+        C::Alias => E::Alias,
+        C::Copy => E::Copy,
+        C::Move => E::Move,
+        C::NoDrop => E::NoDrop,
+        C::NotAllowed => E::NotAllowed,
+        C::Grab => E::Grab,
+        C::Grabbing => E::Grabbing,
+        C::EResize => E::ResizeEast,
+        C::NResize => E::ResizeNorth,
+        C::NeResize => E::ResizeNorthEast,
+        C::NwResize => E::ResizeNorthWest,
+        C::SResize => E::ResizeSouth,
+        C::SeResize => E::ResizeSouthEast,
+        C::SwResize => E::ResizeSouthWest,
+        C::WResize => E::ResizeWest,
+        C::EwResize => E::ResizeHorizontal,
+        C::NsResize => E::ResizeVertical,
+        C::NeswResize => E::ResizeNeSw,
+        C::NwseResize => E::ResizeNwSe,
+        C::ColResize => E::ResizeColumn,
+        C::RowResize => E::ResizeRow,
+        C::AllScroll => E::AllScroll,
+        C::ZoomIn => E::ZoomIn,
+        C::ZoomOut => E::ZoomOut,
+    }
 }

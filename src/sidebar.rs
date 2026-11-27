@@ -676,31 +676,7 @@ pub(crate) fn neon_check(ui: &mut egui::Ui, on: &mut bool, title: &str, sub: &st
     let response = ui
         .horizontal(|ui| {
             let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-            let painter = ui.painter();
-            if *on {
-                painter.rect_filled(
-                    rect.expand(3.0),
-                    CornerRadius::same(8),
-                    with_alpha(Color32::from_rgb(139, 92, 246), 50),
-                );
-                painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(124, 92, 246));
-                let c = rect.center();
-                painter.line(
-                    vec![
-                        pos2(c.x - 5.0, c.y),
-                        pos2(c.x - 1.5, c.y + 4.0),
-                        pos2(c.x + 5.0, c.y - 4.0),
-                    ],
-                    Stroke::new(2.4_f32, Color32::WHITE),
-                );
-            } else {
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-                    StrokeKind::Inside,
-                );
-            }
+            crate::ui::draw_checkbox(ui.ctx(), ui.painter(), rect, response.id, *on);
             ui.vertical(|ui| {
                 ui.label(RichText::new(title).size(14.0).color(TEXT));
                 ui.label(RichText::new(sub).size(12.0).color(TEXT_DIM));

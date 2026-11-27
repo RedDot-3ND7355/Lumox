@@ -530,6 +530,10 @@ impl Lumox {
                 &mut history,
                 &mut bookmarks,
                 page_url.as_ref().map(|(u, _)| u.as_str()),
+                active
+                    .as_ref()
+                    .map(|w| ui::page_cursor(w.cursor()))
+                    .unwrap_or(egui::CursorIcon::Default),
             );
             chrome.paint(&self.window);
             if chrome.wants_repaint() {
@@ -879,6 +883,10 @@ impl WebViewDelegate for Lumox {
         self.window.request_redraw();
     }
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+        self.window.request_redraw();
+    }
+    fn notify_cursor_changed(&self, _webview: WebView, _cursor: servo::Cursor) {
+        // The chrome applies the page's cursor on the next frame.
         self.window.request_redraw();
     }
     fn notify_favicon_changed(&self, webview: WebView) {
