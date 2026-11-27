@@ -562,9 +562,11 @@ impl Chrome {
                         } else if drag.drag_started() {
                             let _ = window.drag_window();
                         }
-                        // Private / Guest: a badge in those windows, a button in normal ones.
-                        mode_pill(ui, &mut commands);
-                        ui.add_space(6.0);
+                        // Private / Guest: a badge, only in those windows.
+                        if crate::storage::mode() != crate::storage::Mode::Normal {
+                            mode_pill(ui, &mut commands);
+                            ui.add_space(6.0);
+                        }
                         // Window buttons, drawn like the mockup's .ib buttons.
                         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                         if icon_button(ui, Icon::Minimize, "Minimize").clicked() {
@@ -1625,7 +1627,13 @@ fn mode_pill(ui: &mut egui::Ui, commands: &mut Vec<Command>) {
             Color32::from_rgb(233, 213, 255),
         ),
     };
-    let (r, response) = ui.allocate_exact_size(vec2(110.0, 32.0), Sense::click());
+    // Sized to its label: 34 px for the icon, then the text, then 14 px.
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::new(12.5, semibold()), fg)
+        .size()
+        .x;
+    let (r, response) = ui.allocate_exact_size(vec2(34.0 + text_w + 14.0, 30.0), Sense::click());
     let normal = mode == crate::storage::Mode::Normal;
     let response = response.on_hover_text(if normal {
         "Open a private window (Ctrl+Shift+N)"
@@ -1647,7 +1655,7 @@ fn mode_pill(ui: &mut egui::Ui, commands: &mut Vec<Command>) {
     }
     painter.rect_filled(
         r,
-        CornerRadius::same(16),
+        CornerRadius::same(15),
         with_alpha(accent, (31.0 * hover.max(0.4)) as u8),
     );
     painter.rect_stroke(
@@ -1695,7 +1703,7 @@ fn mode_pill(ui: &mut egui::Ui, commands: &mut Vec<Command>) {
         pos2(r.left() + 34.0, r.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.5),
+        FontId::new(12.5, semibold()),
         fg,
     );
     if normal && response.clicked() {
