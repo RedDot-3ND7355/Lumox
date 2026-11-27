@@ -274,7 +274,7 @@ impl HistoryWindow {
     }
 
     /// Glass bar with "N items selected · Cancel · Delete", shown while rows are ticked.
-    fn action_bar(&mut self, ui: &mut egui::Ui, history: &mut History, time: f32) {
+    fn action_bar(&mut self, ui: &mut egui::Ui, history: &mut History, _time: f32) {
         let show = ui.ctx().animate_bool_with_time(
             Id::new("lumox_history_bar"),
             !self.selected.is_empty(),
@@ -369,26 +369,22 @@ impl HistoryWindow {
         );
 
         let delete_r = ui.interact(delete, Id::new("lumox_history_delete"), Sense::click());
-        let pulse = 0.8 + 0.2 * (time * 3.0).sin();
+        // Mockup: linear-gradient(90deg, #ec4899, #8b5cf6), no border,
+        // box-shadow 0 0 18px #ec489966; a touch brighter on hover.
+        let hover =
+            ui.ctx()
+                .animate_bool_with_time(delete_r.id.with("hover"), delete_r.hovered(), 0.25);
         let delete_glow = egui::epaint::Shadow {
             offset: [0, 0],
-            blur: 22,
+            blur: 18,
             spread: 0,
-            color: with_alpha(PINK, (110.0 * pulse) as u8),
+            color: with_alpha(
+                PINK,
+                ((102.0 + 60.0 * hover) * crate::ui::glow_strength().min(1.0)) as u8,
+            ),
         };
         painter.add(delete_glow.as_shape(delete, 18u8));
-        // Two halves fake the pink→violet gradient of the mockup button.
-        painter.rect_filled(delete, CornerRadius::same(18), PINK);
-        painter.rect_filled(
-            Rect::from_min_max(pos2(delete.center().x, delete.top()), delete.max),
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 18,
-                se: 18,
-            },
-            Color32::from_rgb(168, 85, 247),
-        );
+        crate::ui::gradient_capsule(&painter, delete, &[PINK, Color32::from_rgb(139, 92, 246)]);
         painter.text(
             delete.center(),
             Align2::CENTER_CENTER,
