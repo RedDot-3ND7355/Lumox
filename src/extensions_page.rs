@@ -326,39 +326,46 @@ fn builtin_card(
 
 /// The violet neon switch from the mockups, drawn at `rect` (44×26).
 pub fn toggle(ui: &mut egui::Ui, rect: Rect, id: &str, on: bool) -> egui::Response {
+    // The mockups' .tg: 44×26 track, violet→cyan gradient and a violet glow when
+    // on, faint white when off; a 20 px glowing white dot that springs 18 px.
+    let rect = Rect::from_center_size(rect.center(), vec2(44.0, 26.0));
     let response = ui.interact(rect, Id::new(id), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(Id::new((id, "t")), on, 0.3);
+    let t = ui.ctx().animate_bool_with_time(Id::new((id, "t")), on, 0.4);
+    let slide = ui
+        .ctx()
+        .animate_bool_with_time(Id::new((id, "x")), on, 0.55);
     let painter = ui.painter();
     if t > 0.01 {
         let glow = egui::epaint::Shadow {
             offset: [0, 0],
             blur: 16,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(139, 92, 246, (130.0 * t) as u8),
+            color: Color32::from_rgba_unmultiplied(
+                139,
+                92,
+                246,
+                (136.0 * t * crate::ui::glow_strength().min(1.0)) as u8,
+            ),
         };
         painter.add(glow.as_shape(rect, 13u8));
     }
-    let off = Color32::from_rgba_unmultiplied(255, 255, 255, 40);
-    let violet = Color32::from_rgb(124, 92, 246);
     painter.rect_filled(
         rect,
         CornerRadius::same(13),
-        crate::ui::lerp_color(off, violet, t),
+        Color32::from_rgba_unmultiplied(255, 255, 255, (38.0 * (1.0 - t)) as u8),
     );
-    // Right half tinted cyan when on, like the mockup's violet→cyan track.
     if t > 0.01 {
-        painter.rect_filled(
-            Rect::from_min_max(pos2(rect.center().x, rect.top()), rect.max),
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 13,
-                se: 13,
-            },
-            with_alpha(Color32::from_rgb(34, 211, 238), (150.0 * t) as u8),
+        let a = (255.0 * t) as u8;
+        crate::ui::gradient_capsule(
+            painter,
+            rect,
+            &[
+                with_alpha(Color32::from_rgb(139, 92, 246), a),
+                with_alpha(Color32::from_rgb(34, 211, 238), a),
+            ],
         );
     }
-    let x = rect.left() + 13.0 + crate::sidebar::back_out(t) * 18.0;
+    let x = rect.left() + 13.0 + crate::sidebar::back_out(slide) * 18.0;
     knob(painter, pos2(x, rect.center().y));
     response
 }

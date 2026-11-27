@@ -1312,3 +1312,91 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
         text.to_string()
     }
 }
+
+/// The mockups' conic rim: violet → blue → cyan → green → amber → pink → violet.
+pub(crate) const RIM: [Color32; 7] = [
+    Color32::from_rgb(139, 92, 246),
+    Color32::from_rgb(59, 130, 246),
+    Color32::from_rgb(34, 211, 238),
+    Color32::from_rgb(52, 211, 153),
+    Color32::from_rgb(245, 158, 11),
+    Color32::from_rgb(236, 72, 153),
+    Color32::from_rgb(139, 92, 246),
+];
+
+/// Colour at `t` (0..1) along a list of gradient stops.
+pub(crate) fn gradient_at(colors: &[Color32], t: f32) -> Color32 {
+    if colors.len() < 2 {
+        return colors.first().copied().unwrap_or(Color32::WHITE);
+    }
+    let t = t.clamp(0.0, 1.0) * (colors.len() - 1) as f32;
+    let i = (t.floor() as usize).min(colors.len() - 2);
+    lerp_color(colors[i], colors[i + 1], t - i as f32)
+}
+
+/// A rounded rect border coloured like a spinning `conic-gradient` (one turn
+/// every 6 s), with a breathing blurred copy behind it — the `.rim` class.
+pub(crate) fn conic_rim(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    colors: &[Color32],
+    time: f32,
+) {
+    let time = time * motion_scale();
+    let spin = time / 6.0;
+    let breathe = 0.6 + 0.4 * (time * TAU / 3.2).sin().abs();
+    let glow = glow_strength();
+    let c = rect.center();
+    const N: usize = 160;
+    let edge = rect.shrink(0.75);
+    let color_at = |p: Pos2| {
+        // CSS conic angles start at the top and go clockwise.
+        let a = (p.x - c.x).atan2(-(p.y - c.y)) / TAU;
+        gradient_at(colors, (a - spin).rem_euclid(1.0))
+    };
+    let mut prev = point_on_rounded_rect(edge, radius, 0.0);
+    for k in 1..=N {
+        let p = point_on_rounded_rect(edge, radius, k as f32 / N as f32);
+        let col = color_at(pos2((prev.x + p.x) / 2.0, (prev.y + p.y) / 2.0));
+        if glow > 0.01 {
+            for (w, a) in [(22.0_f32, 10.0_f32), (12.0, 22.0), (6.0, 45.0)] {
+                painter.line_segment(
+                    [prev, p],
+                    Stroke::new(w, with_alpha(col, (a * breathe * glow).min(255.0) as u8)),
+                );
+            }
+        }
+        painter.line_segment([prev, p], Stroke::new(1.5_f32, col));
+        prev = p;
+    }
+}
+
+/// A capsule filled with a left-to-right gradient (CSS `linear-gradient(90deg, …)`).
+pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32]) {
+    let r = rect.height() / 2.0;
+    let cy = rect.center().y;
+    let mut mesh = egui::Mesh::default();
+    const N: usize = 48;
+    for k in 0..=N {
+        let f = k as f32 / N as f32;
+        let x = rect.left() + rect.width() * f;
+        let d = if x < rect.left() + r {
+            rect.left() + r - x
+        } else if x > rect.right() - r {
+            x - (rect.right() - r)
+        } else {
+            0.0
+        };
+        let half = (r * r - d.min(r) * d.min(r)).max(0.0).sqrt();
+        let col = gradient_at(colors, f);
+        mesh.colored_vertex(pos2(x, cy - half), col);
+        mesh.colored_vertex(pos2(x, cy + half), col);
+        if k > 0 {
+            let i = (2 * k) as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
