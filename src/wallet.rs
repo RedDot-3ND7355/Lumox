@@ -190,7 +190,7 @@ impl WalletView {
             egui::TextEdit::singleline(&mut self.pin)
                 .id(Id::new("lumox_wallet_pin"))
                 .password(true)
-                .frame(false)
+                .frame(egui::Frame::NONE)
                 .hint_text(if vault.has_pin() {
                     "New PIN"
                 } else {
@@ -723,7 +723,7 @@ impl CardPicker {
                                 egui::TextEdit::singleline(&mut self.pin)
                                     .id(Id::new("lumox_card_pin"))
                                     .password(true)
-                                    .frame(false)
+                                    .frame(egui::Frame::NONE)
                                     .text_color(Color32::TRANSPARENT)
                                     .font(FontId::monospace(1.0)),
                             );
