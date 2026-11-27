@@ -25,6 +25,8 @@ pub enum ExtensionsAction {
 }
 
 struct Builtin {
+    /// Settings key (see sidebar::ext_enabled).
+    key: &'static str,
     name: &'static str,
     desc: &'static str,
     color: Color32,
@@ -33,8 +35,9 @@ struct Builtin {
     panel: Option<SidePanel>,
 }
 
-const BUILTINS: [Builtin; 5] = [
+const BUILTINS: [Builtin; 11] = [
     Builtin {
+        key: "ads",
         name: "Ad and tracker blocker",
         desc: "EasyList and EasyPrivacy filters, applied before the page loads.",
         color: Color32::from_rgb(52, 211, 153),
@@ -42,6 +45,7 @@ const BUILTINS: [Builtin; 5] = [
         panel: None,
     },
     Builtin {
+        key: "popups",
         name: "Pop-up blocker",
         desc: "Stops pop-ups, pop-unders and redirect tabs.",
         color: Color32::from_rgb(245, 158, 11),
@@ -49,6 +53,7 @@ const BUILTINS: [Builtin; 5] = [
         panel: None,
     },
     Builtin {
+        key: "smooth",
         name: "Smooth scroll",
         desc: "Eased mouse-wheel scrolling on every page.",
         color: Color32::from_rgb(34, 211, 238),
@@ -56,6 +61,7 @@ const BUILTINS: [Builtin; 5] = [
         panel: None,
     },
     Builtin {
+        key: "neon",
         name: "Neon controls",
         desc: "Gives unstyled pages the liquid-glass controls. Off by default.",
         color: Color32::from_rgb(232, 121, 249),
@@ -63,11 +69,60 @@ const BUILTINS: [Builtin; 5] = [
         panel: None,
     },
     Builtin {
+        key: "miner",
         name: "Crypto-mining protection",
         desc: "Blocks scripts that use your CPU to mine cryptocurrency.",
         color: Color32::from_rgb(251, 191, 36),
         available: true,
         panel: Some(SidePanel::Shields),
+    },
+    Builtin {
+        key: "cookies",
+        name: "Cookie banner blocker",
+        desc: "Rejects cookie banners where it can and hides the rest. Part of Shields.",
+        color: Color32::from_rgb(167, 139, 250),
+        available: true,
+        panel: Some(SidePanel::Shields),
+    },
+    Builtin {
+        key: "links",
+        name: "Tracking link cleaner",
+        desc: "Strips utm_, fbclid and other trackers from links, and unwraps redirect links. Part of Shields.",
+        color: Color32::from_rgb(34, 211, 238),
+        available: true,
+        panel: Some(SidePanel::Shields),
+    },
+    Builtin {
+        key: "dark",
+        name: "Dark mode",
+        desc: "A dark palette for every light site. Dark sites and sites you exclude are left alone.",
+        color: Color32::from_rgb(167, 139, 250),
+        available: true,
+        panel: None,
+    },
+    Builtin {
+        key: "zap",
+        name: "Element zapper",
+        desc: "Point at anything on a page to hide it there for good. Right-click › Hide this element.",
+        color: Color32::from_rgb(244, 63, 94),
+        available: true,
+        panel: None,
+    },
+    Builtin {
+        key: "scripts",
+        name: "User scripts",
+        desc: "Run your own scripts on the sites you choose. Imports Greasemonkey and Tampermonkey .user.js files.",
+        color: Color32::from_rgb(96, 165, 250),
+        available: true,
+        panel: None,
+    },
+    Builtin {
+        key: "picker",
+        name: "Colour picker",
+        desc: "A neon eyedropper: pick any colour on a page and copy it as HEX, RGB or HSL.",
+        color: Color32::from_rgb(244, 114, 182),
+        available: true,
+        panel: None,
     },
 ];
 
@@ -170,24 +225,13 @@ impl ExtensionsPage {
                     ),
                     vec2(card_w, card_h),
                 );
-                let on = match b.name {
-                    "Ad and tracker blocker" => settings.block_ads,
-                    "Crypto-mining protection" => settings.block_miners,
-                    "Pop-up blocker" => settings.block_popups,
-                    "Smooth scroll" => settings.smooth_scroll,
-                    _ => settings.neon_controls,
-                };
+                let on = *crate::sidebar::ext_enabled(settings, b.key);
                 if let Some(a) = builtin_card(ui, rect, b, on, k) {
                     match a {
-                        CardAction::Toggle => match b.name {
-                            "Ad and tracker blocker" => settings.block_ads = !settings.block_ads,
-                            "Crypto-mining protection" => {
-                                settings.block_miners = !settings.block_miners
-                            }
-                            "Pop-up blocker" => settings.block_popups = !settings.block_popups,
-                            "Smooth scroll" => settings.smooth_scroll = !settings.smooth_scroll,
-                            _ => settings.neon_controls = !settings.neon_controls,
-                        },
+                        CardAction::Toggle => {
+                            let v = crate::sidebar::ext_enabled(settings, b.key);
+                            *v = !*v;
+                        }
                         CardAction::Settings => {
                             action = Some(match b.panel {
                                 Some(panel) => ExtensionsAction::OpenPanel(panel),
@@ -454,6 +498,53 @@ fn ext_icon(painter: &egui::Painter, name: &str, c: Pos2, color: Color32) {
                 ],
                 s,
             ));
+        }
+        "Dark mode" => {
+            painter.circle_stroke(p(12.0, 12.0), 8.0 * k, s);
+            painter.circle_filled(p(15.5, 9.5), 6.5 * k, Color32::from_rgb(10, 10, 14));
+        }
+        "Element zapper" => {
+            painter.circle_stroke(p(12.0, 12.0), 7.0 * k, s);
+            for (a, b) in [
+                ((12.0, 2.0), (12.0, 6.0)),
+                ((12.0, 18.0), (12.0, 22.0)),
+                ((2.0, 12.0), (6.0, 12.0)),
+                ((18.0, 12.0), (22.0, 12.0)),
+            ] {
+                painter.line_segment([p(a.0, a.1), p(b.0, b.1)], s);
+            }
+            painter.circle_filled(p(12.0, 12.0), 1.6, color);
+        }
+        "User scripts" => {
+            painter.line(vec![p(8.0, 7.0), p(3.0, 12.0), p(8.0, 17.0)], s);
+            painter.line(vec![p(16.0, 7.0), p(21.0, 12.0), p(16.0, 17.0)], s);
+            painter.line_segment([p(14.0, 5.0), p(10.0, 19.0)], s);
+        }
+        "Colour picker" => {
+            painter.line_segment([p(5.0, 19.0), p(14.0, 10.0)], s);
+            painter.circle_stroke(p(16.5, 7.5), 3.5 * k, s);
+            painter.circle_filled(p(5.0, 19.0), 1.6, color);
+        }
+        "Cookie banner blocker" => {
+            painter.circle_stroke(p(12.0, 12.0), 8.5 * k, s);
+            for (x, y) in [(9.0, 9.0), (14.5, 10.0), (10.5, 14.5), (15.0, 15.0)] {
+                painter.circle_filled(p(x, y), 1.4, color);
+            }
+        }
+        "Tracking link cleaner" => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 9.0), p(12.0, 15.0)),
+                CornerRadius::same(3),
+                s,
+                StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(12.0, 9.0), p(21.0, 15.0)),
+                CornerRadius::same(3),
+                s,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(5.0, 20.0), p(19.0, 4.0)], s);
         }
         _ => {
             // Crypto-mining protection: a chip with pins.

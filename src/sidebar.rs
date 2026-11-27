@@ -80,7 +80,7 @@ const SHORTCUTS: [(Shortcut, &str); 4] = [
 ];
 
 /// Built-in extensions that can be pinned: key, name, letter, colour, what it does.
-pub const EXTENSIONS: [(&str, &str, &str, Color32, &str); 5] = [
+pub const EXTENSIONS: [(&str, &str, &str, Color32, &str); 9] = [
     (
         "ads",
         "Ad and tracker blocker",
@@ -116,14 +116,48 @@ pub const EXTENSIONS: [(&str, &str, &str, Color32, &str); 5] = [
         Color32::from_rgb(232, 121, 249),
         "Gives unstyled pages the liquid-glass controls.",
     ),
+    (
+        "dark",
+        "Dark mode",
+        "D",
+        Color32::from_rgb(167, 139, 250),
+        "A dark palette for every light site; leaves dark sites alone.",
+    ),
+    (
+        "zap",
+        "Element zapper",
+        "Z",
+        Color32::from_rgb(244, 63, 94),
+        "Point at anything on a page to hide it there for good.",
+    ),
+    (
+        "scripts",
+        "User scripts",
+        "U",
+        Color32::from_rgb(96, 165, 250),
+        "Your own scripts on the sites you choose (Greasemonkey style).",
+    ),
+    (
+        "picker",
+        "Colour picker",
+        "E",
+        Color32::from_rgb(244, 114, 182),
+        "A neon eyedropper: pick any colour on a page, copy HEX, RGB or HSL.",
+    ),
 ];
 
-fn ext_enabled<'a>(settings: &'a mut Settings, key: &str) -> &'a mut bool {
+pub(crate) fn ext_enabled<'a>(settings: &'a mut Settings, key: &str) -> &'a mut bool {
     match key {
         "ads" => &mut settings.block_ads,
         "miner" => &mut settings.block_miners,
         "popups" => &mut settings.block_popups,
         "smooth" => &mut settings.smooth_scroll,
+        "dark" => &mut settings.dark_mode,
+        "zap" => &mut settings.zapper,
+        "scripts" => &mut settings.user_scripts_on,
+        "picker" => &mut settings.color_picker,
+        "cookies" => &mut settings.block_cookie_banners,
+        "links" => &mut settings.clean_links,
         _ => &mut settings.neon_controls,
     }
 }
@@ -1164,7 +1198,7 @@ fn shields_panel(
 ) {
     let total = stats.blocked_ads + stats.blocked_miners;
     header(ui, "Shields", &format!("{total} blocked"));
-    let rows: [(&str, &str, Color32, String); 3] = [
+    let rows: [(&str, &str, Color32, String); 5] = [
         (
             "ads",
             "Ad and tracker blocking",
@@ -1186,6 +1220,18 @@ fn shields_panel(
             } else {
                 "Standard: pop-ups need a click".into()
             },
+        ),
+        (
+            "cookies",
+            "Cookie banners",
+            Color32::from_rgb(167, 139, 250),
+            format!("{} dismissed this session", stats.cookie_banners),
+        ),
+        (
+            "links",
+            "Tracking link cleaner",
+            Color32::from_rgb(34, 211, 238),
+            format!("{} links cleaned this session", stats.cleaned_links),
         ),
     ];
     for (key, name, color, line) in rows {
@@ -1388,7 +1434,24 @@ fn ext_panel(
         Color32::from_rgb(228, 228, 231),
     );
     if resp.clicked() {
-        commands.push(Command::OpenSettings("Built-in extensions"));
+        commands.push(Command::OpenSettings(match key {
+            "scripts" => "User scripts",
+            "dark" | "zap" => "Built-in extensions",
+            _ => "Built-in extensions",
+        }));
+    }
+    // Tools with an action: a white pill under Settings.
+    let action = match key {
+        "zap" => Some(("Hide an element", Command::Zap)),
+        "picker" => Some(("Pick a colour", Command::PickColor)),
+        "dark" => Some(("Reload this page", Command::Reload)),
+        _ => None,
+    };
+    if let Some((label, cmd)) = action {
+        let a = Rect::from_center_size(pos2(c.x, big.bottom() + 196.0), vec2(160.0, 38.0));
+        if crate::pages::white_pill(ui, a, "lumox_ext_action", label).clicked() {
+            commands.push(cmd);
+        }
     }
     unpinned
 }

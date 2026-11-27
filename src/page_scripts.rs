@@ -5,12 +5,20 @@
 use crate::settings::Settings;
 
 /// Everything that decides which scripts are needed, to notice changes.
-pub fn signature(s: &Settings) -> (bool, u8, bool, bool) {
-    (
+pub fn signature(s: &Settings) -> String {
+    format!(
+        "{}{}{}{}|{}{}|{}|{}{:?}|{}{}",
         s.block_popups,
         s.popup_level,
         s.neon_controls,
         s.offer_passwords,
+        s.dark_mode,
+        s.dark_off_sites,
+        s.block_cookie_banners,
+        s.zapper,
+        s.zapped,
+        s.user_scripts_on,
+        serde_json::to_string(&s.user_scripts).unwrap_or_default(),
     )
 }
 
@@ -26,8 +34,172 @@ pub fn scripts(s: &Settings) -> Vec<String> {
     if s.offer_passwords && crate::storage::mode() == crate::storage::Mode::Normal {
         out.push(PASSWORD_CAPTURE.to_string());
     }
+    if s.dark_mode {
+        let off: Vec<String> = s
+            .dark_off_sites
+            .split([',', ' ', ';', '\n'])
+            .map(|h| h.trim().trim_start_matches("www.").to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        out.push(DARK_MODE.replace(
+            "__OFF__",
+            &serde_json::to_string(&off).unwrap_or("[]".into()),
+        ));
+    }
+    if s.block_cookie_banners {
+        out.push(COOKIE_BANNERS.to_string());
+    }
+    if s.zapper && !s.zapped.is_empty() {
+        let mut map: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+        for (host, sel) in &s.zapped {
+            map.entry(host.as_str()).or_default().push(sel.as_str());
+        }
+        out.push(ZAPPED.replace(
+            "__MAP__",
+            &serde_json::to_string(&map).unwrap_or("{}".into()),
+        ));
+    }
+    if s.user_scripts_on {
+        for script in s
+            .user_scripts
+            .iter()
+            .filter(|u| u.enabled && !u.code.trim().is_empty())
+        {
+            out.push(user_script(script));
+        }
+    }
     out
 }
+
+/// Wrap a user script: run only on matching addresses, at start or when the
+/// document is ready, with small Greasemonkey helpers (GM_addStyle, GM_setValue,
+/// GM_getValue, GM_info) and errors kept to the console.
+fn user_script(u: &crate::settings::UserScriptEntry) -> String {
+    let patterns: Vec<String> = u
+        .matches
+        .split([',', '\n'])
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let name = serde_json::to_string(&u.name).unwrap_or("\"\"".into());
+    format!(
+        r#"(function(){{var P={pats},N={name};
+function rx(p){{if(p==='*'||p==='<all_urls>')return /.*/;if(!/[\/*]/.test(p))p='*://*.'+p.replace(/^\*\./,'')+'/*';
+return new RegExp('^'+p.replace(/[.+?^${{}}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$');}}
+var u=location.href,ok=P.length===0||P.some(function(p){{try{{var r=rx(p);return r.test(u)||r.test(u.replace('://','://www.'));}}catch(e){{return false;}}}});
+if(!ok||window['__lumoxUS'+N])return;window['__lumoxUS'+N]=1;
+var GM_info={{script:{{name:N}},scriptHandler:'Lumox'}};
+function GM_addStyle(css){{var s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);return s;}}
+function GM_setValue(k,v){{try{{localStorage.setItem('__lumoxgm_'+N+k,JSON.stringify(v));}}catch(e){{}}}}
+function GM_getValue(k,d){{try{{var v=localStorage.getItem('__lumoxgm_'+N+k);return v===null?d:JSON.parse(v);}}catch(e){{return d;}}}}
+var unsafeWindow=window;
+function run(){{try{{
+{code}
+}}catch(e){{console.error('[Lumox user script '+N+']',e);}}}}
+{start}}})();"#,
+        pats = serde_json::to_string(&patterns).unwrap_or("[]".into()),
+        name = name,
+        code = u.code,
+        start = if u.run_at_end {
+            "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();"
+        } else {
+            "run();"
+        },
+    )
+}
+
+/// Dark mode for every site: pages that are light get a dark palette (dark
+/// surfaces, light text, violet links); pages that are already dark, and sites
+/// on the off list, are left alone. Pictures and video keep their colours.
+const DARK_MODE: &str = r#"(function () {
+  if (window.__lumoxDark) return;
+  window.__lumoxDark = true;
+  var OFF = __OFF__, host = location.hostname.replace(/^www\./, '');
+  if (OFF.some(function (h) { return host === h || host.slice(-h.length - 1) === '.' + h; })) return;
+  function lum(c) {
+    var m = c && c.match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/);
+    if (!m || (m[4] !== undefined && +m[4] < 0.1)) return null;
+    return (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255;
+  }
+  function apply() {
+    if (!document.body || document.getElementById('__lumox_dark')) return;
+    var bg = lum(getComputedStyle(document.body).backgroundColor);
+    if (bg === null) bg = lum(getComputedStyle(document.documentElement).backgroundColor);
+    if (bg !== null && bg < 0.35) return;           // already dark
+    var s = document.createElement('style');
+    s.id = '__lumox_dark';
+    s.textContent =
+      'html,body{background:#0b0b10!important;color:#e4e4e7!important}' +
+      'body *:not(img):not(video):not(canvas):not(svg):not(svg *):not(picture):not(iframe){' +
+      'background-color:transparent!important;color:inherit!important;border-color:#ffffff1f!important;' +
+      'text-shadow:none!important;box-shadow:none!important}' +
+      'header,nav,aside,footer,dialog,[role=dialog],[role=menu],table,pre,code,blockquote{background-color:#12111a!important}' +
+      'input,textarea,select,button{background-color:#16151f!important;color:#e4e4e7!important;border:1px solid #ffffff26!important}' +
+      'a,a *{color:#a78bfa!important}a:visited,a:visited *{color:#c4b5fd!important}' +
+      'mark{background:#8b5cf655!important}';
+    (document.head || document.documentElement).appendChild(s);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply); else apply();
+})();"#;
+
+/// Cookie banners: click "reject" / "only necessary" where a known consent
+/// tool or a clear button offers it, then hide what's left of the banner.
+const COOKIE_BANNERS: &str = r#"(function () {
+  if (window.__lumoxCookies) return;
+  window.__lumoxCookies = true;
+  var REJECT = ['#onetrust-reject-all-handler', '#CybotCookiebotDialogBodyButtonDecline',
+    '#didomi-notice-disagree-button', '.qc-cmp2-summary-buttons button[mode=secondary]',
+    '#truste-consent-required', '.osano-cm-denyAll', '[data-testid=uc-deny-all-button]',
+    '.cky-btn-reject', '#cmplz-cookiebanner-container .cmplz-deny', '.fc-cta-do-not-consent',
+    '.sp_choice_type_REJECT_ALL', '#cookie-law-info-bar #wt-cli-reject-btn'];
+  var HIDE = '#onetrust-banner-sdk,#onetrust-consent-sdk,#CybotCookiebotDialog,#didomi-host,' +
+    '.qc-cmp2-container,#truste-consent-track,.osano-cm-window,#usercentrics-root,.cky-consent-container,' +
+    '#cmplz-cookiebanner-container,.fc-consent-root,.cc-window,.cookie-banner,#cookie-banner,' +
+    '#cookieConsent,.cookie-consent,#cookie-notice,.cookie-notice,#gdpr-cookie-message,[id^=sp_message_container]';
+  var WORDS = /^\s*(reject all|reject|decline|decline all|refuse|refuse all|deny|only necessary|necessary only|use necessary cookies only|continue without accepting)\s*$/i;
+  var done = false;
+  function report() { if (!done) { done = true; new Image().src = 'https://lumox.internal/cookie?t=' + Date.now(); } }
+  function tryReject() {
+    for (var i = 0; i < REJECT.length; i++) {
+      var b = document.querySelector(REJECT[i]);
+      if (b && b.offsetParent !== null) { b.click(); report(); return true; }
+    }
+    var boxes = document.querySelectorAll('[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[id*=gdpr i],[aria-label*=cookie i]');
+    for (var j = 0; j < boxes.length; j++) {
+      var btns = boxes[j].querySelectorAll('button,a,[role=button]');
+      for (var k = 0; k < btns.length; k++) {
+        if (WORDS.test(btns[k].textContent || '')) { btns[k].click(); report(); return true; }
+      }
+    }
+    return false;
+  }
+  function hide() {
+    if (document.getElementById('__lumox_cookies')) return;
+    var s = document.createElement('style');
+    s.id = '__lumox_cookies';
+    s.textContent = HIDE + '{display:none!important}html,body{overflow:auto!important}';
+    (document.head || document.documentElement).appendChild(s);
+    if (document.querySelector(HIDE)) report();
+  }
+  var tries = 0;
+  function tick() { tries++; if (!tryReject() && tries < 12) setTimeout(tick, 700); else setTimeout(hide, 400); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tick); else tick();
+})();"#;
+
+/// Elements hidden with the element zapper, per site.
+const ZAPPED: &str = r#"(function () {
+  var Z = __MAP__, host = location.hostname.replace(/^www\./, ''), sels = [];
+  Object.keys(Z).forEach(function (h) { if (host === h || host.slice(-h.length - 1) === '.' + h) sels = sels.concat(Z[h]); });
+  if (!sels.length) return;
+  function add() {
+    if (document.getElementById('__lumox_zapped')) return;
+    var s = document.createElement('style');
+    s.id = '__lumox_zapped';
+    s.textContent = sels.map(function (x) { return x + '{display:none!important}'; }).join('\n');
+    (document.head || document.documentElement).appendChild(s);
+  }
+  if (document.head) add(); else document.addEventListener('DOMContentLoaded', add);
+})();"#;
 
 /// Sign-in forms: when one is sent, keep its username and password in the
 /// page and tell Lumox (the request carries nothing; Lumox reads the page).

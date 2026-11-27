@@ -18,6 +18,7 @@ mod bookmarks_page;
 mod download_page;
 mod downloads;
 mod extensions_page;
+mod eyedropper;
 mod filter_lists;
 mod history;
 mod history_window;
@@ -26,6 +27,7 @@ mod newtab;
 mod page_controls;
 mod page_scripts;
 mod pages;
+mod palette;
 mod passwords;
 mod pdf_viewer;
 mod popovers;
@@ -157,6 +159,15 @@ struct Tab {
     load_started: Option<Instant>,
     /// Pinned tabs sit first in the strip, icon only.
     pinned: bool,
+    /// The space this tab belongs to.
+    space: usize,
+}
+
+/// The space on screen; new tabs join it.
+static ACTIVE_SPACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn active_space() -> usize {
+    ACTIVE_SPACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +202,7 @@ impl Tab {
             key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             load_started: None,
             pinned: false,
+            space: active_space(),
         }
     }
 
@@ -247,6 +259,10 @@ struct Lumox {
     scroll_memory: Rc<RefCell<HashMap<u64, (f64, f64)>>>,
     /// Frozen tabs' scroll positions, put back when the page loads again.
     restore_scroll: RefCell<HashMap<u64, (f64, f64)>>,
+    /// Page weight per tab key, for the tab tooltip.
+    tab_usage: Rc<RefCell<HashMap<u64, ui::TabUsage>>>,
+    /// A page screenshot for the eyedropper: (width, height, RGBA).
+    color_shot: Rc<RefCell<Option<(usize, usize, Vec<u8>)>>>,
     /// Windows Hello's answer for a card fill: (card index, result).
     hello_result: Arc<Mutex<Option<(usize, system::Hello)>>>,
     /// Find in page: the answer from the page ("3/12").
@@ -366,6 +382,7 @@ impl Lumox {
             tab.last_active = now;
         }
         tabs[index].last_active = now;
+        ACTIVE_SPACE.store(tabs[index].space, std::sync::atomic::Ordering::Relaxed);
         self.active.set(index);
         for (i, tab) in tabs.iter().enumerate() {
             let Some(webview) = &tab.webview else {
@@ -406,7 +423,9 @@ impl Lumox {
             }
             tabs.is_empty()
         };
-        if now_empty {
+        let space = active_space();
+        let space_empty = !self.tabs.borrow().iter().any(|t| t.space == space);
+        if now_empty || space_empty {
             self.open_tab(newtab::new_tab_url());
         } else {
             let active = self.active.get();
@@ -414,6 +433,14 @@ impl Lumox {
                 active.saturating_sub(1)
             } else {
                 active
+            };
+            // Stay in this space: the nearest tab of it.
+            let next = {
+                let tabs = self.tabs.borrow();
+                (0..tabs.len())
+                    .filter(|&i| tabs[i].space == space)
+                    .min_by_key(|&i| (i as i64 - next as i64).abs())
+                    .unwrap_or(next)
             };
             // The old active index may now point at a different tab: re-activate properly.
             self.active.set(usize::MAX);
@@ -563,6 +590,28 @@ impl Lumox {
             .filter(|l| host == l.site || host.ends_with(&format!(".{}", l.site)))
             .map(|l| (l.username.clone(), l.password.clone()))
             .collect()
+    }
+
+    /// Show a space: its most recently used tab, or a new tab if it has none.
+    fn switch_space(&self, space: usize) {
+        ACTIVE_SPACE.store(space, std::sync::atomic::Ordering::Relaxed);
+        let target = {
+            let tabs = self.tabs.borrow();
+            (0..tabs.len())
+                .filter(|&i| tabs[i].space == space)
+                .max_by_key(|&i| tabs[i].last_active)
+        };
+        match target {
+            Some(i) => {
+                self.active.set(usize::MAX);
+                self.activate(i);
+            }
+            None => self.open_tab(newtab::new_tab_url()),
+        }
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.set_active_space(space);
+        }
+        self.save_session();
     }
 
     /// Verified: fill saved card `index` into the page and close the picker.
@@ -1166,18 +1215,25 @@ impl Lumox {
         if storage::mode() != storage::Mode::Normal {
             return;
         }
-        let urls: Vec<String> = self
+        let kept: Vec<(String, usize, bool)> = self
             .tabs
             .borrow()
             .iter()
-            .filter_map(|t| t.url.as_ref())
-            .filter(|u| !newtab::is_new_tab(u))
-            .map(|u| u.to_string())
+            .filter_map(|t| t.url.as_ref().map(|u| (u, t.space, t.pinned)))
+            .filter(|(u, _, _)| !newtab::is_new_tab(u))
+            .map(|(u, s, p)| (u.to_string(), s, p))
             .collect();
-        if *self.saved_session.borrow() == urls {
+        let urls: Vec<String> = kept.iter().map(|k| k.0.clone()).collect();
+        let meta: Vec<(usize, bool)> = kept.iter().map(|k| (k.1, k.2)).collect();
+        let marker = format!("{meta:?}");
+        let mut with_meta = urls.clone();
+        with_meta.push(marker);
+        if *self.saved_session.borrow() == with_meta {
             return;
         }
         storage::save_json("session.json", &urls);
+        storage::save_json("session_meta.json", &meta);
+        let urls = with_meta;
         *self.saved_session.borrow_mut() = urls;
     }
 
@@ -1334,6 +1390,9 @@ impl Lumox {
                             .and_then(|u| u.host_str().map(str::to_string)),
                         key: tab.key,
                         pinned: tab.pinned,
+                        space: tab.space,
+                        visible: tab.space == active_space(),
+                        usage: self.tab_usage.borrow().get(&tab.key).copied(),
                     }
                 })
                 .collect()
@@ -1386,6 +1445,10 @@ impl Lumox {
             if let Some(result) = self.find_result.borrow_mut().take() {
                 chrome.set_find_result(result);
             }
+            if let Some((w, h, rgba)) = self.color_shot.borrow_mut().take() {
+                chrome.open_eyedropper(w, h, rgba);
+            }
+            chrome.set_active_space(active_space());
             let commands = chrome.update(
                 &self.window,
                 &tab_infos,
@@ -1546,6 +1609,179 @@ impl Lumox {
                 match existing {
                     Some(i) => vault.update(i, login),
                     None => vault.add(login),
+                }
+            }
+            Command::OpenPalette => self.chrome.borrow_mut().open_palette(),
+            Command::FreezeAll => {
+                let count = self.tabs.borrow().len();
+                for i in 0..count {
+                    let keep = {
+                        let tabs = self.tabs.borrow();
+                        tabs[i].pinned || Some(tabs[i].key) == self.split.get().map(|s| s.key)
+                    };
+                    if !keep {
+                        self.freeze(i);
+                    }
+                }
+            }
+            Command::ToggleDark => {
+                let mut s = self.settings.borrow_mut();
+                s.dark_mode = !s.dark_mode;
+                drop(s);
+                self.sync_extensions(false);
+                if let Some(w) = self.focused_webview() {
+                    w.reload();
+                }
+            }
+            Command::Zap => {
+                if let Some(w) = self.focused_webview() {
+                    w.evaluate_javascript(ZAPPER_JS, |_| {});
+                }
+            }
+            Command::PickColor => {
+                if let Some(webview) = self.focused_webview() {
+                    let slot = self.color_shot.clone();
+                    let waker = self.window_waker();
+                    webview.take_screenshot(None, move |result| {
+                        if let Ok(image) = result {
+                            let (w, h) = (image.width() as usize, image.height() as usize);
+                            *slot.borrow_mut() = Some((w, h, image.into_raw()));
+                        }
+                        waker();
+                    });
+                }
+            }
+            Command::RememberColor(hex) => {
+                let mut s = self.settings.borrow_mut();
+                s.picked_colors.retain(|c| *c != hex);
+                s.picked_colors.insert(0, hex);
+                s.picked_colors.truncate(12);
+            }
+            Command::SwitchSpace(space) => self.switch_space(space),
+            Command::NewSpace(name) => {
+                let index = {
+                    let mut s = self.settings.borrow_mut();
+                    let color = (s.spaces.len() % ui::SPACE_COLORS.len()) as u8;
+                    let name = if name.trim().is_empty() {
+                        format!("Space {}", s.spaces.len() + 1)
+                    } else {
+                        name.trim().to_string()
+                    };
+                    s.spaces.push(settings::Space { name, color });
+                    s.spaces.len() - 1
+                };
+                self.switch_space(index);
+            }
+            Command::DeleteSpace(space) => {
+                let count = self.settings.borrow().spaces.len();
+                if count > 1 && space < count {
+                    self.settings.borrow_mut().spaces.remove(space);
+                    for tab in self.tabs.borrow_mut().iter_mut() {
+                        if tab.space == space {
+                            tab.space = 0;
+                        } else if tab.space > space {
+                            tab.space -= 1;
+                        }
+                    }
+                    self.switch_space(0);
+                }
+            }
+            Command::MoveTabToSpace(index, space) => {
+                let moved_active = index == self.active.get();
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+                    tab.space = space;
+                }
+                if moved_active {
+                    // Stay in this space: show another of its tabs.
+                    let current = active_space();
+                    self.switch_space(current);
+                }
+                self.save_session();
+            }
+            Command::SaveSnapshot(name) => {
+                let tabs: Vec<(String, usize, bool)> = self
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .filter_map(|t| {
+                        t.webview
+                            .as_ref()
+                            .and_then(|w| w.url())
+                            .or_else(|| t.url.clone())
+                            .filter(|u| !newtab::is_new_tab(u))
+                            .map(|u| (u.to_string(), t.space, t.pinned))
+                    })
+                    .collect();
+                let taken = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_default();
+                self.settings
+                    .borrow_mut()
+                    .snapshots
+                    .push(settings::Snapshot { name, taken, tabs });
+            }
+            Command::RestoreSnapshot(i) => {
+                let snap = self.settings.borrow().snapshots.get(i).cloned();
+                if let Some(snap) = snap {
+                    // The snapshot opens in a space of its own.
+                    let space = {
+                        let mut s = self.settings.borrow_mut();
+                        let color = (s.spaces.len() % ui::SPACE_COLORS.len()) as u8;
+                        s.spaces.push(settings::Space {
+                            name: snap.name.clone(),
+                            color,
+                        });
+                        s.spaces.len() - 1
+                    };
+                    ACTIVE_SPACE.store(space, std::sync::atomic::Ordering::Relaxed);
+                    for (url, _, pinned) in &snap.tabs {
+                        self.open_tab(newtab::resolve_input(url));
+                        if let Some(tab) = self.tabs.borrow_mut().last_mut() {
+                            tab.pinned = *pinned;
+                            tab.space = space;
+                        }
+                    }
+                    if snap.tabs.is_empty() {
+                        self.open_tab(newtab::new_tab_url());
+                    }
+                }
+            }
+            Command::DeleteSnapshot(i) => {
+                let mut s = self.settings.borrow_mut();
+                if i < s.snapshots.len() {
+                    s.snapshots.remove(i);
+                }
+            }
+            Command::TabUsage(key) => {
+                let webview = self
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .find(|t| t.key == key)
+                    .and_then(|t| t.webview.clone());
+                if let Some(webview) = webview {
+                    let usage = self.tab_usage.clone();
+                    webview.evaluate_javascript(
+                        TAB_USAGE_JS,
+                        move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                            if let Ok(servo::JSValue::String(s)) = r {
+                                let n: Vec<u64> =
+                                    s.split(',').map(|v| v.parse().unwrap_or(0)).collect();
+                                if n.len() == 4 {
+                                    usage.borrow_mut().insert(
+                                        key,
+                                        ui::TabUsage {
+                                            elements: n[0],
+                                            bytes: n[1],
+                                            scripts: n[2],
+                                            images: n[3],
+                                        },
+                                    );
+                                }
+                            }
+                        },
+                    );
                 }
             }
             Command::CardHello(index) => {
@@ -1849,6 +2085,7 @@ impl Lumox {
             "n" => self.run(Command::NewWindow(String::new())),
             "p" => self.run(Command::OpenPrint),
             "f" => self.run(Command::OpenFind),
+            "k" => self.run(Command::OpenPalette),
             "s" if self.modifiers.get().shift_key() => self.run(Command::ToggleSplit),
             _ => return false,
         }
@@ -2330,6 +2567,28 @@ impl WebViewDelegate for Lumox {
         // The new-tab search box talking to Lumox (see newtab::SUGGEST_JS).
         if request.url.as_url().host_str() == Some("lumox.internal") {
             // A sign-in form was sent: read the login from the page.
+            if request.url.as_url().path() == "/cookie" {
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                self.stats.borrow_mut().cookie_banners += 1;
+                return;
+            }
+            if request.url.as_url().path() == "/zap" {
+                let pairs: std::collections::HashMap<String, String> =
+                    request.url.as_url().query_pairs().into_owned().collect();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                if let (Some(host), Some(sel)) = (pairs.get("host"), pairs.get("sel")) {
+                    if !host.is_empty() && !sel.is_empty() && sel.len() < 400 {
+                        let entry = (host.clone(), sel.clone());
+                        let mut s = self.settings.borrow_mut();
+                        if !s.zapped.contains(&entry) {
+                            s.zapped.push(entry);
+                        }
+                    }
+                }
+                return;
+            }
             if request.url.as_url().path() == "/ccfield" {
                 let pairs: std::collections::HashMap<String, String> =
                     request.url.as_url().query_pairs().into_owned().collect();
@@ -2428,6 +2687,16 @@ impl WebViewDelegate for Lumox {
             return;
         }
         if request.is_for_main_frame {
+            // Shields › tracking links: go to the clean address instead.
+            if self.settings.borrow().clean_links {
+                if let Some(clean) = shields::clean_url(request.url.as_url()) {
+                    let response = WebResourceResponse::new(request.url.as_url().clone());
+                    load.intercept(response).cancel();
+                    self.stats.borrow_mut().cleaned_links += 1;
+                    webview.load(clean);
+                    return;
+                }
+            }
             // PDFs open in Lumox's own viewer.
             let path = request.url.as_url().path().to_ascii_lowercase();
             if path.ends_with(".pdf") && matches!(request.url.scheme(), "http" | "https" | "file") {
@@ -2601,6 +2870,8 @@ impl ApplicationHandler<WakerEvent> for App {
             saved_session: RefCell::new(Vec::new()),
             find_result: Rc::new(RefCell::new(None)),
             hello_result: Arc::new(Mutex::new(None)),
+            tab_usage: Rc::new(RefCell::new(HashMap::new())),
+            color_shot: Rc::new(RefCell::new(None)),
             scroll_memory: Rc::new(RefCell::new(HashMap::new())),
             restore_scroll: RefCell::new(HashMap::new()),
             pw_queue: Rc::new(RefCell::new(Vec::new())),
@@ -2656,8 +2927,18 @@ impl ApplicationHandler<WakerEvent> for App {
         if restored.is_empty() {
             lumox.open_tab(start_url.clone());
         } else {
-            for url in restored {
-                lumox.open_tab(newtab::resolve_input(&url));
+            // Spaces and pins come back with the tabs.
+            let meta: Vec<(usize, bool)> =
+                storage::load_json("session_meta.json").unwrap_or_default();
+            let spaces = lumox.settings.borrow().spaces.len().max(1);
+            for (k, url) in restored.iter().enumerate() {
+                lumox.open_tab(newtab::resolve_input(url));
+                if let Some(&(space, pinned)) = meta.get(k) {
+                    if let Some(tab) = lumox.tabs.borrow_mut().last_mut() {
+                        tab.space = space.min(spaces - 1);
+                        tab.pinned = pinned;
+                    }
+                }
             }
             lumox.activate(0);
         }
@@ -2719,6 +3000,32 @@ else{user=document.querySelector('input[autocomplete~=username],input[type=email
 if(user&&!shown(user))user=null;}
 if(user&&!user.value&&u)put(user,u);
 if(pw&&!pw.value)put(pw,p);})"#;
+
+/// The page's weight for the tab tooltip: elements, bytes downloaded,
+/// scripts, images.
+const TAB_USAGE_JS: &str = r#"(function(){var b=0;try{performance.getEntriesByType('resource').forEach(function(e){b+=e.transferSize||e.encodedBodySize||0;});
+var n=performance.getEntriesByType('navigation')[0];if(n)b+=n.transferSize||n.encodedBodySize||0;}catch(e){}
+return document.getElementsByTagName('*').length+','+Math.round(b)+','+document.scripts.length+','+document.images.length;})()"#;
+
+/// The element zapper: a neon outline follows the pointer; a click hides the
+/// element and tells Lumox its selector (kept per site); Esc cancels.
+const ZAPPER_JS: &str = r#"(function(){if(window.__lumoxZap)return;window.__lumoxZap=1;
+var box=document.createElement('div');box.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border-radius:8px;border:2px solid #f43f5e;box-shadow:0 0 0 4000px #00000040,0 0 22px #f43f5e;background:#f43f5e22;transition:all .12s ease;left:0;top:0;width:0;height:0';
+var tip=document.createElement('div');tip.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;font:600 12px Inter,Segoe UI,sans-serif;color:#fff;background:#18131f;border:1px solid #f43f5e88;border-radius:999px;padding:7px 14px;box-shadow:0 0 16px #f43f5e66';
+tip.textContent='Click to hide this element · Esc to cancel';document.documentElement.appendChild(box);document.documentElement.appendChild(tip);var cur=null;
+function ok(s){return /^[A-Za-z][\w-]*$/.test(s);}
+function sel(el){if(el.id&&ok(el.id))return '#'+el.id;var parts=[];while(el&&el.nodeType===1&&el!==document.body&&el!==document.documentElement&&parts.length<5){var p=el.tagName.toLowerCase();
+if(el.id&&ok(el.id)){parts.unshift('#'+el.id);break;}var cls=[].slice.call(el.classList).filter(ok).slice(0,2);if(cls.length)p+='.'+cls.join('.');
+var par=el.parentElement;if(par){var same=[].filter.call(par.children,function(c){return c.tagName===el.tagName;});if(same.length>1)p+=':nth-of-type('+(same.indexOf(el)+1)+')';}
+parts.unshift(p);el=par;}return parts.join(' > ');}
+function move(e){var el=e.target;if(el===box||el===tip)return;cur=el;var r=el.getBoundingClientRect();
+box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';
+tip.style.left=Math.min(e.clientX+16,innerWidth-300)+'px';tip.style.top=Math.min(e.clientY+20,innerHeight-40)+'px';}
+function stop(){document.removeEventListener('mousemove',move,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true);box.remove();tip.remove();window.__lumoxZap=0;}
+function click(e){e.preventDefault();e.stopPropagation();if(!cur)return;var s=sel(cur);cur.style.setProperty('display','none','important');stop();
+new Image().src='https://lumox.internal/zap?host='+encodeURIComponent(location.hostname.replace(/^www\./,''))+'&sel='+encodeURIComponent(s)+'&t='+Date.now();}
+function key(e){if(e.key==='Escape'){e.preventDefault();stop();}}
+document.addEventListener('mousemove',move,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);})()"#;
 
 /// Tells Lumox when an empty card-number field (or a card-name field next to
 /// one) gets focus on a checkout page, and where it is.

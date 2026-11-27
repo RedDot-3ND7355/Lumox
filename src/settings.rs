@@ -108,6 +108,56 @@ pub struct Settings {
     pub battery_saver: bool,
     /// Freeze background tabs early when Windows is running low on memory.
     pub memory_pressure: bool,
+    /// Built-in: dark mode for every site, and sites it leaves alone.
+    pub dark_mode: bool,
+    pub dark_off_sites: String,
+    /// Shields: dismiss cookie banners (rejecting where possible).
+    pub block_cookie_banners: bool,
+    /// Shields: strip tracking parameters and redirect wrappers from links.
+    pub clean_links: bool,
+    /// Built-in: element zapper; hidden elements per site (host, selector).
+    pub zapper: bool,
+    pub zapped: Vec<(String, String)>,
+    /// Built-in: user scripts (Greasemonkey / Tampermonkey style).
+    pub user_scripts_on: bool,
+    pub user_scripts: Vec<UserScriptEntry>,
+    /// Built-in: the neon eyedropper; recently picked colours (#rrggbb).
+    pub color_picker: bool,
+    pub picked_colors: Vec<String>,
+    /// Spaces: separate sets of tabs, each with a name and a colour.
+    pub spaces: Vec<Space>,
+    /// Saved sessions (Command palette › Save snapshot).
+    pub snapshots: Vec<Snapshot>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct UserScriptEntry {
+    pub name: String,
+    /// Match patterns, comma or newline separated: `*://*.example.com/*`, `example.com`.
+    pub matches: String,
+    pub code: String,
+    pub enabled: bool,
+    /// Run when the document is ready instead of at start.
+    pub run_at_end: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Space {
+    pub name: String,
+    /// Index into the space colours (see ui::SPACE_COLORS).
+    pub color: u8,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Snapshot {
+    pub name: String,
+    /// When it was taken (local time text).
+    pub taken: String,
+    /// (address, space index, pinned).
+    pub tabs: Vec<(String, usize, bool)>,
 }
 
 impl Default for Settings {
@@ -162,6 +212,21 @@ impl Default for Settings {
             never_freeze: String::new(),
             battery_saver: true,
             memory_pressure: true,
+            dark_mode: false,
+            dark_off_sites: String::new(),
+            block_cookie_banners: true,
+            clean_links: true,
+            zapper: true,
+            zapped: Vec::new(),
+            user_scripts_on: true,
+            user_scripts: Vec::new(),
+            color_picker: true,
+            picked_colors: Vec::new(),
+            spaces: vec![Space {
+                name: "Personal".into(),
+                color: 0,
+            }],
+            snapshots: Vec::new(),
         }
     }
 }
@@ -209,4 +274,6 @@ pub struct Stats {
     pub net_bps: f64,
     pub history_count: usize,
     pub finished_downloads: usize,
+    pub cookie_banners: u64,
+    pub cleaned_links: u64,
 }

@@ -67,8 +67,8 @@ pub fn horizontal(
     let ctx = ui.ctx().clone();
     let start = ui.cursor().min;
     let time = ui.input(|i| i.time) as f32;
-    let pinned_n = tabs.iter().filter(|t| t.pinned).count();
-    let normal_n = tabs.len() - pinned_n;
+    let pinned_n = tabs.iter().filter(|t| t.visible && t.pinned).count();
+    let normal_n = tabs.iter().filter(|t| t.visible).count() - pinned_n;
     // Leave room for "+", the drag area and the window buttons.
     let avail = (ui.available_width() - 300.0).max(200.0);
     let normal_w = if normal_n == 0 {
@@ -76,7 +76,16 @@ pub fn horizontal(
     } else {
         ((avail - pinned_n as f32 * (PIN_W + GAP)) / normal_n as f32 - GAP).clamp(72.0, TAB_W)
     };
-    let target_w = |t: &TabInfo| if t.pinned { PIN_W } else { normal_w };
+    // Tabs of other spaces fold away to nothing.
+    let target_w = |t: &TabInfo| {
+        if !t.visible {
+            0.0
+        } else if t.pinned {
+            PIN_W
+        } else {
+            normal_w
+        }
+    };
     // Widths grow in from 0 for new tabs.
     let widths: Vec<f32> = tabs
         .iter()
@@ -180,7 +189,10 @@ pub fn horizontal(
     let mut k = 0;
     while k < order.len() {
         let i = order[k];
-        let host = tabs[i].host.clone().filter(|_| !tabs[i].pinned);
+        let host = tabs[i]
+            .host
+            .clone()
+            .filter(|_| !tabs[i].pinned && tabs[i].visible);
         let mut end = k;
         if let Some(h) = &host {
             while end + 1 < order.len()
@@ -298,7 +310,7 @@ pub fn horizontal(
             commands.push(Command::CloseTab(index));
         }
         if response.hovered() && !lifted {
-            tab_tooltip(ui.ctx(), rect, tab, false);
+            tab_tooltip(ui.ctx(), rect, tab, false, commands);
         }
         response.context_menu(|ui| {
             tab_menu(ui, index, tabs.len(), tab, tabs, commands);
@@ -309,7 +321,13 @@ pub fn horizontal(
 
 /// A liquid-glass tooltip with the tab's full title and site, under (or beside)
 /// the hovered tab after a short delay, fading and sliding in with a neon rim.
-pub fn tab_tooltip(ctx: &egui::Context, anchor: Rect, tab: &TabInfo, beside: bool) {
+pub fn tab_tooltip(
+    ctx: &egui::Context,
+    anchor: Rect,
+    tab: &TabInfo,
+    beside: bool,
+    commands: &mut Vec<Command>,
+) {
     let id = Id::new("lumox_tab_tip");
     let now = ctx.input(|i| i.time);
     // Hover start, per tab: the tip shows 0.45 s after the pointer settles on
@@ -325,12 +343,44 @@ pub fn tab_tooltip(ctx: &egui::Context, anchor: Rect, tab: &TabInfo, beside: boo
         return;
     }
     let e = 1.0 - (1.0 - p).powi(3);
+    // Ask for fresh page numbers now and then while the tip is up.
+    if !tab.frozen {
+        let req = id.with(("usage", tab.key));
+        let last: f64 = ctx.data(|d| d.get_temp(req)).unwrap_or(-10.0);
+        if now - last > 3.0 {
+            ctx.data_mut(|d| d.insert_temp(req, now));
+            commands.push(Command::TabUsage(tab.key));
+        }
+    }
     let title = if tab.title.is_empty() {
         "New tab"
     } else {
         tab.title.as_str()
     };
     let host = tab.host.clone().unwrap_or_default();
+    let (state, state_color) = if tab.frozen {
+        (
+            "❄  Frozen · uses no memory",
+            Color32::from_rgb(125, 211, 252),
+        )
+    } else if tab.loading {
+        ("●  Loading…", Color32::from_rgb(34, 211, 238))
+    } else {
+        ("●  Awake", Color32::from_rgb(52, 211, 153))
+    };
+    let usage = tab.usage.filter(|_| !tab.frozen).map(|u| {
+        let size = if u.bytes == 0 {
+            "—".to_string()
+        } else if u.bytes >= 1 << 20 {
+            format!("{:.1} MB", u.bytes as f64 / (1u64 << 20) as f64)
+        } else {
+            format!("{} KB", (u.bytes / 1024).max(1))
+        };
+        (
+            format!("{size} downloaded · {} elements", group(u.elements)),
+            format!("{} scripts · {} images", u.scripts, u.images),
+        )
+    });
     let pos = if beside {
         pos2(anchor.right() + 10.0 + 6.0 * (1.0 - e), anchor.top())
     } else {
@@ -345,27 +395,71 @@ pub fn tab_tooltip(ctx: &egui::Context, anchor: Rect, tab: &TabInfo, beside: boo
             let galley =
                 ui.painter()
                     .layout(title.to_string(), FontId::proportional(13.0), TEXT, 360.0);
-            let w = galley
-                .size()
-                .x
-                .max(if host.is_empty() { 0.0 } else { 120.0 })
-                + 28.0;
-            let h = galley.size().y + if host.is_empty() { 20.0 } else { 38.0 };
+            let extra = 22.0 + if usage.is_some() { 36.0 } else { 0.0 };
+            let w = galley.size().x.max(250.0) + 28.0;
+            let h = galley.size().y + if host.is_empty() { 20.0 } else { 38.0 } + extra;
             let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let painter = ui.painter();
             crate::passwords::glass(painter, r, 14.0);
             draw_beam(painter, r, 14.0, now as f32, 1.0);
             painter.galley(pos2(r.left() + 14.0, r.top() + 10.0), galley.clone(), TEXT);
+            let mut y = r.top() + 10.0 + galley.size().y + 6.0;
             if !host.is_empty() {
                 painter.text(
-                    pos2(r.left() + 14.0, r.bottom() - 11.0),
-                    Align2::LEFT_BOTTOM,
+                    pos2(r.left() + 14.0, y),
+                    Align2::LEFT_TOP,
                     host,
+                    FontId::monospace(11.0),
+                    TEXT_DIM,
+                );
+                y += 18.0;
+            }
+            painter.line_segment(
+                [
+                    pos2(r.left() + 14.0, y + 4.0),
+                    pos2(r.right() - 14.0, y + 4.0),
+                ],
+                egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+            y += 10.0;
+            painter.text(
+                pos2(r.left() + 14.0, y),
+                Align2::LEFT_TOP,
+                state,
+                FontId::proportional(12.0),
+                state_color,
+            );
+            y += 18.0;
+            if let Some((a, b)) = &usage {
+                painter.text(
+                    pos2(r.left() + 14.0, y),
+                    Align2::LEFT_TOP,
+                    a,
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(196, 181, 253),
+                );
+                painter.text(
+                    pos2(r.left() + 14.0, y + 16.0),
+                    Align2::LEFT_TOP,
+                    b,
                     FontId::monospace(11.0),
                     TEXT_DIM,
                 );
             }
         });
+}
+
+/// 12345 → "12,345".
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The vertical tab list (the Vertical Tabs mockup): search, the list with the
@@ -387,6 +481,7 @@ pub fn vertical(
     ui.add_space(10.0);
     let q = search.to_lowercase();
     let shown: Vec<usize> = (0..tabs.len())
+        .filter(|&i| tabs[i].visible)
         .filter(|&i| {
             q.is_empty()
                 || tabs[i].title.to_lowercase().contains(&q)
@@ -409,7 +504,7 @@ pub fn vertical(
     ui.painter().text(
         pos2(dot.x + 12.0, dot.y),
         Align2::LEFT_CENTER,
-        format!("TABS · {}", tabs.len()),
+        format!("TABS · {}", tabs.iter().filter(|t| t.visible).count()),
         FontId::monospace(11.0),
         Color32::from_rgb(139, 139, 149),
     );
@@ -458,7 +553,7 @@ pub fn vertical(
                 commands.push(Command::CloseTab(index));
             }
             if response.hovered() {
-                tab_tooltip(ui.ctx(), rect, tab, true);
+                tab_tooltip(ui.ctx(), rect, tab, true, commands);
             }
             response.context_menu(|ui| {
                 tab_menu(ui, index, tabs.len(), tab, tabs, commands);
@@ -668,6 +763,23 @@ fn tab_menu(
         same_site > 1,
         Command::GroupSite(index),
     );
+    // Move to another space.
+    let spaces = crate::ui::space_names();
+    if spaces.len() > 1 {
+        separator(ui);
+        for (k, name) in spaces.iter().enumerate() {
+            if k != tab.space {
+                item(
+                    ui,
+                    &format!("Move to {name}"),
+                    "",
+                    true,
+                    Command::MoveTabToSpace(index, k),
+                );
+            }
+        }
+        separator(ui);
+    }
     item(ui, "Duplicate", "", true, Command::DuplicateTab(index));
     item(
         ui,

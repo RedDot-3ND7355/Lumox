@@ -565,6 +565,8 @@ fn context_menu(
     if let Some(url) = page_url {
         extras.push(("Bookmark this page".into(), Command::ToggleBookmark));
         extras.push(("Print…".into(), Command::OpenPrint));
+        extras.push(("Hide an element…".into(), Command::Zap));
+        extras.push(("Pick a colour…".into(), Command::PickColor));
         let _ = url;
     }
     if !extras.is_empty() {

@@ -202,3 +202,75 @@ fn request_type(destination: &str, url: &str) -> &'static str {
         _ => "other",
     }
 }
+
+/// Tracking link cleaner: the address without tracking parameters, and with
+/// redirect wrappers (Google, Facebook, Reddit, …) unwrapped. None when the
+/// address is already clean.
+pub fn clean_url(url: &url::Url) -> Option<url::Url> {
+    // Redirect wrappers: the real address is in a query parameter.
+    let host = url.host_str().unwrap_or("").trim_start_matches("www.");
+    let wrapped = match (host, url.path()) {
+        ("google.com", "/url") | ("google.ca", "/url") => Some("q"),
+        ("l.facebook.com", "/l.php") | ("lm.facebook.com", "/l.php") => Some("u"),
+        ("out.reddit.com", _) => Some("url"),
+        ("l.instagram.com", _) => Some("u"),
+        ("t.umblr.com", "/redirect") => Some("z"),
+        ("youtube.com", "/redirect") => Some("q"),
+        ("steamcommunity.com", "/linkfilter/") => Some("url"),
+        _ => None,
+    };
+    if let Some(key) = wrapped {
+        if let Some(target) = url
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| url::Url::parse(&v).ok())
+        {
+            if matches!(target.scheme(), "http" | "https") {
+                return Some(clean_url(&target).unwrap_or(target));
+            }
+        }
+    }
+    const EXACT: [&str; 22] = [
+        "fbclid",
+        "gclid",
+        "gclsrc",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_eid",
+        "mc_cid",
+        "igshid",
+        "igsh",
+        "yclid",
+        "_hsenc",
+        "_hsmi",
+        "mkt_tok",
+        "twclid",
+        "ttclid",
+        "srsltid",
+        "oly_enc_id",
+        "oly_anon_id",
+        "vero_id",
+        "_openstat",
+    ];
+    let is_tracking = |k: &str| {
+        let k = k.to_ascii_lowercase();
+        k.starts_with("utm_") || k.starts_with("pk_") || EXACT.contains(&k.as_str())
+    };
+    if !url.query_pairs().any(|(k, _)| is_tracking(&k)) {
+        return None;
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !is_tracking(k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut clean = url.clone();
+    if kept.is_empty() {
+        clean.set_query(None);
+    } else {
+        clean.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    Some(clean)
+}

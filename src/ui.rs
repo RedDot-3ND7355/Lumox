@@ -143,6 +143,25 @@ pub enum Command {
     /// (query, direction: 0 = new search from the top, 1 = next, -1 = previous).
     FindNext(String, i32),
     CloseFind,
+    /// Command palette (Ctrl+K).
+    OpenPalette,
+    FreezeAll,
+    ToggleDark,
+    /// Element zapper: pick an element on the page to hide.
+    Zap,
+    /// Neon eyedropper.
+    PickColor,
+    /// Remember a picked colour (#rrggbb).
+    RememberColor(String),
+    SwitchSpace(usize),
+    NewSpace(String),
+    DeleteSpace(usize),
+    MoveTabToSpace(usize, usize),
+    SaveSnapshot(String),
+    RestoreSnapshot(usize),
+    DeleteSnapshot(usize),
+    /// Read a tab's page weight for its tooltip.
+    TabUsage(u64),
     /// Split view: send keys and toolbar actions to the right (true) or left pane.
     FocusPane(bool),
 }
@@ -158,6 +177,48 @@ pub struct TabInfo {
     /// Key of this tab's favicon texture (see `Chrome::set_favicon`).
     pub key: u64,
     pub pinned: bool,
+    /// Which space the tab belongs to, and whether that's the space on screen.
+    pub space: usize,
+    pub visible: bool,
+    /// Page weight readings for the tab tooltip (see Command::TabUsage).
+    pub usage: Option<TabUsage>,
+}
+
+/// What the tab tooltip shows about a tab's page. Servo runs every tab in one
+/// process, so these are the page's own numbers, not a per-tab RAM figure.
+#[derive(Clone, Copy, Default)]
+pub struct TabUsage {
+    pub elements: u64,
+    pub bytes: u64,
+    pub scripts: u64,
+    pub images: u64,
+}
+
+/// Colours a space can wear.
+pub const SPACE_COLORS: [Color32; 6] = [
+    Color32::from_rgb(139, 92, 246),
+    Color32::from_rgb(34, 211, 238),
+    Color32::from_rgb(52, 211, 153),
+    Color32::from_rgb(245, 158, 11),
+    Color32::from_rgb(236, 72, 153),
+    Color32::from_rgb(59, 130, 246),
+];
+
+thread_local! {
+    /// The spaces' names, for menus drawn without the settings at hand.
+    static SPACE_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn space_names() -> Vec<String> {
+    SPACE_NAMES.with(|s| s.borrow().clone())
+}
+
+pub(crate) fn set_space_names(names: Vec<String>) {
+    SPACE_NAMES.with(|s| *s.borrow_mut() = names);
+}
+
+pub(crate) fn space_color(i: u8) -> Color32 {
+    SPACE_COLORS[i as usize % SPACE_COLORS.len()]
 }
 
 pub struct Chrome {
@@ -216,6 +277,10 @@ pub struct Chrome {
     login_picker: Option<(Vec<String>, Rect)>,
     login_picker_rect: Rect,
     card_picker: Option<crate::wallet::CardPicker>,
+    palette: Option<crate::palette::Palette>,
+    eyedropper: Option<crate::eyedropper::Eyedropper>,
+    /// The space on screen (set by the app each frame).
+    active_space: usize,
 }
 
 /// The second pane of split view, for drawing.
@@ -303,6 +368,9 @@ impl Chrome {
             login_picker: None,
             login_picker_rect: Rect::NOTHING,
             card_picker: None,
+            palette: None,
+            eyedropper: None,
+            active_space: 0,
         }
     }
 
@@ -328,6 +396,8 @@ impl Chrome {
             || self.app_menu.is_open()
             || self.popovers.is_open()
             || self.card_picker.is_some()
+            || self.palette.is_some()
+            || self.eyedropper.is_some()
     }
 
     pub fn surrender_focus(&self) {
@@ -359,6 +429,8 @@ impl Chrome {
                 .card_picker
                 .as_ref()
                 .is_some_and(|c| c.rect.contains(p))
+            || self.palette.is_some()
+            || self.eyedropper.is_some()
             || self
                 .egui
                 .egui_ctx
@@ -441,6 +513,24 @@ impl Chrome {
             anchor,
             time,
         );
+    }
+
+    /// Ctrl+K.
+    pub fn open_palette(&mut self) {
+        self.palette = if self.palette.is_some() {
+            None
+        } else {
+            Some(crate::palette::Palette::new(""))
+        };
+    }
+
+    /// A screenshot of the page arrived: start the eyedropper over it.
+    pub fn open_eyedropper(&mut self, width: usize, height: usize, rgba: Vec<u8>) {
+        self.eyedropper = Some(crate::eyedropper::Eyedropper::new(width, height, rgba));
+    }
+
+    pub fn set_active_space(&mut self, space: usize) {
+        self.active_space = space;
     }
 
     /// A checkout form's card field: offer the saved cards.
@@ -668,6 +758,9 @@ impl Chrome {
             login_picker,
             login_picker_rect,
             card_picker,
+            palette,
+            eyedropper,
+            active_space,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -699,6 +792,8 @@ impl Chrome {
                 .show_inside(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        set_space_names(settings.spaces.iter().map(|s| s.name.clone()).collect());
+                        space_pill(ui, settings, *active_space, tabs, &mut commands);
                         if !settings.vertical_tabs {
                             crate::tabs::horizontal(ui, tabs, active, favicons, &mut commands);
                             if icon_button(ui, Icon::Plus, "New tab").clicked() {
@@ -1145,6 +1240,41 @@ impl Chrome {
                     find_text.clear();
                     find_result.clear();
                     commands.push(Command::CloseFind);
+                }
+            }
+            // Neon eyedropper over the page.
+            if let Some(dropper) = eyedropper.as_mut() {
+                use crate::eyedropper::EyedropperOut;
+                match dropper.show(ctx, content_rect, &settings.picked_colors) {
+                    EyedropperOut::Open => {}
+                    EyedropperOut::Closed => *eyedropper = None,
+                    EyedropperOut::Picked(c) => commands.push(Command::RememberColor(c)),
+                }
+            }
+            // Command palette.
+            if let Some(p) = palette.as_mut() {
+                use crate::palette::PaletteOut;
+                let size = window.inner_size();
+                let ppp = ctx.pixels_per_point();
+                let screen = Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(size.width as f32 / ppp, size.height as f32 / ppp),
+                );
+                match p.show(
+                    ctx,
+                    screen,
+                    tabs,
+                    settings,
+                    *active_space,
+                    bookmarks,
+                    history,
+                ) {
+                    PaletteOut::Open => {}
+                    PaletteOut::Closed => *palette = None,
+                    PaletteOut::Run(cmd) => {
+                        *palette = None;
+                        commands.push(cmd);
+                    }
                 }
             }
             // Saved cards for a checkout form.
@@ -2071,6 +2201,203 @@ pub fn mark_popup(ui: &egui::Ui) {
 
 /// "Private" (or "Guest") pill from the Private mockup. In a normal window it's
 /// a button that opens a private window.
+/// The space switcher at the start of the tab strip: the space's colour as a
+/// glowing dot and its name. Click for the list of spaces, renaming, a new
+/// space or deleting this one.
+fn space_pill(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    active: usize,
+    tabs: &[TabInfo],
+    commands: &mut Vec<Command>,
+) {
+    let Some(space) = settings.spaces.get(active).cloned() else {
+        return;
+    };
+    let color = space_color(space.color);
+    let label = truncate(&space.name, 14);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.clone(), FontId::new(12.5, semibold()), TEXT)
+        .size()
+        .x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 40.0, 30.0), Sense::click());
+    let painter = ui.painter().clone();
+    let lit = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.2);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(15),
+        with_alpha(color, (22.0 + 20.0 * lit) as u8),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(15),
+        Stroke::new(1.0_f32, with_alpha(color, 110)),
+        StrokeKind::Inside,
+    );
+    let dot = pos2(rect.left() + 16.0, rect.center().y);
+    let g = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 10,
+        spread: 0,
+        color: with_alpha(color, 200),
+    };
+    painter.add(g.as_shape(Rect::from_center_size(dot, vec2(8.0, 8.0)), 4u8));
+    painter.circle_filled(dot, 4.5, color);
+    painter.text(
+        pos2(dot.x + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(12.5, semibold()),
+        TEXT,
+    );
+    let open_id = Id::new("lumox_space_menu");
+    let mut open: bool = ui.ctx().data(|d| d.get_temp(open_id)).unwrap_or(false);
+    if resp.clicked() {
+        open = !open;
+    }
+    if open {
+        const ROW: f32 = 40.0;
+        let n = settings.spaces.len();
+        let menu = Rect::from_min_size(
+            rect.left_bottom() + vec2(0.0, 8.0),
+            vec2(260.0, 70.0 + n as f32 * ROW + 2.0 * ROW + 16.0),
+        );
+        egui::Area::new(Id::new("lumox_space_menu_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.min)
+            .show(ui.ctx(), |ui| {
+                let (r, _) = ui.allocate_exact_size(menu.size(), Sense::hover());
+                let painter = ui.painter().clone();
+                crate::passwords::glass(&painter, r, 18.0);
+                draw_beam(&painter, r, 18.0, ui.input(|i| i.time) as f32, 1.0);
+                painter.text(
+                    pos2(r.left() + 16.0, r.top() + 20.0),
+                    Align2::LEFT_CENTER,
+                    "THIS SPACE",
+                    FontId::monospace(10.5),
+                    TEXT_DIM,
+                );
+                let field = Rect::from_min_size(
+                    pos2(r.left() + 12.0, r.top() + 34.0),
+                    vec2(r.width() - 24.0, 32.0),
+                );
+                painter.rect_filled(field, CornerRadius::same(12), Color32::from_black_alpha(80));
+                painter.rect_stroke(
+                    field,
+                    CornerRadius::same(12),
+                    Stroke::new(1.0_f32, with_alpha(color, 90)),
+                    StrokeKind::Inside,
+                );
+                if let Some(s) = settings.spaces.get_mut(active) {
+                    crate::page_controls::bare_edit(
+                        ui,
+                        field.shrink2(vec2(12.0, 7.0)),
+                        "lumox_space_name",
+                        &mut s.name,
+                        FontId::proportional(13.5),
+                    );
+                }
+                let mut y = field.bottom() + 8.0;
+                for k in 0..n {
+                    let row =
+                        Rect::from_min_size(pos2(r.left() + 6.0, y), vec2(r.width() - 12.0, ROW));
+                    let rr = ui.interact(row, Id::new(("lumox_space_row", k)), Sense::click());
+                    if rr.hovered() || k == active {
+                        painter.rect_filled(
+                            row,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if k == active { 16 } else { 10 },
+                            ),
+                        );
+                    }
+                    let c = space_color(settings.spaces[k].color);
+                    painter.circle_filled(pos2(row.left() + 18.0, row.center().y), 5.0, c);
+                    painter.text(
+                        pos2(row.left() + 34.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        truncate(&settings.spaces[k].name, 22),
+                        FontId::proportional(13.5),
+                        TEXT,
+                    );
+                    let count = tabs.iter().filter(|t| t.space == k).count();
+                    painter.text(
+                        pos2(row.right() - 12.0, row.center().y),
+                        Align2::RIGHT_CENTER,
+                        count.to_string(),
+                        FontId::monospace(11.0),
+                        TEXT_DIM,
+                    );
+                    if rr.clicked() && k != active {
+                        commands.push(Command::SwitchSpace(k));
+                        open = false;
+                    }
+                    y += ROW;
+                }
+                let add = Rect::from_min_size(pos2(r.left() + 6.0, y), vec2(r.width() - 12.0, ROW));
+                let ar = ui.interact(add, Id::new("lumox_space_add"), Sense::click());
+                if ar.hovered() {
+                    painter.rect_filled(
+                        add,
+                        CornerRadius::same(12),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                    );
+                }
+                painter.text(
+                    pos2(add.left() + 12.0, add.center().y),
+                    Align2::LEFT_CENTER,
+                    "+  New space",
+                    FontId::proportional(13.5),
+                    Color32::from_rgb(196, 181, 253),
+                );
+                if ar.clicked() {
+                    commands.push(Command::NewSpace(format!("Space {}", n + 1)));
+                    open = false;
+                }
+                let del =
+                    Rect::from_min_size(pos2(r.left() + 6.0, y + ROW), vec2(r.width() - 12.0, ROW));
+                if n > 1 {
+                    let dr = ui.interact(del, Id::new("lumox_space_del"), Sense::click());
+                    if dr.hovered() {
+                        painter.rect_filled(
+                            del,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(244, 63, 94, 30),
+                        );
+                    }
+                    painter.text(
+                        pos2(del.left() + 12.0, del.center().y),
+                        Align2::LEFT_CENTER,
+                        "Delete this space (tabs move to the first)",
+                        FontId::proportional(12.5),
+                        Color32::from_rgb(251, 113, 133),
+                    );
+                    if dr.clicked() {
+                        commands.push(Command::DeleteSpace(active));
+                        open = false;
+                    }
+                }
+                crate::ui::mark_popup(ui);
+                let outside = ui.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !r.contains(p) && !rect.contains(p))
+                });
+                if outside {
+                    open = false;
+                }
+            });
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+}
+
 /// Width of the Private/Guest badge: 34 px icon + label + 14 px.
 fn mode_pill_width(ui: &egui::Ui) -> f32 {
     let label = if crate::storage::mode() == crate::storage::Mode::Guest {

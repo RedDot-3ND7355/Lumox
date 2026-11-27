@@ -18,13 +18,14 @@ use crate::sidebar::Panel as SidePanel;
 use crate::ui::{semibold, with_alpha, PALETTES, RIM, TEXT};
 
 /// The mockup's sections, in its order.
-const SECTIONS: [&str; 16] = [
+const SECTIONS: [&str; 17] = [
     "You and sync",
     "Autofill and passwords",
     "Privacy and security",
     "Performance",
     "Appearance",
     "Built-in extensions",
+    "User scripts",
     "Search engine",
     "Default browser",
     "On startup",
@@ -38,13 +39,14 @@ const SECTIONS: [&str; 16] = [
 ];
 
 /// Words that find each section from the search box (besides its name).
-const KEYWORDS: [&str; 16] = [
+const KEYWORDS: [&str; 17] = [
     "profile sync account import name",
     "password autofill vault generator payment address",
     "privacy cookies clear browsing data cleaner shields site data close",
     "performance memory freeze tab ram cpu saver limit",
     "theme colour color rim glow motion glass blur tab layout",
-    "ad block adblock tracker filter easylist easyprivacy fanboy acceptable custom pop-up popup smooth scroll neon controls miner crypto",
+    "ad block adblock tracker filter easylist easyprivacy fanboy acceptable custom pop-up popup smooth scroll neon controls miner crypto dark mode cookie banner tracking link cleaner zapper element colour color picker eyedropper",
+    "user scripts greasemonkey tampermonkey userscript javascript",
     "search engine duckduckgo google bing brave",
     "default browser",
     "startup start continue session page",
@@ -65,6 +67,9 @@ pub struct SettingsPage {
     /// Open custom-filters editor (with its draft text).
     custom_editor: Option<String>,
     confirm_reset: bool,
+    /// The user script being edited.
+    script_edit: Option<usize>,
+    script_note: Option<String>,
 }
 
 pub enum SettingsAction {
@@ -741,7 +746,184 @@ impl SettingsPage {
                         true,
                     );
                 });
-                note(ui, "Pop-up blocking and neon controls apply to pages you load after changing them.");
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Dark mode for every site",
+                        "Gives light sites a dark palette. Sites that are already dark are left alone.",
+                        "lumox_set_dark",
+                        &mut s.dark_mode,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Keep these sites light",
+                        "Comma-separated, e.g. maps.example.com, docs.example.com",
+                        false,
+                        |ui| {
+                            text_field(
+                                ui,
+                                "lumox_set_dark_off",
+                                &mut s.dark_off_sites,
+                                "site.com, other.com",
+                                260.0,
+                            );
+                        },
+                    );
+                    toggle_row(
+                        ui,
+                        "Cookie banner blocker (Shields)",
+                        "Clicks \"reject\" or \"only necessary\" where a banner offers it, and hides the rest",
+                        "lumox_set_cookies",
+                        &mut s.block_cookie_banners,
+                        false,
+                    );
+                    toggle_row(
+                        ui,
+                        "Tracking link cleaner (Shields)",
+                        "Removes utm_, fbclid, gclid and similar from addresses, and skips redirect wrappers",
+                        "lumox_set_links",
+                        &mut s.clean_links,
+                        false,
+                    );
+                    toggle_row(
+                        ui,
+                        "Colour picker",
+                        "Right-click a page › Pick a colour…, or Ctrl+K › Pick a colour",
+                        "lumox_set_picker",
+                        &mut s.color_picker,
+                        false,
+                    );
+                    toggle_row(
+                        ui,
+                        "Element zapper",
+                        "Right-click a page › Hide an element… · hidden elements stay hidden on that site",
+                        "lumox_set_zapper",
+                        &mut s.zapper,
+                        s.zapped.is_empty(),
+                    );
+                    let mut forget = None;
+                    let total = s.zapped.len();
+                    for (k, (host, sel)) in s.zapped.iter().enumerate() {
+                        let title = host.clone();
+                        let sub = crate::ui::truncate(sel, 60);
+                        ui.push_id(("lumox_zapped", k), |ui| {
+                            row(ui, &title, &sub, k + 1 == total, |ui| {
+                                if pill(ui, "Show again", true) {
+                                    forget = Some(k);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(k) = forget {
+                        s.zapped.remove(k);
+                    }
+                });
+                note(ui, "Pop-up blocking, neon controls, dark mode and the zapper apply to pages you load after changing them.");
+            }
+            "User scripts" => {
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "User scripts",
+                        "Run your own JavaScript on the sites you choose. GM_addStyle, GM_setValue and GM_getValue work; other GM_ functions don't.",
+                        "lumox_set_us",
+                        &mut s.user_scripts_on,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Add a script",
+                        "Write one, or import a .user.js file from Greasy Fork or OpenUserJS",
+                        true,
+                        |ui| {
+                            if pill(ui, "Import .user.js", true) {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("User script", &["js"])
+                                    .set_title("Import a user script")
+                                    .pick_file()
+                                {
+                                    match std::fs::read_to_string(&path) {
+                                        Ok(text) => {
+                                            s.user_scripts.push(parse_user_script(&text));
+                                            self.script_edit = Some(s.user_scripts.len() - 1);
+                                            self.script_note = None;
+                                        }
+                                        Err(e) => {
+                                            self.script_note =
+                                                Some(format!("Couldn't read it: {e}"))
+                                        }
+                                    }
+                                }
+                            }
+                            if pill(ui, "New script", true) {
+                                s.user_scripts.push(crate::settings::UserScriptEntry {
+                                    name: "My script".into(),
+                                    matches: "example.com".into(),
+                                    code: "// Runs on matching pages.\n".into(),
+                                    enabled: true,
+                                    run_at_end: true,
+                                });
+                                self.script_edit = Some(s.user_scripts.len() - 1);
+                            }
+                        },
+                    );
+                });
+                if let Some(n) = &self.script_note {
+                    note(ui, n);
+                }
+                let mut remove = None;
+                let count = s.user_scripts.len();
+                for k in 0..count {
+                    let editing = self.script_edit == Some(k);
+                    ui.push_id(("lumox_us", k), |ui| {
+                        card(ui, |ui| {
+                            let script = &mut s.user_scripts[k];
+                            let title = if script.name.is_empty() { "Untitled script".to_string() } else { script.name.clone() };
+                            let sub = format!("Runs on: {}", if script.matches.trim().is_empty() { "every site".into() } else { script.matches.replace('\n', ", ") });
+                            toggle_row(ui, &title, &sub, "lumox_us_on", &mut script.enabled, !editing);
+                            if editing {
+                                row(ui, "Name", "", false, |ui| {
+                                    text_field(ui, "lumox_us_name", &mut script.name, "Script name", 320.0);
+                                });
+                                row(ui, "Runs on", "Sites or match patterns, comma-separated: example.com, *://*.example.org/*", false, |ui| {
+                                    text_field(ui, "lumox_us_match", &mut script.matches, "example.com", 320.0);
+                                });
+                                toggle_row(ui, "Wait for the page", "Run when the document is ready (Greasemonkey's document-end)", "lumox_us_end", &mut script.run_at_end, false);
+                                ui.add_space(12.0);
+                                egui::Frame::default()
+                                    .fill(egui::Color32::from_black_alpha(90))
+                                    .corner_radius(egui::CornerRadius::same(14))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(96, 165, 250, 70)))
+                                    .inner_margin(egui::Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut script.code)
+                                                .id(Id::new(("lumox_us_code", k)))
+                                                .code_editor()
+                                                .frame(egui::Frame::NONE)
+                                                .desired_rows(14)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                                ui.add_space(10.0);
+                            }
+                            row(ui, "", "", true, |ui| {
+                                if pill(ui, "Delete", true) {
+                                    remove = Some(k);
+                                }
+                                if pill(ui, if editing { "Done" } else { "Edit" }, true) {
+                                    self.script_edit = if editing { None } else { Some(k) };
+                                }
+                            });
+                        });
+                    });
+                }
+                if let Some(k) = remove {
+                    s.user_scripts.remove(k);
+                    self.script_edit = None;
+                }
+                note(ui, "Scripts apply to pages you load after saving. Only add scripts you trust: they can read and change everything on the sites they run on.");
             }
             "Search engine" => {
                 card(ui, |ui| {
@@ -1608,5 +1790,41 @@ fn section_icon(painter: &egui::Painter, i: usize, c: Pos2, color: Color32) {
             line(&[(12.0, 11.0), (12.0, 16.0)]);
             painter.circle_filled(p(12.0, 8.0), 1.2, color);
         }
+    }
+}
+
+/// A Greasemonkey / Tampermonkey script: name, @match / @include lines and
+/// @run-at from its metadata block; the whole file is the code.
+fn parse_user_script(text: &str) -> crate::settings::UserScriptEntry {
+    let mut name = String::new();
+    let mut matches = Vec::new();
+    let mut run_at_end = true;
+    for line in text.lines() {
+        let line = line.trim_start_matches('/').trim();
+        let Some(rest) = line.strip_prefix('@') else {
+            continue;
+        };
+        let (key, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let value = value.trim();
+        match key {
+            "name" if name.is_empty() => name = value.to_string(),
+            "match" | "include" => matches.push(value.to_string()),
+            "run-at" => run_at_end = value != "document-start",
+            _ => {}
+        }
+        if line.starts_with("==/UserScript==") {
+            break;
+        }
+    }
+    crate::settings::UserScriptEntry {
+        name: if name.is_empty() {
+            "Imported script".into()
+        } else {
+            name
+        },
+        matches: matches.join(", "),
+        code: text.to_string(),
+        enabled: true,
+        run_at_end,
     }
 }
