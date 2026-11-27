@@ -389,6 +389,27 @@ impl SettingsPage {
                         &mut s.efficiency,
                         false,
                     );
+                    let battery_sub = if crate::system::on_battery() && s.battery_saver {
+                        "On battery now: Efficiency mode is on"
+                    } else {
+                        "Turns on Efficiency mode while your laptop is unplugged"
+                    };
+                    toggle_row(
+                        ui,
+                        "Battery saver",
+                        battery_sub,
+                        "lumox_set_battery",
+                        &mut s.battery_saver,
+                        false,
+                    );
+                    toggle_row(
+                        ui,
+                        "Free memory when Windows runs low",
+                        "Freezes the least-used background tabs when memory is over 85% full",
+                        "lumox_set_mempressure",
+                        &mut s.memory_pressure,
+                        false,
+                    );
                     row(
                         ui,
                         "Never freeze these sites",

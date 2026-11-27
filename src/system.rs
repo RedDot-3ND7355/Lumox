@@ -160,3 +160,46 @@ pub fn set_cpu_cap(percent: Option<u32>) {
         let _ = percent;
     }
 }
+
+/// How full Windows' memory is, in percent (0 when unknown).
+pub fn memory_load_percent() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: a zeroed MEMORYSTATUSEX with dwLength set is what the call expects.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut status) != 0 {
+                return status.dwMemoryLoad;
+            }
+        }
+    }
+    0
+}
+
+static ON_BATTERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Check the power source (call now and then); `on_battery()` reads the result.
+pub fn refresh_power() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        // SAFETY: GetSystemPowerStatus fills the struct we pass.
+        unsafe {
+            let mut status: SYSTEM_POWER_STATUS = std::mem::zeroed();
+            if GetSystemPowerStatus(&mut status) != 0 {
+                // ACLineStatus: 0 unplugged, 1 plugged in, 255 unknown (desktops).
+                ON_BATTERY.store(
+                    status.ACLineStatus == 0,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+}
+
+/// Running on battery (a laptop that's unplugged).
+pub fn on_battery() -> bool {
+    ON_BATTERY.load(std::sync::atomic::Ordering::Relaxed)
+}

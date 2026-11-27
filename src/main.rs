@@ -44,6 +44,7 @@ mod vault;
 mod welcome;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::error::Error;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -240,6 +241,10 @@ struct Lumox {
     closed: RefCell<Vec<Url>>,
     /// The tab list last written to session.json.
     saved_session: RefCell<Vec<String>>,
+    /// Last known scroll position of loaded tabs (by tab key).
+    scroll_memory: Rc<RefCell<HashMap<u64, (f64, f64)>>>,
+    /// Frozen tabs' scroll positions, put back when the page loads again.
+    restore_scroll: RefCell<HashMap<u64, (f64, f64)>>,
     /// Find in page: the answer from the page ("3/12").
     find_result: Rc<RefCell<Option<String>>>,
     /// Sign-in forms that were submitted: (page, JSON with site/user/pass).
@@ -572,6 +577,57 @@ impl Lumox {
         }
     }
 
+    /// Note where the visible page(s) are scrolled to (for hibernation).
+    /// Hidden tabs can't scroll, so their last reading stays right, and
+    /// their pages aren't woken just to ask.
+    fn remember_scroll(&self) {
+        let active = self.active.get();
+        let split_key = self.split.get().map(|s| s.key);
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            if i != active && Some(tab.key) != split_key {
+                continue;
+            }
+            let Some(webview) = tab.webview.as_ref() else {
+                continue;
+            };
+            if webview.url().is_none_or(|u| newtab::is_new_tab(&u)) {
+                continue;
+            }
+            let memory = self.scroll_memory.clone();
+            let key = tab.key;
+            webview.evaluate_javascript(
+                "scrollX + ',' + scrollY",
+                move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                    if let Ok(servo::JSValue::String(s)) = r {
+                        let mut parts = s.split(',').filter_map(|v| v.parse::<f64>().ok());
+                        if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
+                            if x > 0.0 || y > 0.0 {
+                                memory.borrow_mut().insert(key, (x, y));
+                            } else {
+                                memory.borrow_mut().remove(&key);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    /// A frozen tab's page finished loading again: scroll back to where it was.
+    fn restore_scroll_for(&self, webview: &WebView) {
+        let key = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.webview.as_ref().is_some_and(|w| w.id() == webview.id()))
+            .map(|t| t.key);
+        let Some(key) = key else { return };
+        let Some((x, y)) = self.restore_scroll.borrow_mut().remove(&key) else {
+            return;
+        };
+        webview.evaluate_javascript(format!("scrollTo({x},{y})"), |_| {});
+    }
+
     /// Reorder: move the tab at `from` so it ends up at index `to`.
     fn move_tab(&self, from: usize, to: usize) {
         let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
@@ -724,6 +780,10 @@ impl Lumox {
         if let Some(tab) = tabs.get_mut(index) {
             if !tab.is_frozen() {
                 tab.refresh();
+                // Hibernate: reopen at the same spot later.
+                if let Some(pos) = self.scroll_memory.borrow_mut().remove(&tab.key) {
+                    self.restore_scroll.borrow_mut().insert(tab.key, pos);
+                }
                 tab.webview = None; // drops the page and frees its memory
                 info!("Froze tab {index}: {}", tab.title);
             }
@@ -773,10 +833,12 @@ impl Lumox {
             return;
         }
         self.last_housekeeping.set(now);
+        system::refresh_power();
+        self.remember_scroll();
 
         let (auto_freeze, idle, limit, low_priority, never) = {
             let s = self.settings.borrow();
-            let minutes = if s.efficiency {
+            let minutes = if s.efficient() {
                 s.freeze_after_minutes.min(5)
             } else {
                 s.freeze_after_minutes
@@ -788,10 +850,10 @@ impl Lumox {
                 .filter(|h| !h.is_empty())
                 .collect();
             (
-                s.auto_freeze || s.efficiency,
+                s.auto_freeze || s.efficient(),
                 Duration::from_secs(minutes as u64 * 60),
                 s.tab_limit_enabled.then_some(s.tab_limit.max(1) as usize),
-                s.low_cpu_priority || s.efficiency,
+                s.low_cpu_priority || s.efficient(),
                 never,
             )
         };
@@ -826,6 +888,28 @@ impl Lumox {
                 .map(|(i, _)| i)
                 .collect();
             for i in idle_tabs {
+                self.freeze(i);
+            }
+        }
+
+        // Windows is low on memory: freeze the least recently used background
+        // tab (one per check, so it eases off as soon as there's room).
+        if self.settings.borrow().memory_pressure && system::memory_load_percent() >= 85 {
+            let candidate = self
+                .tabs
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| {
+                    *i != active
+                        && !t.is_frozen()
+                        && !awake(t)
+                        && now.duration_since(t.last_active) >= Duration::from_secs(30)
+                })
+                .min_by_key(|(_, t)| t.last_active)
+                .map(|(i, _)| i);
+            if let Some(i) = candidate {
+                info!("Windows is low on memory: freezing tab {i}");
                 self.freeze(i);
             }
         }
@@ -2103,6 +2187,7 @@ impl WebViewDelegate for Lumox {
         }
         if matches!(status, LoadStatus::Complete) {
             self.autofill(&webview);
+            self.restore_scroll_for(&webview);
         }
         if matches!(status, LoadStatus::Complete) && storage::mode() == storage::Mode::Normal {
             if let Some(url) = webview.url() {
@@ -2352,6 +2437,8 @@ impl ApplicationHandler<WakerEvent> for App {
             closed: RefCell::new(Vec::new()),
             saved_session: RefCell::new(Vec::new()),
             find_result: Rc::new(RefCell::new(None)),
+            scroll_memory: Rc::new(RefCell::new(HashMap::new())),
+            restore_scroll: RefCell::new(HashMap::new()),
             pw_queue: Rc::new(RefCell::new(Vec::new())),
             window_focused: Cell::new(true),
             print_shot: Rc::new(RefCell::new(None)),
@@ -2428,14 +2515,19 @@ impl ApplicationHandler<WakerEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         let App::Running(lumox) = self else { return };
+        // Freezing, battery and memory checks run even while nothing is redrawn.
+        lumox.housekeeping();
+        let housekeeping_due = lumox.last_housekeeping.get() + HOUSEKEEPING_INTERVAL;
         match lumox.next_ambient.get() {
             Some(due) if std::time::Instant::now() >= due => {
                 lumox.next_ambient.set(None);
                 lumox.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Some(due) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(due.min(housekeeping_due)))
+            }
+            None => event_loop.set_control_flow(ControlFlow::WaitUntil(housekeeping_due)),
         }
     }
 

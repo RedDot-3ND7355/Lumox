@@ -104,6 +104,10 @@ pub struct Settings {
     pub efficiency: bool,
     /// Sites whose tabs never freeze (comma-separated hosts).
     pub never_freeze: String,
+    /// Turn Efficiency mode on automatically while a laptop is unplugged.
+    pub battery_saver: bool,
+    /// Freeze background tabs early when Windows is running low on memory.
+    pub memory_pressure: bool,
 }
 
 impl Default for Settings {
@@ -156,14 +160,21 @@ impl Default for Settings {
             autofill: true,
             efficiency: false,
             never_freeze: String::new(),
+            battery_saver: true,
+            memory_pressure: true,
         }
     }
 }
 
 impl Settings {
     /// Motion as applied: Efficiency mode turns animations off.
+    /// Efficiency mode, switched on by hand or by Battery saver.
+    pub fn efficient(&self) -> bool {
+        self.efficiency || (self.battery_saver && crate::system::on_battery())
+    }
+
     pub fn effective_motion(&self) -> u8 {
-        if self.efficiency {
+        if self.efficient() {
             2
         } else {
             self.motion
