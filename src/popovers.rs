@@ -25,7 +25,12 @@ pub struct SiteSummary {
 
 pub enum Popover {
     SiteInfo(SiteSummary),
-    Bookmark { url: String, title: String },
+    Bookmark {
+        url: String,
+        title: String,
+    },
+    /// Downloads list (empty until Servo's download support lands).
+    Downloads,
 }
 
 #[derive(Default)]
@@ -57,6 +62,7 @@ impl Popovers {
         let height = match self.current.as_ref()? {
             Popover::SiteInfo(_) => 290.0,
             Popover::Bookmark { .. } => 250.0,
+            Popover::Downloads => 170.0,
         };
         Some(Rect::from_min_size(self.anchor, vec2(340.0, height)))
     }
@@ -287,6 +293,45 @@ impl Popovers {
                         if pages::white_pill(ui, done, "lumox_pop_done", "Done").clicked() {
                             close = true;
                         }
+                    }
+                    Some(Popover::Downloads) => {
+                        painter.text(
+                            inner.left_top(),
+                            Align2::LEFT_TOP,
+                            "DOWNLOADS",
+                            FontId::monospace(11.0),
+                            LABEL,
+                        );
+                        // Empty state: a soft arrow tray and a note.
+                        let c = pos2(inner.center().x, inner.top() + 52.0);
+                        let s = Stroke::new(1.8_f32, Color32::from_rgb(139, 92, 246));
+                        painter.line_segment([pos2(c.x, c.y - 14.0), pos2(c.x, c.y + 6.0)], s);
+                        painter.line(
+                            vec![
+                                pos2(c.x - 8.0, c.y - 2.0),
+                                pos2(c.x, c.y + 6.0),
+                                pos2(c.x + 8.0, c.y - 2.0),
+                            ],
+                            s,
+                        );
+                        painter.line_segment(
+                            [pos2(c.x - 12.0, c.y + 14.0), pos2(c.x + 12.0, c.y + 14.0)],
+                            s,
+                        );
+                        painter.text(
+                            pos2(inner.center().x, c.y + 32.0),
+                            Align2::CENTER_TOP,
+                            "No downloads yet",
+                            FontId::new(14.0, semibold()),
+                            PAGE_TEXT,
+                        );
+                        painter.text(
+                            pos2(inner.center().x, c.y + 54.0),
+                            Align2::CENTER_TOP,
+                            "Downloading files arrives with Servo's download support",
+                            FontId::proportional(11.5),
+                            MUTED,
+                        );
                     }
                     None => {}
                 }

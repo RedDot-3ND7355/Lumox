@@ -12,6 +12,7 @@
 //!
 //!     cargo run --release -- https://example.com
 
+mod app_menu;
 mod bookmarks;
 mod bookmarks_page;
 mod extensions_page;
@@ -106,7 +107,11 @@ struct Tab {
     title: String,
     /// When this tab was last the active one.
     last_active: Instant,
+    /// Stable id for this tab's favicon texture.
+    key: u64,
 }
+
+static NEXT_TAB_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Tab {
     fn live(webview: WebView) -> Self {
@@ -115,6 +120,7 @@ impl Tab {
             url: None,
             title: "New Tab".into(),
             last_active: Instant::now(),
+            key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -410,6 +416,15 @@ impl Lumox {
             .len();
     }
 
+    /// The favicon key of the tab showing this web view.
+    fn tab_key(&self, webview: &WebView) -> Option<u64> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|t| t.webview.as_ref() == Some(webview))
+            .map(|t| t.key)
+    }
+
     /// Address and title of the active tab, unless it is the new-tab page.
     fn current_page(&self) -> Option<(String, String)> {
         let webview = self.active_webview()?;
@@ -467,6 +482,12 @@ impl Lumox {
                             )
                         }),
                         frozen: tab.is_frozen(),
+                        host: tab
+                            .url
+                            .as_ref()
+                            .filter(|u| !newtab::is_new_tab(u))
+                            .and_then(|u| u.host_str().map(str::to_string)),
+                        key: tab.key,
                     }
                 })
                 .collect()
@@ -555,6 +576,12 @@ impl Lumox {
             Command::FreezeTab(index) => self.freeze(index),
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
+            Command::Exit => {
+                self.settings.borrow().save();
+                self.history.borrow_mut().save_if_dirty();
+                self.bookmarks.borrow_mut().save_if_dirty();
+                std::process::exit(0);
+            }
             Command::OpenPage(kind) => self.chrome.borrow_mut().open_page(kind),
             Command::ToggleBookmark => {
                 if let Some((url, title)) = self.current_page() {
@@ -807,6 +834,31 @@ impl Lumox {
     }
 }
 
+/// Convert Servo's favicon image to an egui image (from servoshell's gui.rs).
+fn favicon_to_egui(image: &servo::Image) -> egui::ColorImage {
+    let size = [image.width as usize, image.height as usize];
+    let data = image.data();
+    match image.format {
+        servo::PixelFormat::K8 => egui::ColorImage::from_gray(size, data),
+        servo::PixelFormat::KA8 => {
+            let rgba: Vec<u8> = data
+                .chunks_exact(2)
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect();
+            egui::ColorImage::from_rgba_unmultiplied(size, &rgba)
+        }
+        servo::PixelFormat::RGB8 => egui::ColorImage::from_rgb(size, data),
+        servo::PixelFormat::RGBA8 => egui::ColorImage::from_rgba_unmultiplied(size, data),
+        servo::PixelFormat::BGRA8 => {
+            let rgba: Vec<u8> = data
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                .collect();
+            egui::ColorImage::from_rgba_unmultiplied(size, &rgba)
+        }
+    }
+}
+
 fn tab_title(webview: &WebView) -> String {
     if let Some(title) = webview.page_title().filter(|t| !t.trim().is_empty()) {
         return title;
@@ -829,7 +881,24 @@ impl WebViewDelegate for Lumox {
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
         self.window.request_redraw();
     }
+    fn notify_favicon_changed(&self, webview: WebView) {
+        let image = webview.favicon().map(|image| favicon_to_egui(&image));
+        if let Some(key) = self.tab_key(&webview) {
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.set_favicon(key, image);
+            }
+        }
+        self.window.request_redraw();
+    }
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        // A new page starts without the old page's icon; letter tile until it sends one.
+        if matches!(status, LoadStatus::Started) {
+            if let Some(key) = self.tab_key(&webview) {
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    chrome.set_favicon(key, None);
+                }
+            }
+        }
         if matches!(status, LoadStatus::Complete) {
             if let Some(url) = webview.url() {
                 let title = webview.page_title().unwrap_or_default();

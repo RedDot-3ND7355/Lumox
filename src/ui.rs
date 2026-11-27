@@ -20,6 +20,7 @@ use egui_glow::{CallbackFn, EguiGlow};
 use egui_winit::EventResponse;
 use euclid::{Point2D, Rect as ERect, Size2D};
 
+use crate::app_menu::AppMenu;
 use crate::bookmarks::Bookmarks;
 use crate::bookmarks_page::BookmarksPage;
 use crate::extensions_page::{ExtensionsAction, ExtensionsPage};
@@ -79,6 +80,8 @@ pub enum Command {
     OpenSiteInfo,
     /// Clear cookies and storage for this site (Servo's site name).
     ClearSite(String),
+    /// Save everything and quit.
+    Exit,
     /// Cleaner: clear the chosen kinds of browsing data.
     Clean {
         cache: bool,
@@ -94,6 +97,10 @@ pub struct TabInfo {
     pub loading: bool,
     /// Unloaded by the tab freezer.
     pub frozen: bool,
+    /// The site's host, for the letter tile when there's no favicon.
+    pub host: Option<String>,
+    /// Key of this tab's favicon texture (see `Chrome::set_favicon`).
+    pub key: u64,
 }
 
 pub struct Chrome {
@@ -116,6 +123,11 @@ pub struct Chrome {
     /// The welcome is showing (first run, or reopened from Settings).
     welcome_open: bool,
     popovers: Popovers,
+    app_menu: AppMenu,
+    /// Favicon textures by tab key.
+    favicons: std::collections::HashMap<u64, egui::TextureHandle>,
+    /// Initial shown in the profile button.
+    profile_initial: String,
     /// Where popovers hang from: under the padlock and under the star.
     lock_anchor: Pos2,
     star_anchor: Pos2,
@@ -172,6 +184,13 @@ impl Chrome {
             welcome: Welcome::default(),
             welcome_open: false,
             popovers: Popovers::default(),
+            app_menu: AppMenu::default(),
+            favicons: Default::default(),
+            profile_initial: std::env::var("USERNAME")
+                .ok()
+                .and_then(|n| n.chars().next())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "L".into()),
             lock_anchor: Pos2::ZERO,
             star_anchor: Pos2::ZERO,
             content_rect: Rect::NOTHING,
@@ -205,6 +224,7 @@ impl Chrome {
             || self.welcome_open
             || self.page.is_some()
             || self.popovers.rect().is_some_and(|r| r.contains(p))
+            || self.app_menu.rect().is_some_and(|r| r.contains(p))
             || self.history_window.is_open()
             || !self.content_rect.contains(p)
             || self.sidebar.covers(p)
@@ -254,6 +274,23 @@ impl Chrome {
         let anchor = pos2(self.star_anchor.x - 320.0, self.star_anchor.y);
         self.popovers
             .open(Popover::Bookmark { url, title }, anchor, time);
+    }
+
+    /// A tab's page sent a new favicon (or `None`: it navigated, forget the old one).
+    pub fn set_favicon(&mut self, key: u64, image: Option<egui::ColorImage>) {
+        match image {
+            Some(image) => {
+                let texture = self.egui.egui_ctx.load_texture(
+                    format!("lumox-favicon-{key}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.favicons.insert(key, texture);
+            }
+            None => {
+                self.favicons.remove(&key);
+            }
+        }
     }
 
     pub fn close_popover(&mut self) {
@@ -326,8 +363,13 @@ impl Chrome {
             popovers,
             lock_anchor,
             star_anchor,
+            app_menu,
+            favicons,
+            profile_initial,
             ..
         } = self;
+        let mut menu_anchor = None;
+        let mut downloads_anchor = None;
         if !settings.welcome_done {
             *welcome_open = true;
         }
@@ -347,7 +389,8 @@ impl Chrome {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                         for (index, tab) in tabs.iter().enumerate() {
-                            if let Some(cmd) = tab_pill(ui, index, tab, index == active) {
+                            let favicon = favicons.get(&tab.key).map(|t| t.id());
+                            if let Some(cmd) = tab_pill(ui, index, tab, index == active, favicon) {
                                 commands.push(cmd);
                             }
                         }
@@ -414,64 +457,61 @@ impl Chrome {
                         if out.star_clicked {
                             commands.push(Command::ToggleBookmark);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                         if icon_button(ui, Icon::Shield, "Shields").clicked() {
                             sidebar.open_panel(SidePanel::Shields);
                         }
-                        ui.menu_button(egui::RichText::new("•••").size(13.0), |ui| {
-                            ui.set_min_width(220.0);
-                            if ui.button("New tab              Ctrl+T").clicked() {
-                                commands.push(Command::NewTab);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Password manager").clicked() {
-                                commands.push(Command::OpenPasswords);
-                                ui.close();
-                            }
-                            if ui.button("History                Ctrl+H").clicked() {
-                                commands.push(Command::OpenHistory);
-                                ui.close();
-                            }
-                            if ui.button("Bookmarks    Ctrl+Shift+O").clicked() {
-                                commands.push(Command::OpenPage(PageKind::Bookmarks));
-                                ui.close();
-                            }
-                            if ui.button("Extensions").clicked() {
-                                commands.push(Command::OpenPage(PageKind::Extensions));
-                                ui.close();
-                            }
-                            if ui.button("Cleaner").clicked() {
-                                sidebar.open_panel(SidePanel::Cleaner);
-                                ui.close();
-                            }
-                            if ui.button("Tab freezer").clicked() {
-                                sidebar.open_panel(SidePanel::Freezer);
-                                ui.close();
-                            }
-                            if ui.button("Shields").clicked() {
-                                sidebar.open_panel(SidePanel::Shields);
-                                ui.close();
-                            }
-                            ui.separator();
-                            let pin_label = if settings.sidebar_pinned {
-                                "Auto-hide sidebar"
+                        if icon_button(ui, Icon::Extensions, "Extensions").clicked() {
+                            commands.push(Command::OpenPage(PageKind::Extensions));
+                        }
+                        let dl = icon_button(ui, Icon::Downloads, "Downloads");
+                        if dl.clicked() {
+                            downloads_anchor =
+                                Some(pos2(dl.rect.right() + 40.0, dl.rect.bottom() + 10.0));
+                        }
+                        // Profile: the user's initial inside a spinning spectrum rim.
+                        ui.add_space(6.0);
+                        let (prect, presp) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                        let presp = presp.on_hover_text("Profile");
+                        let time = ui.input(|i| i.time) as f32;
+                        let painter = ui.painter();
+                        conic_rim(painter, prect, 17.0, &RIM, time);
+                        painter.circle_filled(
+                            prect.center(),
+                            15.5,
+                            if presp.hovered() {
+                                Color32::from_rgb(20, 20, 26)
                             } else {
-                                "Keep sidebar open"
-                            };
-                            if ui.button(pin_label).clicked() {
-                                settings.sidebar_pinned = !settings.sidebar_pinned;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Settings").clicked() {
-                                commands.push(Command::OpenPage(PageKind::Settings));
-                                ui.close();
-                            }
-                        });
+                                Color32::from_rgb(10, 10, 13)
+                            },
+                        );
+                        painter.text(
+                            prect.center(),
+                            Align2::CENTER_CENTER,
+                            profile_initial.as_str(),
+                            FontId::new(12.0, semibold()),
+                            Color32::WHITE,
+                        );
+                        if presp.clicked() {
+                            commands.push(Command::OpenPage(PageKind::Settings));
+                        }
+                        let menu = icon_button(ui, Icon::Menu, "Customize and control Lumox");
+                        if menu.clicked() {
+                            menu_anchor =
+                                Some(pos2(menu.rect.right() + 4.0, menu.rect.bottom() + 10.0));
+                        }
                     });
                 });
             *toolbar_height = toolbar.response.rect.max.y;
+            let now = ctx.input(|i| i.time);
+            if let Some(anchor) = menu_anchor {
+                app_menu.toggle(anchor, now);
+            }
+            if let Some(anchor) = downloads_anchor {
+                popovers.open(Popover::Downloads, pos2(anchor.x - 340.0, anchor.y), now);
+            }
 
             // ── Sidebar (overlays the page; narrows it when pinned) ──────────
             let below_toolbar = ctx.available_rect_before_wrap();
@@ -538,6 +578,36 @@ impl Chrome {
             }
             // Popovers hang over everything except the welcome.
             popovers.show(ctx, bookmarks, &mut commands);
+            let menu_out = app_menu.show(
+                ctx,
+                &mut commands,
+                active_webview.map(|w| w.page_zoom()),
+                settings.sidebar_pinned,
+            );
+            if let Some(p) = menu_out.panel {
+                sidebar.open_panel(p);
+            }
+            if let (Some(z), Some(w)) = (menu_out.zoom, active_webview) {
+                w.set_page_zoom(z);
+            }
+            if menu_out.fullscreen {
+                let full = window.fullscreen().is_some();
+                window.set_fullscreen(if full {
+                    None
+                } else {
+                    Some(winit::window::Fullscreen::Borderless(None))
+                });
+            }
+            if menu_out.toggle_pin {
+                settings.sidebar_pinned = !settings.sidebar_pinned;
+            }
+            if menu_out.downloads {
+                let anchor = pos2(below_toolbar.right() - 360.0, *toolbar_height + 4.0);
+                popovers.open(Popover::Downloads, anchor, now);
+            }
+            for layer in ["lumox_app_menu", "lumox_app_menu_tools"] {
+                ctx.move_to_top(LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
+            }
             ctx.move_to_top(LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("lumox_popover"),
@@ -702,6 +772,34 @@ enum Icon {
     Reload,
     Plus,
     Shield,
+    Extensions,
+    Downloads,
+    Menu,
+}
+
+/// Points along a cubic Bézier (for SVG `c` commands).
+fn cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, n: usize) -> Vec<Pos2> {
+    (1..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            pos2(
+                w[0] * p0.x + w[1] * p1.x + w[2] * p2.x + w[3] * p3.x,
+                w[0] * p0.y + w[1] * p1.y + w[2] * p2.y + w[3] * p3.y,
+            )
+        })
+        .collect()
+}
+
+/// Points along a circular arc from angle `a0` to `a1` (radians, y down).
+fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
+    (1..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect()
 }
 
 /// A 36×36 toolbar button with a hand-drawn stroke icon (like the mockup's SVGs)
@@ -711,18 +809,29 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let response = response.on_hover_text(label);
     let painter = ui.painter();
     let enabled = ui.is_enabled();
-    if response.hovered() && enabled {
+    // .ib:hover — faint fill and `box-shadow: 0 0 18px #8b5cf640`, easing in.
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered() && enabled,
+        0.35,
+    );
+    if hover > 0.01 {
         let glow = egui::epaint::Shadow {
             offset: [0, 0],
             blur: 18,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(139, 92, 246, 60),
+            color: Color32::from_rgba_unmultiplied(139, 92, 246, (64.0 * hover) as u8),
         };
-        painter.add(glow.as_shape(rect.shrink(6.0), 12u8));
+        painter.add(glow.as_shape(rect, 12u8));
         painter.rect_filled(
             rect,
             CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            Color32::from_rgba_unmultiplied(10, 10, 13, 255),
+        );
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (13.0 * hover) as u8),
         );
     }
     let color = match (icon, enabled, response.hovered()) {
@@ -731,7 +840,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
         (_, true, true) => Color32::WHITE,
         (_, true, false) => Color32::from_rgb(161, 161, 170),
     };
-    let stroke = Stroke::new(2.0_f32, color);
+    let stroke = Stroke::new(1.6_f32, color);
     let c = rect.center();
     // Icons are drawn on a 24-unit grid (like the SVGs), scaled to 18 px.
     let k = 18.0 / 24.0;
@@ -759,24 +868,66 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
             painter.line_segment([p(5.0, 12.0), p(19.0, 12.0)], stroke);
         }
         Icon::Shield => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    p(12.0, 3.0),
-                    p(20.0, 6.0),
-                    p(20.0, 12.0),
-                    p(12.0, 21.0),
-                    p(4.0, 12.0),
-                    p(4.0, 6.0),
-                ],
-                stroke,
+            // M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z
+            let mut pts = vec![p(12.0, 3.0), p(20.0, 6.0), p(20.0, 12.0)];
+            pts.extend(cubic(
+                p(20.0, 12.0),
+                p(20.0, 16.5),
+                p(16.6, 20.2),
+                p(12.0, 21.0),
+                14,
             ));
+            pts.extend(cubic(
+                p(12.0, 21.0),
+                p(7.4, 20.2),
+                p(4.0, 16.5),
+                p(4.0, 12.0),
+                14,
+            ));
+            pts.push(p(4.0, 6.0));
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Icon::Extensions => {
+            // The mockup's puzzle piece.
+            let pi = std::f32::consts::PI;
+            let r = 2.0 * k;
+            let mut pts = vec![p(9.0, 4.0), p(13.0, 4.0), p(13.0, 7.0)];
+            pts.extend(arc(p(15.0, 7.0), r, pi, 0.0, 10));
+            pts.extend([p(17.0, 4.0), p(20.0, 4.0), p(20.0, 10.0), p(17.0, 10.0)]);
+            pts.extend(arc(p(17.0, 12.0), r, -pi / 2.0, -1.5 * pi, 10));
+            pts.extend([
+                p(20.0, 14.0),
+                p(20.0, 20.0),
+                p(4.0, 20.0),
+                p(4.0, 14.0),
+                p(7.0, 14.0),
+            ]);
+            pts.extend(arc(p(7.0, 12.0), r, pi / 2.0, -pi / 2.0, 10));
+            pts.extend([p(4.0, 10.0), p(4.0, 4.0)]);
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Icon::Downloads => {
+            painter.line_segment([p(12.0, 4.0), p(12.0, 15.0)], stroke);
+            painter.line(vec![p(7.0, 10.0), p(12.0, 15.0), p(17.0, 10.0)], stroke);
+            painter.line_segment([p(5.0, 20.0), p(19.0, 20.0)], stroke);
+        }
+        Icon::Menu => {
+            for y in [5.0, 12.0, 19.0] {
+                painter.circle_filled(p(12.0, y), 1.8 * k, color);
+            }
         }
     }
     response
 }
 
 /// One tab: a rounded pill. The active tab gets the spectrum glow and travelling beam.
-fn tab_pill(ui: &mut egui::Ui, index: usize, tab: &TabInfo, active: bool) -> Option<Command> {
+fn tab_pill(
+    ui: &mut egui::Ui,
+    index: usize,
+    tab: &TabInfo,
+    active: bool,
+    favicon: Option<egui::TextureId>,
+) -> Option<Command> {
     let (rect, response) = ui.allocate_exact_size(vec2(220.0, 38.0), Sense::click());
     let painter = ui.painter_at(rect.expand(16.0));
     let radius = 13.0;
@@ -790,38 +941,50 @@ fn tab_pill(ui: &mut egui::Ui, index: usize, tab: &TabInfo, active: bool) -> Opt
         painter.rect_filled(rect, CornerRadius::same(radius as u8), SURFACE_HOVER);
     }
 
-    // Favicon stand-in: a rounded letter tile in the site's own neon colour
-    // (the tile shimmers through the spectrum while the page loads).
+    // The site's favicon, or a rounded letter tile in the site's own neon
+    // colour (shimmering through the spectrum while the page loads).
     let tile = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(18.0));
-    let hash = tab
-        .title
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let tile_color = if tab.loading {
-        spectrum_at(time * 0.8)
-    } else if tab.title == "New Tab" {
-        Color32::from_rgb(228, 228, 231)
-    } else {
-        spectrum_at((hash % 1000) as f32 / 1000.0)
-    };
-    painter.rect_filled(tile, CornerRadius::same(6), tile_color);
-    let letter = if tab.title == "New Tab" {
-        "+".to_string()
-    } else {
-        tab.title
-            .chars()
-            .next()
-            .unwrap_or('•')
-            .to_uppercase()
-            .to_string()
-    };
-    painter.text(
-        tile.center(),
-        Align2::CENTER_CENTER,
-        letter,
-        FontId::new(10.5, semibold()),
-        Color32::BLACK,
-    );
+    match (favicon, tab.loading) {
+        (Some(texture), false) => {
+            painter.image(
+                texture,
+                tile.shrink(1.0),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        _ => {
+            let seed = tab.host.as_deref().unwrap_or(&tab.title);
+            let hash = seed
+                .bytes()
+                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+            let tile_color = if tab.loading {
+                spectrum_at(time * 0.8)
+            } else if tab.host.is_none() {
+                Color32::from_rgb(228, 228, 231)
+            } else {
+                spectrum_at((hash % 1000) as f32 / 1000.0)
+            };
+            painter.rect_filled(tile, CornerRadius::same(6), tile_color);
+            let letter = match &tab.host {
+                Some(host) => host
+                    .trim_start_matches("www.")
+                    .chars()
+                    .next()
+                    .unwrap_or('•')
+                    .to_uppercase()
+                    .to_string(),
+                None => "+".to_string(),
+            };
+            painter.text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::new(10.5, semibold()),
+                Color32::BLACK,
+            );
+        }
+    }
 
     // Title.
     let title_color = if active { TEXT } else { TEXT_DIM };
@@ -885,10 +1048,12 @@ fn address_bar(
     bookmarked: Option<bool>,
 ) -> AddressOut {
     let height = 42.0;
-    let width = ui.available_width() - 96.0; // leave room for the shield and ••• menu
+    // Leave room for shield, extensions, downloads, profile and menu.
+    let width = (ui.available_width() - 232.0).max(240.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let lock_rect =
-        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(26.0));
+    // Mockup: 16 px padding, a 14 px icon, a 10 px gap, then the text.
+    let icon_c = pos2(rect.left() + 23.0, rect.center().y);
+    let lock_rect = Rect::from_center_size(icon_c, Vec2::splat(26.0));
     let star_rect = Rect::from_center_size(
         pos2(rect.right() - 24.0, rect.center().y),
         Vec2::splat(28.0),
@@ -929,7 +1094,8 @@ fn address_bar(
         if loading { 3.0 } else { 1.0 },
     );
 
-    // Padlock: green on https pages, clickable for site info.
+    // Padlock (green on https, amber and open on http) — clickable for site
+    // info — or a magnifier while typing and on the new-tab page.
     let on_site =
         (location.starts_with("https://") || location.starts_with("http://")) && !*location_dirty;
     if on_site {
@@ -944,25 +1110,44 @@ fn address_bar(
             );
         }
         out.lock_clicked = r.clicked();
-    }
-    if !location.starts_with("https://") && on_site {
-        // Plain http: an amber open padlock.
-        let amber = Color32::from_rgb(245, 158, 11);
-        let lc = pos2(rect.left() + 22.0, rect.center().y);
-        let body = Rect::from_center_size(pos2(lc.x, lc.y + 2.5), vec2(11.0, 8.0));
+        let secure = location.starts_with("https://");
+        let color = if secure {
+            Color32::from_rgb(52, 211, 153)
+        } else {
+            Color32::from_rgb(245, 158, 11)
+        };
+        // <rect x=5 y=11 w=14 h=10 rx=2/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>, 14 px.
+        let k = 14.0 / 24.0;
+        let q = |x: f32, y: f32| pos2(icon_c.x + (x - 12.0) * k, icon_c.y + (y - 12.0) * k);
+        let s = Stroke::new(1.5_f32, color);
         painter.rect_stroke(
-            body,
+            Rect::from_min_max(q(5.0, 11.0), q(19.0, 21.0)),
             CornerRadius::same(2),
-            Stroke::new(1.7_f32, amber),
+            s,
             StrokeKind::Middle,
         );
-        let arc: Vec<Pos2> = (0..=12)
-            .map(|i| {
-                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 12.0;
-                pos2(lc.x + 3.5 * a.cos(), lc.y - 4.0 + 4.0 * a.sin())
-            })
-            .collect();
-        painter.add(egui::Shape::line(arc, Stroke::new(1.7_f32, amber)));
+        let lift = if secure { 0.0 } else { -2.5 };
+        let mut shackle = vec![
+            q(8.0, 11.0 + if secure { 0.0 } else { -3.0 }),
+            q(8.0, 8.0 + lift),
+        ];
+        shackle.extend(arc(
+            q(12.0, 8.0 + lift),
+            4.0 * k,
+            std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+            12,
+        ));
+        if secure {
+            shackle.push(q(16.0, 11.0));
+        }
+        painter.add(egui::Shape::line(shackle, s));
+    } else {
+        let k = 14.0 / 24.0;
+        let q = |x: f32, y: f32| pos2(icon_c.x + (x - 12.0) * k, icon_c.y + (y - 12.0) * k);
+        let s = Stroke::new(1.5_f32, Color32::from_rgb(113, 113, 122));
+        painter.circle_stroke(q(11.0, 11.0), 7.0 * k, s);
+        painter.line_segment([q(20.0, 20.0), q(16.5, 16.5)], s);
     }
     // Star: bookmark this page.
     if let Some(saved) = bookmarked {
@@ -1006,30 +1191,12 @@ fn address_bar(
         );
         out.star_clicked = r.clicked();
     }
-    if location.starts_with("https://") && !*location_dirty {
-        let green = Color32::from_rgb(52, 211, 153);
-        let lc = pos2(rect.left() + 22.0, rect.center().y);
-        let body = Rect::from_center_size(pos2(lc.x, lc.y + 2.5), vec2(11.0, 8.0));
-        painter.rect_stroke(
-            body,
-            CornerRadius::same(2),
-            Stroke::new(1.7_f32, green),
-            StrokeKind::Middle,
-        );
-        let arc: Vec<Pos2> = (0..=12)
-            .map(|i| {
-                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 12.0;
-                pos2(lc.x + 3.5 * a.cos(), lc.y - 1.5 + 4.0 * a.sin())
-            })
-            .collect();
-        painter.add(egui::Shape::line(arc, Stroke::new(1.7_f32, green)));
-    }
-
-    let mut inner = rect.shrink2(vec2(18.0, 8.0));
-    inner.min.x += 20.0;
-    if bookmarked.is_some() {
-        inner.max.x -= 26.0;
-    }
+    // The text field: exactly one line tall, centred, starting after the icon.
+    let right = if bookmarked.is_some() { 46.0 } else { 16.0 };
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 40.0, rect.center().y - 10.0),
+        pos2(rect.right() - right, rect.center().y + 10.0),
+    );
     let mut command = None;
     ui.scope(|ui| {
         // Borderless, transparent text field: the capsule above is the visible frame.
@@ -1044,9 +1211,17 @@ fn address_bar(
             inner,
             egui::TextEdit::singleline(location)
                 .id(id)
-                .font(FontId::monospace(13.5))
+                .font(FontId::monospace(13.0))
+                .text_color(Color32::from_rgb(212, 212, 216))
+                .margin(egui::Margin::ZERO)
+                .vertical_align(egui::Align::Center)
+                .min_size(inner.size())
                 .desired_width(inner.width())
-                .hint_text("Search or enter address"),
+                .hint_text(
+                    egui::RichText::new("Search or enter address")
+                        .font(FontId::monospace(13.0))
+                        .color(Color32::from_rgb(113, 113, 122)),
+                ),
         );
 
         if field.changed() {
