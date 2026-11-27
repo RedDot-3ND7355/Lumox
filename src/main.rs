@@ -15,6 +15,7 @@
 mod app_menu;
 mod bookmarks;
 mod bookmarks_page;
+mod crash_log;
 mod download_page;
 mod downloads;
 mod extensions_page;
@@ -96,6 +97,7 @@ const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 static EXPLICIT_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> Result<(), Box<dyn Error>> {
+    crash_log::install();
     // Servo's networking needs a TLS crypto provider installed first.
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -714,7 +716,8 @@ impl Lumox {
             let Some(webview) = tab.webview.as_ref() else {
                 continue;
             };
-            if webview.url().is_none_or(|u| newtab::is_new_tab(&u)) {
+            // Only ask pages that have finished loading.
+            if tab.load_started.is_some() || webview.url().is_none_or(|u| newtab::is_new_tab(&u)) {
                 continue;
             }
             let memory = self.scroll_memory.clone();
@@ -1537,6 +1540,7 @@ impl Lumox {
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
             Command::Exit => {
+                crash_log::note("Exit chosen (close button or menu)");
                 self.shutdown();
                 std::process::exit(0);
             }
@@ -1758,7 +1762,7 @@ impl Lumox {
                     .tabs
                     .borrow()
                     .iter()
-                    .find(|t| t.key == key)
+                    .find(|t| t.key == key && t.load_started.is_none())
                     .and_then(|t| t.webview.clone());
                 if let Some(webview) = webview {
                     let usage = self.tab_usage.clone();
@@ -2163,6 +2167,7 @@ impl Lumox {
 
         match &event {
             WindowEvent::CloseRequested => {
+                crash_log::note("Window closed by Windows (CloseRequested)");
                 self.shutdown();
                 event_loop.exit();
                 return;

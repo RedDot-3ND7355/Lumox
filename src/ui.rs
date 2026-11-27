@@ -2211,6 +2211,12 @@ fn space_pill(
     tabs: &[TabInfo],
     commands: &mut Vec<Command>,
 ) {
+    // Only shown once there's more than one space (Ctrl+K › New space…).
+    if settings.spaces.len() < 2 {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("lumox_space_menu"), false));
+        return;
+    }
     let Some(space) = settings.spaces.get(active).cloned() else {
         return;
     };

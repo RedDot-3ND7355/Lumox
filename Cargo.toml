@@ -58,7 +58,7 @@ getrandom = "0.3"
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
 # Windows Hello (UserConsentVerifier) before filling a saved card.
 windows = { version = "0.58", features = ["Security_Credentials_UI", "Foundation"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Power"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 # Servo is huge; a little optimisation keeps debug builds usable.
