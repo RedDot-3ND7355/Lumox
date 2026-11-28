@@ -24,6 +24,7 @@ mod filter_lists;
 mod history;
 mod history_window;
 mod keyutils;
+mod neon;
 mod newtab;
 mod page_controls;
 mod page_scripts;

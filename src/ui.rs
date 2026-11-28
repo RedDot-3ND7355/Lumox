@@ -307,6 +307,7 @@ impl Chrome {
         rendering_context
             .make_current()
             .expect("Could not make RenderingContext current");
+        crate::neon::init(&rendering_context.glow_gl_api());
         let egui = EguiGlow::new(
             event_loop,
             rendering_context.glow_gl_api(),
@@ -1934,15 +1935,44 @@ pub(crate) fn brand(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(90.0, 38.0), Sense::hover());
     let painter = ui.painter();
     let c = pos2(r.left() + 12.0, r.center().y);
-    let s = Stroke::new(2.4_f32, spectrum_at(ui.input(|i| i.time) as f32 * 0.05));
-    painter.line(
-        vec![
-            pos2(c.x - 4.0, c.y - 8.0),
-            pos2(c.x - 4.0, c.y + 7.0),
-            pos2(c.x + 7.0, c.y + 7.0),
-        ],
-        s,
-    );
+    // The Beam L: cyan → violet → pink flowing along it, with a soft glow.
+    let time = ui.input(|i| i.time) as f32 * motion_scale();
+    let path = [
+        pos2(c.x - 4.0, c.y - 8.0),
+        pos2(c.x - 4.0, c.y + 7.0),
+        pos2(c.x + 7.0, c.y + 7.0),
+    ];
+    let flow = [
+        Color32::from_rgb(34, 211, 238),
+        Color32::from_rgb(139, 92, 246),
+        Color32::from_rgb(236, 72, 153),
+        Color32::from_rgb(34, 211, 238),
+    ];
+    let halo = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(139, 92, 246, 80),
+    };
+    painter.add(halo.as_shape(
+        Rect::from_min_max(pos2(c.x - 5.0, c.y - 8.0), pos2(c.x + 7.0, c.y + 8.0)),
+        CornerRadius::same(3),
+    ));
+    for w in path.windows(2) {
+        const N: usize = 10;
+        for k in 0..N {
+            let a0 = w[0] + (w[1] - w[0]) * (k as f32 / N as f32);
+            let a1 = w[0] + (w[1] - w[0]) * ((k + 1) as f32 / N as f32);
+            let m = a0 + (a1 - a0) * 0.5;
+            let f =
+                (((m.x - path[0].x + m.y - path[0].y) / 30.0) - time / 3.0).rem_euclid(1.0) * 3.0;
+            let i = (f.floor() as usize).min(2);
+            painter.line_segment(
+                [a0, a1],
+                Stroke::new(2.4_f32, lerp_color(flow[i], flow[i + 1], f - i as f32)),
+            );
+        }
+    }
     painter.text(
         pos2(r.left() + 30.0, r.center().y),
         Align2::LEFT_CENTER,
@@ -3083,6 +3113,10 @@ fn conic_stroke(
     let spin = time / 6.0;
     let breathe = 0.6 + 0.4 * (time * TAU / 3.2).sin().abs();
     let glow = glow_strength() * 0.7;
+    // On the GPU when we can: a crisp rim and a real blurred glow.
+    if crate::neon::rim(painter, rect, radius, spin, glow * breathe, color_at) {
+        return;
+    }
     let c = rect.center();
     // About one segment per 5 px of rim, so wide (maximised) bars stay smooth.
     let n = (((rect.width() + rect.height()) * 2.0 / 5.0) as usize).clamp(96, 1200);
