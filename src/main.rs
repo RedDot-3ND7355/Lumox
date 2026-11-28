@@ -1482,7 +1482,8 @@ impl Lumox {
                 // Nothing urgent: keep the beams turning at a gentle frame rate
                 // (30 fps while focused, 8 fps in the background).
                 // Animations off: nothing moves, so no frames until something changes.
-                let motion = self.settings.borrow().effective_motion();
+                // (`settings` is still borrowed here: read it, don't borrow again.)
+                let motion = settings.effective_motion();
                 let fps = match (motion, self.window_focused.get()) {
                     (2, _) => 0.0,
                     (1, true) => 15.0,
