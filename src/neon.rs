@@ -85,13 +85,25 @@ static NEON: OnceLock<Option<Arc<Neon>>> = OnceLock::new();
 /// Build the shader once, on Lumox's OpenGL context. If it fails, Lumox keeps
 /// drawing rims the old way.
 pub fn init(gl: &glow::Context) {
-    NEON.get_or_init(|| match Neon::new(gl) {
+    NEON.get_or_init(|| {
+        // LUMOX_NO_SHADERS=1 starts Lumox with the fallback drawing, to check
+        // what machines without the shaders see.
+        if std::env::var_os("LUMOX_NO_SHADERS").is_some_and(|v| v != "0") {
+            tracing::info!("LUMOX_NO_SHADERS set: using the fallback drawing");
+            return None;
+        }
+        init_shaders(gl)
+    });
+}
+
+fn init_shaders(gl: &glow::Context) -> Option<Arc<Neon>> {
+    match Neon::new(gl) {
         Ok(n) => Some(Arc::new(n)),
         Err(e) => {
             tracing::warn!("Neon shader unavailable, using the fallback rims: {e}");
             None
         }
-    });
+    }
 }
 
 fn get() -> Option<Arc<Neon>> {
@@ -197,9 +209,14 @@ pub fn rim(
     color_at: &dyn Fn(f32) -> Color32,
 ) -> bool {
     let Some(neon) = get() else { return false };
+    // Fade with the panel it belongs to (ui.set_opacity).
+    let opacity = painter.opacity();
+    if opacity <= 0.0 {
+        return true;
+    }
     let mut lut = Vec::with_capacity(LUT * 4);
     for k in 0..LUT {
-        let c = color_at(k as f32 / LUT as f32);
+        let c = color_at(k as f32 / LUT as f32).gamma_multiply(opacity);
         // Color32 is already premultiplied.
         lut.extend_from_slice(&[
             c.r() as f32 / 255.0,
@@ -238,6 +255,7 @@ uniform float u_radius;
 uniform vec4 u_region;     // copied area: x, y (from bottom), w, h, pixels
 uniform vec2 u_tex;        // texture size, pixels
 uniform float u_blur;      // blur radius, pixels
+uniform float u_opacity;   // the panel's fade
 uniform sampler2D u_backdrop;
 out vec4 o;
 
@@ -265,7 +283,7 @@ void main() {
         sum += texture(u_backdrop, q / u_tex).rgb * w;
         total += w;
     }
-    o = vec4(sum / total, 1.0) * mask;
+    o = vec4(sum / total, 1.0) * (mask * u_opacity);
 }
 "#;
 
@@ -273,6 +291,7 @@ struct GlassParams {
     rect: Rect,
     radius: f32,
     blur: f32,
+    opacity: f32,
 }
 
 impl Neon {
@@ -399,6 +418,7 @@ impl Neon {
             );
             gl.uniform_2_f32(u("u_tex").as_ref(), b.size.0 as f32, b.size.1 as f32);
             gl.uniform_1_f32(u("u_blur").as_ref(), g.blur);
+            gl.uniform_1_f32(u("u_opacity").as_ref(), g.opacity);
             gl.uniform_1_i32(u("u_backdrop").as_ref(), 0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_texture(glow::TEXTURE_2D, prev_tex);
@@ -415,13 +435,14 @@ impl Neon {
 pub fn glass(painter: &egui::Painter, rect: Rect, radius: f32) -> bool {
     let Some(neon) = get() else { return false };
     let amount = crate::ui::glass_blur_amount();
-    if amount <= 0.0 || rect.width() < 4.0 || rect.height() < 4.0 {
+    if amount <= 0.0 || rect.width() < 4.0 || rect.height() < 4.0 || painter.opacity() <= 0.0 {
         return false;
     }
     let params = Arc::new(GlassParams {
         rect,
         radius: radius.min(rect.width() / 2.0).min(rect.height() / 2.0),
         blur: amount * painter.ctx().pixels_per_point(),
+        opacity: painter.opacity(),
     });
     painter.add(egui::PaintCallback {
         rect,
