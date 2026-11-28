@@ -63,15 +63,15 @@ pub fn install() {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("crash.log");
+    let file = dir.join("crash.log");
     // Keep the log small: start fresh when it's grown past 256 KB.
     if std::fs::metadata(&path)
         .map(|m| m.len() > 256 * 1024)
         .unwrap_or(false)
     {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&file);
     }
-    let _ = LOG.set(path);
+    let _ = LOG.set(file);
     write(&format!("Lumox {} started", env!("CARGO_PKG_VERSION")));
 
     let default = std::panic::take_hook();
