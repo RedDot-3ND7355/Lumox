@@ -228,18 +228,33 @@ fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32], shi
         let i = (t.floor() as usize).min(colors.len() - 2);
         alpha(lerp(colors[i], colors[i + 1], t - i as f32), a)
     };
+    // Vertical slices across the whole width, ends rounded by trimming each
+    // slice to the cap's circle, so the gradient runs edge to edge like CSS.
+    // Meshes have no anti-aliasing: a smooth capsule underneath gives the
+    // edge, and the gradient sits half a pixel inside it.
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((rect.height() / 2.0) as u8),
+        at(0.5),
+    );
+    let rect = rect.shrink(0.6);
     let r = rect.height() / 2.0;
-    let span = (rect.width() - 2.0 * r).max(0.0);
-    painter.circle_filled(pos2(rect.left() + r, rect.center().y), r, at(0.0));
-    painter.circle_filled(pos2(rect.right() - r, rect.center().y), r, at(1.0));
     let mut mesh = egui::Mesh::default();
-    const N: usize = 48;
-    for k in 0..=N {
-        let t = k as f32 / N as f32;
-        let x = rect.left() + r + span * t;
+    let n = ((rect.width() / 1.5) as usize).clamp(24, 400);
+    for k in 0..=n {
+        let t = k as f32 / n as f32;
+        let x = rect.left() + rect.width() * t;
+        let dx = if x < rect.left() + r {
+            rect.left() + r - x
+        } else if x > rect.right() - r {
+            x - (rect.right() - r)
+        } else {
+            0.0
+        };
+        let h = (r * r - dx * dx).max(0.0).sqrt();
         let c = at(t);
-        mesh.colored_vertex(pos2(x, rect.top()), c);
-        mesh.colored_vertex(pos2(x, rect.bottom()), c);
+        mesh.colored_vertex(pos2(x, rect.center().y - h), c);
+        mesh.colored_vertex(pos2(x, rect.center().y + h), c);
         if k > 0 {
             let b = (2 * k) as u32;
             mesh.add_triangle(b - 2, b - 1, b);
