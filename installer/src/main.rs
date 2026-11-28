@@ -218,7 +218,13 @@ fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32], shi
         return;
     }
     let at = |t: f32| -> Color32 {
-        let t = (t + shift).rem_euclid(1.0) * (colors.len() - 1) as f32;
+        // Only wrap around when the gradient is moving (its ends then match).
+        let u = if shift == 0.0 {
+            t.clamp(0.0, 1.0)
+        } else {
+            (t + shift).rem_euclid(1.0)
+        };
+        let t = u * (colors.len() - 1) as f32;
         let i = (t.floor() as usize).min(colors.len() - 2);
         alpha(lerp(colors[i], colors[i + 1], t - i as f32), a)
     };
@@ -463,14 +469,33 @@ impl eframe::App for App {
                 );
                 let lx = bar.left() + 20.0;
                 let lc = bar.center().y;
-                for (from, to, c) in [
-                    ((lx, lc - 7.0), (lx, lc + 7.0), CYAN),
-                    ((lx, lc + 7.0), (lx + 9.5, lc + 7.0), PINK),
-                ] {
-                    painter.line_segment(
-                        [pos2(from.0, from.1), pos2(to.0, to.1)],
-                        Stroke::new(2.6_f32, c),
-                    );
+                // The small Beam L: its gradient flows like the big one's.
+                let flow = [CYAN, VIOLET, PINK, CYAN];
+                let path = [
+                    pos2(lx, lc - 7.0),
+                    pos2(lx, lc + 7.0),
+                    pos2(lx + 9.5, lc + 7.0),
+                ];
+                glow(
+                    &painter,
+                    Rect::from_min_max(pos2(lx - 1.0, lc - 7.0), pos2(lx + 9.5, lc + 7.0)),
+                    3.0,
+                    alpha(VIOLET, 0.35),
+                    8,
+                );
+                for w in path.windows(2) {
+                    const N: usize = 10;
+                    for k in 0..N {
+                        let a0 = w[0] + (w[1] - w[0]) * (k as f32 / N as f32);
+                        let a1 = w[0] + (w[1] - w[0]) * ((k + 1) as f32 / N as f32);
+                        let mid = a0 + (a1 - a0) * 0.5;
+                        let f = (((mid.x - lx + mid.y - (lc - 7.0)) / 28.0) - time as f32 / 3.0)
+                            .rem_euclid(1.0)
+                            * 3.0;
+                        let i = (f.floor() as usize).min(2);
+                        let c = lerp(flow[i], flow[i + 1], f - i as f32);
+                        painter.line_segment([a0, a1], Stroke::new(2.6_f32, c));
+                    }
                 }
                 painter.text(
                     pos2(lx + 20.0, lc),
@@ -718,6 +743,13 @@ impl App {
         let painter = ui.painter().clone();
         let x0 = panel.left() + 56.0;
         let right = panel.right() - 56.0;
+        let vc = self.progress.lock().ok().and_then(|g| g.vc.clone());
+        let vc_name = match vc.as_deref() {
+            Some("present") => "Visual C++ runtime · already installed",
+            Some("installed") => "Visual C++ runtime · installed",
+            Some("failed") => "Visual C++ runtime · not installed",
+            _ => "Visual C++ runtime",
+        };
         let names: [&str; 4] = if self.uninstall {
             [
                 "Closing Lumox",
@@ -728,7 +760,7 @@ impl App {
         } else {
             [
                 "Copying Lumox",
-                "Visual C++ runtime",
+                vc_name,
                 "Shortcuts",
                 "Registering with Windows",
             ]

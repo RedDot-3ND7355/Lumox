@@ -43,9 +43,10 @@ vec3 spectrum(float t) {
     int i = int(floor(t));
     return mix(c[i], c[min(i + 1, 6)], fract(t));
 }
-// CSS conic-gradient: 0 at the top, clockwise, as a 0..1 turn.
+// CSS conic-gradient: 0 at the top, clockwise, as a 0..1 turn. `spin`
+// turns the gradient clockwise, like the mockup's animated `from` angle.
 float conic(vec2 p, vec2 c, float spin) {
-    return fract(atan(p.x - c.x, -(p.y - c.y)) / 6.2831853 + spin);
+    return fract(atan(p.x - c.x, -(p.y - c.y)) / 6.2831853 - spin);
 }
 vec4 over(vec4 top, vec4 under) { return top + under * (1.0 - top.a); }
 
@@ -57,8 +58,13 @@ void main() {
     // Haze: two soft glows drifting behind the window.
     vec2 d1 = (p - (pc + vec2(-150.0 + 40.0 * sin(u_time * 0.39), -60.0 + 24.0 * cos(u_time * 0.31)))) / vec2(420.0, 240.0);
     vec2 d2 = (p - (pc + vec2(170.0 + 36.0 * cos(u_time * 0.33), 70.0 + 22.0 * sin(u_time * 0.47)))) / vec2(380.0, 220.0);
-    float h1 = exp(-dot(d1, d1) * 2.2) * 0.34;
-    float h2 = exp(-dot(d2, d2) * 2.2) * 0.22;
+    // Fade everything out well before the window's edges, so the window's
+    // square never shows.
+    vec2 win = u_px / u_ppp;
+    vec2 edge = min(p, win - p);
+    float fade = smoothstep(0.0, 56.0, min(edge.x, edge.y));
+    float h1 = exp(-dot(d1, d1) * 2.2) * 0.34 * fade;
+    float h2 = exp(-dot(d2, d2) * 2.2) * 0.22 * fade;
     col = over(vec4(vec3(0.486, 0.227, 0.929) * h1, h1), col);
     col = over(vec4(vec3(0.031, 0.569, 0.698) * h2, h2), col);
 
@@ -66,7 +72,7 @@ void main() {
     float d = sdRound(p, u_panel, u_radius);
     vec3 rc = spectrum(conic(p, pc, u_time / 6.0));
     float breathe = 0.45 + 0.5 * (0.5 + 0.5 * sin(u_time * 1.96));
-    float glow = exp(-pow(max(d, 0.0) / 16.0, 2.0)) * 0.7 * breathe * step(0.0, d);
+    float glow = exp(-pow(max(d, 0.0) / 16.0, 2.0)) * 0.7 * breathe * step(0.0, d) * fade;
     col = over(vec4(rc * glow, glow), col);
     float inside = clamp(0.5 - d * u_ppp, 0.0, 1.0);
     if (inside > 0.0) {
@@ -89,7 +95,7 @@ void main() {
                   : t < 0.903 ? mix(vec3(0.545, 0.361, 0.965), vec3(0.925, 0.282, 0.600), (t - 0.806) / 0.097)
                   : vec3(0.925, 0.282, 0.600) * (1.0 - smoothstep(0.903, 1.0, t));
         float beamA = max(beam.r, max(beam.g, beam.b));
-        float g = exp(-pow(max(dt, 0.0) / 13.0, 2.0)) * 0.9 * beamA * step(0.0, dt) * u_tile_a;
+        float g = exp(-pow(max(dt, 0.0) / 11.0, 2.0)) * 0.42 * beamA * step(0.0, dt) * u_tile_a;
         col = over(vec4(beam * g, g), col);
         float tin = clamp(0.5 - dt * u_ppp, 0.0, 1.0) * u_tile_a;
         if (tin > 0.0) {
@@ -103,7 +109,7 @@ void main() {
             vec2 o0 = tc - vec2(12.0) * s;
             vec2 q = (p - o0) / s;
             float dl = min(sdSeg(q, vec2(7.0, 4.0), vec2(7.0, 20.0)), sdSeg(q, vec2(7.0, 20.0), vec2(18.0, 20.0)));
-            float lg = exp(-pow(max(dl - 1.5, 0.0) / 2.6, 2.0)) * 0.75 * fin;
+            float lg = exp(-pow(max(dl - 1.5, 0.0) / 2.2, 2.0)) * 0.45 * fin;
             col = over(vec4(vec3(0.545, 0.361, 0.965) * lg, lg), col);
             float flow = fract((q.x + q.y) / 48.0 - u_time / 3.0) * 3.0;
             vec3 lc = flow < 1.0 ? mix(vec3(0.133, 0.827, 0.933), vec3(0.545, 0.361, 0.965), flow)

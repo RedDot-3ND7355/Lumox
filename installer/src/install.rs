@@ -22,6 +22,8 @@ pub struct Progress {
     pub error: Option<String>,
     /// Something worth mentioning that didn't stop setup.
     pub note: Option<String>,
+    /// The Visual C++ runtime: "present", "installed" or "failed".
+    pub vc: Option<String>,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -189,14 +191,23 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
 
     // 2. Visual C++ runtime.
     set(p, 62.0, 1);
-    if !vc_runtime_present() {
-        if let Err(e) = install_vc_runtime() {
-            if let Ok(mut g) = p.lock() {
-                g.note = Some(format!(
-                    "{e}. If Lumox doesn't start, install \"Microsoft Visual C++ Redistributable (x64)\" from Microsoft."
-                ));
+    let vc = if vc_runtime_present() {
+        "present"
+    } else {
+        match install_vc_runtime() {
+            Ok(()) => "installed",
+            Err(e) => {
+                if let Ok(mut g) = p.lock() {
+                    g.note = Some(format!(
+                        "{e}. If Lumox doesn't start, install \"Microsoft Visual C++ Redistributable (x64)\" from Microsoft."
+                    ));
+                }
+                "failed"
             }
         }
+    };
+    if let Ok(mut g) = p.lock() {
+        g.vc = Some(vc.into());
     }
 
     // 3. Shortcuts, and the uninstaller.
@@ -318,8 +329,15 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
 /// user to confirm a new default browser) and/or start Lumox.
 pub fn finish(opts: &Options) {
     if opts.default_browser {
-        let _ = quiet("explorer")
-            .arg("ms-settings:defaultapps?registeredAppUser=Lumox")
+        // `start` hands the settings link to Windows (explorer.exe opened a
+        // folder instead).
+        let _ = quiet("cmd")
+            .args([
+                "/C",
+                "start",
+                "",
+                "ms-settings:defaultapps?registeredAppUser=Lumox",
+            ])
             .spawn();
     }
     if opts.launch {
