@@ -198,13 +198,6 @@ impl ExtensionsPage {
                 y += 32.0;
             }
 
-            pages::label(
-                &painter,
-                pos2(page.left() + pad, y + 8.0),
-                "Built in · always available",
-            );
-            y += 26.0;
-
             let query = self.search.to_lowercase();
             let shown: Vec<&Builtin> = BUILTINS
                 .iter()
@@ -215,66 +208,86 @@ impl ExtensionsPage {
             let gap = 16.0;
             let card_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
             let card_h = 204.0;
-            for (k, b) in shown.iter().enumerate() {
-                let col = k % cols;
-                let row = k / cols;
-                let rect = Rect::from_min_size(
-                    pos2(
-                        page.left() + pad + col as f32 * (card_w + gap),
-                        y + row as f32 * (card_h + gap),
-                    ),
-                    vec2(card_w, card_h),
-                );
-                let on = *crate::sidebar::ext_enabled(settings, b.key);
-                if let Some(a) = builtin_card(ui, rect, b, on, k) {
-                    match a {
-                        CardAction::Toggle => {
-                            let v = crate::sidebar::ext_enabled(settings, b.key);
-                            *v = !*v;
-                        }
-                        CardAction::Settings => {
-                            action = Some(match b.panel {
-                                Some(panel) => ExtensionsAction::OpenPanel(panel),
-                                None => ExtensionsAction::OpenSettings,
-                            });
+            let rows = shown.len().div_ceil(cols).max(1);
+            // Everything below the header scrolls.
+            let content_h = 26.0 + rows as f32 * (card_h + gap) + 14.0 + 26.0 + 160.0 + 28.0;
+            let view = Rect::from_min_max(pos2(page.left(), y), page.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
+                pages::neon_scroll(ui, "lumox_ext_scroll", None, |ui| {
+                    let (content, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), content_h), Sense::hover());
+                    let painter = ui.painter().clone();
+                    let mut y = content.top();
+                    pages::label(
+                        &painter,
+                        pos2(page.left() + pad, y + 8.0),
+                        "Built in · always available",
+                    );
+                    y += 26.0;
+
+                    for (k, b) in shown.iter().enumerate() {
+                        let col = k % cols;
+                        let row = k / cols;
+                        let rect = Rect::from_min_size(
+                            pos2(
+                                page.left() + pad + col as f32 * (card_w + gap),
+                                y + row as f32 * (card_h + gap),
+                            ),
+                            vec2(card_w, card_h),
+                        );
+                        let on = *crate::sidebar::ext_enabled(settings, b.key);
+                        if let Some(a) = builtin_card(ui, rect, b, on, k) {
+                            match a {
+                                CardAction::Toggle => {
+                                    let v = crate::sidebar::ext_enabled(settings, b.key);
+                                    *v = !*v;
+                                }
+                                CardAction::Settings => {
+                                    action = Some(match b.panel {
+                                        Some(panel) => ExtensionsAction::OpenPanel(panel),
+                                        None => ExtensionsAction::OpenSettings,
+                                    });
+                                }
+                            }
                         }
                     }
-                }
-            }
-            let rows = shown.len().div_ceil(cols).max(1);
-            y += rows as f32 * (card_h + gap) + 14.0;
+                    y += rows as f32 * (card_h + gap) + 14.0;
 
-            pages::label(&painter, pos2(page.left() + pad, y + 8.0), "Installed");
-            y += 26.0;
-            let get_more =
-                Rect::from_min_size(pos2(page.left() + pad, y), vec2(card_w.max(260.0), 160.0));
-            painter.rect_stroke(
-                get_more,
-                CornerRadius::same(20),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                pos2(get_more.center().x, get_more.center().y - 22.0),
-                Align2::CENTER_CENTER,
-                "+",
-                FontId::proportional(26.0),
-                Color32::from_rgb(196, 181, 253),
-            );
-            painter.text(
-                pos2(get_more.center().x, get_more.center().y + 8.0),
-                Align2::CENTER_CENTER,
-                "Store extensions",
-                FontId::proportional(14.0),
-                Color32::from_rgb(161, 161, 170),
-            );
-            painter.text(
-                pos2(get_more.center().x, get_more.center().y + 30.0),
-                Align2::CENTER_CENTER,
-                "Coming when Servo supports them",
-                FontId::proportional(12.0),
-                MUTED,
-            );
+                    pages::label(&painter, pos2(page.left() + pad, y + 8.0), "Installed");
+                    y += 26.0;
+                    let get_more = Rect::from_min_size(
+                        pos2(page.left() + pad, y),
+                        vec2(card_w.max(260.0), 160.0),
+                    );
+                    painter.rect_stroke(
+                        get_more,
+                        CornerRadius::same(20),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pos2(get_more.center().x, get_more.center().y - 22.0),
+                        Align2::CENTER_CENTER,
+                        "+",
+                        FontId::proportional(26.0),
+                        Color32::from_rgb(196, 181, 253),
+                    );
+                    painter.text(
+                        pos2(get_more.center().x, get_more.center().y + 8.0),
+                        Align2::CENTER_CENTER,
+                        "Store extensions",
+                        FontId::proportional(14.0),
+                        Color32::from_rgb(161, 161, 170),
+                    );
+                    painter.text(
+                        pos2(get_more.center().x, get_more.center().y + 30.0),
+                        Align2::CENTER_CENTER,
+                        "Coming when Servo supports them",
+                        FontId::proportional(12.0),
+                        MUTED,
+                    );
+                });
+            });
         });
         (close, action)
     }
