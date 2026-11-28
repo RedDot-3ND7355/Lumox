@@ -1863,10 +1863,12 @@ fn shortcut_icon(painter: &egui::Painter, shortcut: Shortcut, c: Pos2, size: f32
         }
         Shortcut::Passwords => {
             // Key: a ring and a toothed shaft.
-            painter.add(Shape::closed_line(
-                arc_pts(&p, 15.0, 11.0, 4.0, 0.0, 360.0, 24),
-                s,
-            ));
+            // A full turn ends on its first point: drop the repeat. A closed
+            // line with a zero-length segment has no direction there, and its
+            // join shot a long flickering spike through the button.
+            let mut ring = arc_pts(&p, 15.0, 11.0, 4.0, 0.0, 360.0, 24);
+            ring.pop();
+            painter.add(Shape::closed_line(ring, s));
             painter.line(
                 vec![
                     p(11.1, 12.0),
