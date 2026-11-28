@@ -35,7 +35,10 @@ jobs:
             target
             installer/target
           key: windows-cargo-${{ hashFiles('Cargo.toml') }}-${{ github.sha }}
+          # (First line: the last good cache, skipping one a cancelled run left broken.
+          # Drop it once a newer build has saved a cache.)
           restore-keys: |
+            windows-cargo-${{ hashFiles('Cargo.toml') }}-5a4368d18cfebfe538d7912e573a0cec479823fe
             windows-cargo-${{ hashFiles('Cargo.toml') }}-
             windows-cargo-
 
@@ -55,7 +58,8 @@ jobs:
         run: cargo build --release --manifest-path installer/Cargo.toml
 
       - name: Save cargo cache
-        if: always()
+        # Not after a cancel: a half-finished run can leave the registry broken.
+        if: success() || failure()
         uses: actions/cache/save@v4
         with:
           path: |
