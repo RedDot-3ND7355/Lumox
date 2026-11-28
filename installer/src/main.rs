@@ -127,9 +127,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, uninstall: bool) -> Self {
         cc.egui_ctx.set_fonts(fonts());
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        cc.egui_ctx.style_mut(|s| {
+        cc.egui_ctx.global_style_mut(|s| {
             s.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(139, 92, 246, 110);
             s.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            // The window is see-through outside the glass panel.
+            s.visuals.panel_fill = Color32::TRANSPARENT;
             s.visuals.text_cursor.stroke = Stroke::new(2.0_f32, Color32::from_rgb(196, 181, 253));
         });
         let neon = cc
@@ -357,7 +359,9 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = root.ctx().clone();
+        let ctx = &ctx_owned;
         ctx.request_repaint();
         // Pick up the installer thread's progress.
         let (pct, step, done, error, note) = {
@@ -373,7 +377,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
+            .show_inside(root, |ui| {
                 let screen = ui.max_rect();
                 let time = ui.input(|i| i.time);
                 let panel = Rect::from_center_size(screen.center(), vec2(PANEL[0], PANEL[1]));
