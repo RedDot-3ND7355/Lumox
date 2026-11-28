@@ -1716,9 +1716,12 @@ fn lumox_visuals() -> egui::Visuals {
     // Right-click menus: rounded glass panels like the Menus mockup.
     v.menu_corner_radius = CornerRadius::same(16);
     v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    // Tooltips share this shadow. egui can't blur wider than a shape's
+    // smallest side: a 36 px blur under a ~26 px tall tooltip collapsed into
+    // two dark lines, so keep it below a tooltip's height.
     v.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 12],
-        blur: 36,
+        offset: [0, 10],
+        blur: 18,
         spread: 0,
         color: Color32::from_black_alpha(150),
     };
