@@ -65,7 +65,7 @@ pub fn install() {
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join("crash.log");
     // Keep the log small: start fresh when it's grown past 256 KB.
-    if std::fs::metadata(&path)
+    if std::fs::metadata(&file)
         .map(|m| m.len() > 256 * 1024)
         .unwrap_or(false)
     {
