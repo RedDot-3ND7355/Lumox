@@ -681,6 +681,41 @@ impl Chrome {
         self.card_picker = None;
     }
 
+    /// A press at this point (logical px): if it's on the page rather than on
+    /// anything floating over it, close what floats. Returns true if it did.
+    pub fn press_outside_floating(&mut self, x: f32, y: f32, on_page: bool) -> bool {
+        let p = pos2(x, y);
+        if !self.content_rect.contains(p) {
+            return false; // tab strip, toolbar, window edges
+        }
+        let popup = self
+            .egui
+            .egui_ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("lumox_popup_rect")))
+            .is_some_and(|r| r.expand(8.0).contains(p));
+        let on_floating = popup
+            || self.popovers.rect().is_some_and(|r| r.contains(p))
+            || self.suggest.rect().is_some_and(|r| r.contains(p))
+            || self.app_menu.rect().is_some_and(|r| r.contains(p))
+            || self.find_rect.contains(p)
+            || self.login_picker_rect.contains(p)
+            || self
+                .card_picker
+                .as_ref()
+                .is_some_and(|c| c.rect.contains(p))
+            || self.sidebar.covers(p);
+        if on_floating {
+            return false;
+        }
+        self.close_floating();
+        // egui's own right-click menus never see presses that went to the page.
+        // (Over Lumox's own UI egui sees the press and handles its popups itself.)
+        if on_page {
+            egui::Popup::close_all(&self.egui.egui_ctx);
+        }
+        true
+    }
+
     pub fn wants_repaint(&self) -> bool {
         self.egui.egui_ctx.has_requested_repaint()
     }

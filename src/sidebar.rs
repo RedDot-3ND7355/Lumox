@@ -246,7 +246,7 @@ impl Sidebar {
         // ── The breathing edge line (always visible; dim while open) ────────
         {
             let painter =
-                ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("lumox_edge")));
+                ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::new("lumox_edge")));
             let opacity = 1.0 - 0.65 * fade;
             let t = time * motion;
             let breathe = 0.5 + 0.5 * (t * TAU / 3.0).sin(); // 0..1

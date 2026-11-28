@@ -2200,16 +2200,27 @@ impl Lumox {
             WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } => {
                 let over_page = !self.mouse_over_chrome();
                 if over_page {
-                    let mut chrome = self.chrome.borrow_mut();
-                    chrome.surrender_focus();
-                    if matches!(
-                        event,
-                        WindowEvent::MouseInput {
-                            state: ElementState::Pressed,
-                            ..
+                    self.chrome.borrow_mut().surrender_focus();
+                }
+                // A click on the page (anywhere outside the floating UI) closes popovers,
+                // menus, right-click menus and panels, even while some overlay keeps the
+                // whole window routed to the chrome.
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                ) {
+                    if let Some((x, y)) = self.mouse_logical.get() {
+                        if self
+                            .chrome
+                            .borrow_mut()
+                            .press_outside_floating(x, y, over_page)
+                        {
+                            // Nothing on the page may change, so repaint the chrome ourselves.
+                            self.window.request_redraw();
                         }
-                    ) {
-                        chrome.close_floating(); // a click in the page closes popovers, menus and panels
                     }
                 }
                 over_page
