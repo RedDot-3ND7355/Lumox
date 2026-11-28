@@ -616,8 +616,11 @@ impl SettingsPage {
                         "Uses the same filter lists as Adblock Plus",
                         "lumox_set_ads",
                         &mut s.block_ads,
-                        false,
+                        true,
                     );
+                    // The list chips belong to the row above: no divider between
+                    // them, and even space above and below.
+                    ui.add_space(-4.0);
                     let enabled = s.block_ads;
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -639,7 +642,7 @@ impl SettingsPage {
                             }
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(16.0);
                     divider(ui);
                     toggle_row(
                         ui,

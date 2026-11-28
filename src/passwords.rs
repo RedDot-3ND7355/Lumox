@@ -1390,10 +1390,17 @@ pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: f32) {
         color: Color32::from_black_alpha(190),
     };
     painter.add(shadow.as_shape(rect, corner));
+    // Frosted glass: the blurred page shows through a lighter tint.
+    let frosted = crate::neon::glass(painter, rect, radius);
+    let alpha = if frosted {
+        168
+    } else {
+        crate::ui::glass_alpha()
+    };
     painter.rect_filled(
         rect,
         corner,
-        Color32::from_rgba_unmultiplied(15, 13, 26, crate::ui::glass_alpha()),
+        Color32::from_rgba_unmultiplied(15, 13, 26, alpha),
     );
     painter.line_segment(
         [

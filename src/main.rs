@@ -1436,6 +1436,7 @@ impl Lumox {
             newtab::set_motion(settings.effective_motion());
             newtab::set_engine(settings.search_engine);
             ui::set_glass(settings.glass_blur);
+            ui::set_glass_on(!settings.efficient());
             ui::set_theme(settings.theme);
             let page_url = self.current_page();
             if let Some(webview) = &focused {

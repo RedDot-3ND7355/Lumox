@@ -1649,10 +1649,16 @@ fn glass(painter: &egui::Painter, rect: Rect, radius: f32, border: Color32) {
         color: Color32::from_black_alpha(176),
     };
     painter.add(shadow.as_shape(rect, corner));
+    let frosted = crate::neon::glass(painter, rect, radius);
+    let alpha = if frosted {
+        186
+    } else {
+        crate::ui::glass_alpha().max(214)
+    };
     painter.rect_filled(
         rect,
         corner,
-        Color32::from_rgba_unmultiplied(11, 10, 18, crate::ui::glass_alpha().max(214)),
+        Color32::from_rgba_unmultiplied(11, 10, 18, alpha),
     );
     crate::ui::gradient_rect(
         painter,

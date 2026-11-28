@@ -7,7 +7,7 @@
 
 use std::f32::consts::TAU;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use egui::text::{CCursor, CCursorRange};
@@ -2889,6 +2889,21 @@ pub(crate) fn set_glass(blur: u32) {
     GLASS.store(blur.min(48) as u8, Ordering::Relaxed);
 }
 
+static GLASS_ON: AtomicBool = AtomicBool::new(true);
+
+/// Real frosted glass is off in Efficiency mode (it costs a little GPU).
+pub(crate) fn set_glass_on(on: bool) {
+    GLASS_ON.store(on, Ordering::Relaxed);
+}
+
+/// How far frosted glass blurs what's behind it, in points (0 = no blur).
+pub(crate) fn glass_blur_amount() -> f32 {
+    if !GLASS_ON.load(Ordering::Relaxed) {
+        return 0.0;
+    }
+    GLASS.load(Ordering::Relaxed) as f32 * 0.8
+}
+
 /// Fill opacity for glass panels from the glass-blur setting.
 pub(crate) fn glass_alpha() -> u8 {
     (190.0 + GLASS.load(Ordering::Relaxed) as f32 * 1.35).min(255.0) as u8
@@ -3163,6 +3178,11 @@ pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Co
         let a = std::f32::consts::FRAC_PI_2 * k as f32 / CAP as f32;
         xs.push(rect.right() - cap + cap * a.cos());
     }
+    // Meshes have no anti-aliasing: a smooth capsule underneath gives the
+    // round ends a clean edge, and the gradient sits just inside it.
+    painter.rect_filled(rect, CornerRadius::same(r as u8), gradient_at(colors, 0.5));
+    let r = (r - 0.6).max(0.0);
+    let cy = rect.center().y;
     let mut mesh = egui::Mesh::default();
     for (k, &x) in xs.iter().enumerate() {
         let d = if x < rect.left() + cap {

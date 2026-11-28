@@ -399,18 +399,17 @@ pub fn toggle(ui: &mut egui::Ui, rect: Rect, id: &str, on: bool) -> egui::Respon
         .animate_bool_with_time(Id::new((id, "x")), on, 0.55);
     let painter = ui.painter();
     if t > 0.01 {
-        let glow = egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 16,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(
-                139,
-                92,
-                246,
-                (136.0 * t * crate::ui::glow_strength().min(1.0)) as u8,
-            ),
-        };
-        painter.add(glow.as_shape(rect, 13u8));
+        // The mockup's `box-shadow: 0 0 14px #8b5cf688`, plus a tighter halo.
+        let strength = crate::ui::glow_strength().clamp(0.6, 1.2);
+        for (blur, a) in [(16u8, 120.0_f32), (6, 70.0)] {
+            let glow = egui::epaint::Shadow {
+                offset: [0, 0],
+                blur,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(139, 92, 246, (a * t * strength) as u8),
+            };
+            painter.add(glow.as_shape(rect, 13u8));
+        }
     }
     painter.rect_filled(
         rect,
