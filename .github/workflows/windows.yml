@@ -33,6 +33,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            installer/target
           key: windows-cargo-${{ hashFiles('Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
             windows-cargo-${{ hashFiles('Cargo.toml') }}-
@@ -40,6 +41,18 @@ jobs:
 
       - name: Build
         run: cargo build --release
+
+      - name: Upload lumox.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumox-windows
+          path: target/release/lumox.exe
+
+      # LumoxSetup.exe: the neon installer, with lumox.exe packed inside.
+      - name: Build installer
+        env:
+          LUMOX_PAYLOAD: ${{ github.workspace }}\target\release\lumox.exe
+        run: cargo build --release --manifest-path installer/Cargo.toml
 
       - name: Save cargo cache
         if: always()
@@ -49,10 +62,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            installer/target
           key: windows-cargo-${{ hashFiles('Cargo.toml') }}-${{ github.sha }}
 
-      - name: Upload lumox.exe
+      - name: Upload LumoxSetup.exe
         uses: actions/upload-artifact@v4
         with:
-          name: lumox-windows
-          path: target/release/lumox.exe
+          name: lumox-setup
+          path: installer/target/release/LumoxSetup.exe
