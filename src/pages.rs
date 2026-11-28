@@ -660,6 +660,10 @@ pub fn neon_scroll<R>(
 fn vertical_gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32], alpha: f32) {
     let r = rect.width() / 2.0;
     let fade = |c: Color32| c.gamma_multiply(alpha);
+    let faded: Vec<Color32> = colors.iter().map(|c| fade(*c)).collect();
+    if crate::neon::gradient(painter, rect, r, 180.0, &faded) {
+        return;
+    }
     let at = |t: f32| -> Color32 {
         let t = t.clamp(0.0, 1.0) * (colors.len() - 1) as f32;
         let i = (t.floor() as usize).min(colors.len() - 2);

@@ -3193,6 +3193,10 @@ fn conic_stroke(
 
 /// A capsule filled with a left-to-right gradient (CSS `linear-gradient(90deg, …)`).
 pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32]) {
+    // On the GPU: a true capsule, anti-aliased, blended like CSS.
+    if crate::neon::gradient(painter, rect, rect.height() / 2.0, 90.0, colors) {
+        return;
+    }
     // Sample densely inside the two round ends (so they stay round even when
     // the capsule is only a few pixels tall) and evenly along the middle.
     let r = rect.height() / 2.0;
@@ -3248,6 +3252,9 @@ pub(crate) fn gradient_rect(
     angle_deg: f32,
     colors: &[Color32],
 ) {
+    if crate::neon::gradient(painter, rect, radius, angle_deg, colors) {
+        return;
+    }
     let a = angle_deg.to_radians();
     // CSS: 0deg points up, 90deg right (y grows downwards here).
     let dir = vec2(a.sin(), -a.cos());

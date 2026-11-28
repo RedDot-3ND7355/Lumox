@@ -1,4 +1,5 @@
-//! Lumox's neon layer on the GPU (step 1: rims, beams and their glow).
+//! Lumox's neon layer on the GPU: rims, beams and their glow (step 1),
+//! frosted glass (step 2) and CSS-exact gradients (step 3).
 //!
 //! The mockups draw their rims with a CSS conic-gradient border and a blurred
 //! copy behind it. egui can't do either, so Lumox used to build each rim from
@@ -68,6 +69,8 @@ pub struct Neon {
     /// Frosted glass: the blur program, and where the backdrop is copied to.
     blur: glow::Program,
     backdrop: std::sync::Mutex<Option<Backdrop>>,
+    /// Step 3: CSS linear gradients (None if it didn't compile).
+    gradient: Option<glow::Program>,
 }
 
 /// A texture (and framebuffer) holding a copy of what's behind a panel.
@@ -101,11 +104,15 @@ impl Neon {
         let blur = compile(gl, BLUR)?;
         // SAFETY: plain object creation on the current context.
         let vao = unsafe { gl.create_vertex_array()? };
+        let gradient = compile(gl, GRADIENT)
+            .map_err(|e| tracing::warn!("Gradient shader unavailable: {e}"))
+            .ok();
         Ok(Self {
             program,
             vao,
             blur,
             backdrop: std::sync::Mutex::new(None),
+            gradient,
         })
     }
 
@@ -420,6 +427,151 @@ pub fn glass(painter: &egui::Painter, rect: Rect, radius: f32) -> bool {
         rect,
         callback: Arc::new(egui_glow::CallbackFn::new(move |info, p| {
             neon.paint_glass(p.gl(), &info, &params);
+        })),
+    });
+    true
+}
+
+// ── Step 3: gradients ────────────────────────────────────────────────────────
+
+/// A rounded rect filled with a CSS `linear-gradient(<angle>deg, …)`: the same
+/// gradient line length, evenly spaced stops and premultiplied interpolation
+/// as the browser, with an anti-aliased edge from the distance field.
+const GRADIENT: &str = r#"
+uniform vec2 u_px;
+uniform float u_ppp;
+uniform vec4 u_rect;
+uniform float u_radius;
+uniform vec2 u_dir;        // gradient direction (y down)
+uniform float u_len;       // CSS gradient line length, points
+uniform int u_n;           // number of stops (2..16)
+uniform float u_opacity;
+uniform vec4 u_stops[16];  // premultiplied
+out vec4 o;
+
+float sdRound(vec2 p, vec4 r, float rad) {
+    vec2 c = r.xy + r.zw * 0.5;
+    vec2 q = abs(p - c) - (r.zw * 0.5 - rad);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+void main() {
+    vec2 p = vec2(gl_FragCoord.x, u_px.y - gl_FragCoord.y) / u_ppp;
+    float d = sdRound(p, u_rect, u_radius);
+    float mask = clamp(0.5 - d * u_ppp, 0.0, 1.0);
+    if (mask <= 0.0) discard;
+    vec2 c = u_rect.xy + u_rect.zw * 0.5;
+    float t = clamp(dot(p - c, u_dir) / max(u_len, 0.001) + 0.5, 0.0, 1.0);
+    float x = t * float(u_n - 1);
+    int i = min(int(floor(x)), u_n - 2);
+    vec4 col = mix(u_stops[i], u_stops[i + 1], x - float(i));
+    o = col * (mask * u_opacity);
+}
+"#;
+
+struct GradientParams {
+    rect: Rect,
+    radius: f32,
+    dir: [f32; 2],
+    len: f32,
+    opacity: f32,
+    stops: Vec<f32>,
+    n: i32,
+}
+
+impl Neon {
+    fn paint_gradient(
+        &self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        g: &GradientParams,
+    ) {
+        let Some(program) = self.gradient else { return };
+        let px = info.screen_size_px;
+        // SAFETY: uniforms and one 3-vertex draw with our own program and VAO.
+        unsafe {
+            gl.use_program(Some(program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            let u = |name: &str| gl.get_uniform_location(program, name);
+            gl.uniform_2_f32(u("u_px").as_ref(), px[0] as f32, px[1] as f32);
+            gl.uniform_1_f32(u("u_ppp").as_ref(), info.pixels_per_point);
+            let r = g.rect;
+            gl.uniform_4_f32(
+                u("u_rect").as_ref(),
+                r.left(),
+                r.top(),
+                r.width(),
+                r.height(),
+            );
+            gl.uniform_1_f32(u("u_radius").as_ref(), g.radius);
+            gl.uniform_2_f32(u("u_dir").as_ref(), g.dir[0], g.dir[1]);
+            gl.uniform_1_f32(u("u_len").as_ref(), g.len);
+            gl.uniform_1_i32(u("u_n").as_ref(), g.n);
+            gl.uniform_1_f32(u("u_opacity").as_ref(), g.opacity);
+            gl.uniform_4_f32_slice(u("u_stops").as_ref(), &g.stops);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
+    }
+}
+
+/// Fill a rounded rect with a CSS-style `linear-gradient(<angle>deg, colors…)`
+/// on the GPU. Returns false when the shader isn't available.
+pub fn gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    angle_deg: f32,
+    colors: &[Color32],
+) -> bool {
+    let Some(neon) = get() else { return false };
+    if neon.gradient.is_none() || colors.is_empty() || !rect.is_positive() {
+        return false;
+    }
+    // Up to 16 evenly spaced stops; longer lists are resampled.
+    let picked: Vec<Color32> = if colors.len() == 1 {
+        vec![colors[0], colors[0]]
+    } else if colors.len() <= 16 {
+        colors.to_vec()
+    } else {
+        (0..16)
+            .map(|k| crate::ui::gradient_at(colors, k as f32 / 15.0))
+            .collect()
+    };
+    let mut stops = Vec::with_capacity(16 * 4);
+    for c in &picked {
+        stops.extend_from_slice(&[
+            c.r() as f32 / 255.0,
+            c.g() as f32 / 255.0,
+            c.b() as f32 / 255.0,
+            c.a() as f32 / 255.0,
+        ]);
+    }
+    stops.resize(16 * 4, 0.0);
+    let a = angle_deg.to_radians();
+    // CSS: 0deg points up, 90deg right; the line spans the box's corners.
+    let dir = [a.sin(), -a.cos()];
+    let len = (rect.width() * a.sin()).abs() + (rect.height() * a.cos()).abs();
+    let params = Arc::new(GradientParams {
+        rect,
+        radius: radius
+            .min(rect.width() / 2.0)
+            .min(rect.height() / 2.0)
+            .max(0.0),
+        dir,
+        len,
+        opacity: painter.opacity(),
+        stops,
+        n: picked.len() as i32,
+    });
+    painter.add(egui::PaintCallback {
+        rect: rect.expand(1.0),
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, p| {
+            neon.paint_gradient(p.gl(), &info, &params);
         })),
     });
     true
