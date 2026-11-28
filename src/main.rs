@@ -2802,8 +2802,14 @@ impl ApplicationHandler<WakerEvent> for App {
                                   // Windows 11: black title bar and a violet hairline border, to match Lumox.
         #[cfg(windows)]
         let attributes = {
-            use winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindows};
+            use winit::platform::windows::{
+                Color, CornerPreference, IconExtWindows, WindowAttributesExtWindows,
+            };
+            // The Lumox icon embedded in lumox.exe (resource 1, see build.rs).
+            let icon = winit::window::Icon::from_resource(1, None).ok();
             attributes
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
                 .with_undecorated_shadow(true)
                 .with_corner_preference(CornerPreference::Round)
                 .with_title_background_color(Some(Color::from_rgb(0, 0, 0)))

@@ -36,6 +36,11 @@ fn main() -> eframe::Result {
                 "Lumox Setup"
             })
             .with_inner_size(WINDOW)
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../../assets/lumox-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }))
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false),

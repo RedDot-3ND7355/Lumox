@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
 license = "MPL-2.0"
+build = "build.rs"
 
 [dependencies]
 # Browser engine. Re-exports the embedding types we need (EventLoopWaker,
@@ -53,6 +54,10 @@ adblock = { git = "https://github.com/brave/adblock-rust", rev = "c4fb340e097c2e
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"
+
+[build-dependencies]
+# Embeds the Lumox icon (and version info) in lumox.exe.
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
