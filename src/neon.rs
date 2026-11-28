@@ -97,33 +97,16 @@ fn get() -> Option<Arc<Neon>> {
 
 impl Neon {
     fn new(gl: &glow::Context) -> Result<Self, String> {
-        let header = if gl.version().is_embedded {
-            "#version 300 es\nprecision highp float;\n"
-        } else {
-            "#version 330\n"
-        };
-        // SAFETY: plain shader and program creation on the current context.
-        unsafe {
-            let program = gl.create_program()?;
-            for (kind, src) in [
-                (glow::VERTEX_SHADER, VERTEX),
-                (glow::FRAGMENT_SHADER, FRAGMENT),
-            ] {
-                let shader = gl.create_shader(kind)?;
-                gl.shader_source(shader, &format!("{header}{src}"));
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    return Err(gl.get_shader_info_log(shader));
-                }
-                gl.attach_shader(program, shader);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                return Err(gl.get_program_info_log(program));
-            }
-            let vao = gl.create_vertex_array()?;
-            Ok(Self { program, vao })
-        }
+        let program = compile(gl, FRAGMENT)?;
+        let blur = compile(gl, BLUR)?;
+        // SAFETY: plain object creation on the current context.
+        let vao = unsafe { gl.create_vertex_array()? };
+        Ok(Self {
+            program,
+            vao,
+            blur,
+            backdrop: std::sync::Mutex::new(None),
+        })
     }
 
     fn paint(&self, gl: &glow::Context, info: &egui::PaintCallbackInfo, r: &RimParams) {
