@@ -130,6 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     storage::init(mode, profile);
     newtab::set_mode(mode);
+    start_log(mode);
     let explicit_address = address.is_some();
     let start_url = address
         .map(|arg| newtab::resolve_input(&arg))
@@ -144,6 +145,37 @@ fn main() -> Result<(), Box<dyn Error>> {
         start_url,
     };
     Ok(event_loop.run_app(&mut app)?)
+}
+
+/// Diagnostics: Lumox's and Servo's log go to `lumox.log` in the data folder
+/// (the previous run's log is kept as `lumox.old.log`). Private windows
+/// write nothing, since the log names the pages visited.
+fn start_log(mode: storage::Mode) {
+    if mode == storage::Mode::Private {
+        return;
+    }
+    let Some(dir) = storage::data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("lumox.log");
+    let _ = std::fs::rename(&path, dir.join("lumox.old.log"));
+    let Ok(file) = std::fs::File::create(&path) else {
+        return;
+    };
+    let filter = std::env::var("LUMOX_LOG").unwrap_or_else(|_| {
+        format!(
+            "{},lumox=info",
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "error".into())
+        )
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .with_writer(std::sync::Mutex::new(file))
+        .with_ansi(false)
+        .with_thread_names(true)
+        .try_init();
+    info!("Lumox {} log started", env!("CARGO_PKG_VERSION"));
 }
 
 // ── Tabs ─────────────────────────────────────────────────────────────────────
@@ -386,6 +418,10 @@ impl Lumox {
         }
         tabs[index].last_active = now;
         ACTIVE_SPACE.store(tabs[index].space, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            "Switch tab {previous} -> {index}: {}",
+            tabs[index].url.as_ref().map(|u| u.as_str()).unwrap_or("")
+        );
         self.active.set(index);
         for (i, tab) in tabs.iter().enumerate() {
             let Some(webview) = &tab.webview else {
@@ -2527,6 +2563,10 @@ impl WebViewDelegate for Lumox {
         self.window.request_redraw();
     }
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        info!(
+            "Load {status:?}: {}",
+            webview.url().map(|u| u.to_string()).unwrap_or_default()
+        );
         {
             let mut tabs = self.tabs.borrow_mut();
             if let Some(tab) = tabs
@@ -2759,6 +2799,9 @@ impl WebViewDelegate for Lumox {
             })
             .unwrap_or_default();
         let destination = format!("{:?}", request.destination);
+        if destination == "Style" {
+            info!("Stylesheet request: {url} (page {page})");
+        }
 
         if let Some(kind) = self
             .shields
@@ -2771,6 +2814,7 @@ impl WebViewDelegate for Lumox {
                     Blocked::Miner => stats.blocked_miners += 1,
                 }
             }
+            info!("Blocked {destination} {url} (page {page})");
             let response = WebResourceResponse::new(request.url.as_url().clone());
             load.intercept(response).cancel();
         }

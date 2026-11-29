@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -30,6 +30,8 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Logging
 tracing = "0.1"
+# Writes the diagnostics log (lumox.log in the data folder).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Downloads and optional filter lists are fetched with a small blocking HTTP
 # client on background threads (Servo has no download API yet).
