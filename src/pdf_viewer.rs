@@ -575,6 +575,7 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     use std::io::Read;
     response
+        .into_body()
         .into_reader()
         .take(512 * 1024 * 1024)
         .read_to_end(&mut bytes)

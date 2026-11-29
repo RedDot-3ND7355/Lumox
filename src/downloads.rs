@@ -531,26 +531,36 @@ fn disposition_name(header: &str) -> Option<String> {
 
 /// The worker: fetch `url` into `path` (resuming from `from` bytes).
 fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(60))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox/0.6 Servo/0.8")
-        .build();
-    let mut request = agent.get(url);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let mut request = agent.get(url).header(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox/0.9 Servo/0.8",
+    );
     if from > 0 {
-        request = request.set("Range", &format!("bytes={from}-"));
+        request = request.header("Range", format!("bytes={from}-"));
     }
     let response = match request.call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("Server error {code}")),
+        Err(ureq::Error::StatusCode(code)) => return Err(format!("Server error {code}")),
         Err(e) => return Err(format!("Network error: {e}")),
     };
-    let resumed = from > 0 && response.status() == 206;
+    let resumed = from > 0 && response.status().as_u16() == 206;
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
 
     // Decide the final name on the first request (the server may suggest one).
     let path = if from == 0 {
-        let named = response
-            .header("Content-Disposition")
+        let named = header("Content-Disposition")
+            .as_deref()
             .and_then(disposition_name)
             .filter(|n| !n.is_empty())
             .map(|n| path.with_file_name(n))
@@ -564,10 +574,7 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
     };
     *shared.path.lock().unwrap() = Some(path.clone());
     let start = if resumed { from } else { 0 };
-    if let Some(len) = response
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-    {
+    if let Some(len) = header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
         shared.total.store(start + len, Ordering::Relaxed);
     }
     shared.received.store(start, Ordering::Relaxed);
@@ -580,7 +587,7 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         .truncate(!resumed)
         .open(&part)
         .map_err(|e| format!("Can't write file: {e}"))?;
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if shared.stop.load(Ordering::Relaxed) {

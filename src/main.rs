@@ -2034,7 +2034,7 @@ impl Lumox {
                         }
                         _ => ureq::get(&url).call().ok().and_then(|r| {
                             let mut b = Vec::new();
-                            std::io::Read::read_to_end(&mut r.into_reader(), &mut b)
+                            std::io::Read::read_to_end(&mut r.into_body().into_reader(), &mut b)
                                 .ok()
                                 .map(|_| b)
                         }),

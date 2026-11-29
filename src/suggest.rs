@@ -226,14 +226,18 @@ impl Suggest {
             encode(&query)
         );
         std::thread::spawn(move || {
-            let Ok(response) = ureq::get(&url)
-                .timeout(std::time::Duration::from_secs(4))
-                .set("User-Agent", "Mozilla/5.0 Lumox")
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(4)))
+                .build()
+                .into();
+            let Ok(response) = agent
+                .get(&url)
+                .header("User-Agent", "Mozilla/5.0 Lumox")
                 .call()
             else {
                 return;
             };
-            let Ok(text) = response.into_string() else {
+            let Ok(text) = response.into_body().read_to_string() else {
                 return;
             };
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {

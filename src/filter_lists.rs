@@ -88,13 +88,18 @@ pub fn retry(list: (&'static str, &'static str)) {
 }
 
 fn fetch(list: (&'static str, &'static str)) -> Result<(), String> {
-    let text = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(60))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
         .build()
+        .into();
+    let text = agent
         .get(list.1)
         .call()
         .map_err(|e| e.to_string())?
-        .into_string()
+        .into_body()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_string()
         .map_err(|e| e.to_string())?;
     if !text.starts_with('[') && !text.starts_with('!') {
         return Err("Not a filter list".into());

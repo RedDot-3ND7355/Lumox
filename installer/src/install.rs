@@ -130,7 +130,8 @@ fn install_vc_runtime() -> Result<(), String> {
     let path = std::env::temp_dir().join("lumox_vc_redist.x64.exe");
     let resp = ureq::get(url).call().map_err(|e| e.to_string())?;
     let mut body = Vec::new();
-    resp.into_reader()
+    resp.into_body()
+        .into_reader()
         .read_to_end(&mut body)
         .map_err(|e| e.to_string())?;
     std::fs::write(&path, body).map_err(|e| e.to_string())?;
