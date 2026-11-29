@@ -221,12 +221,12 @@ pub fn windows_hello(message: &str) -> Hello {
         use windows::Security::Credentials::UI::{
             UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
         };
-        let available = UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.get());
+        let available = UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.join());
         if !matches!(available, Ok(a) if a == UserConsentVerifierAvailability::Available) {
             return Hello::Unavailable;
         }
         match UserConsentVerifier::RequestVerificationAsync(&HSTRING::from(message))
-            .and_then(|op| op.get())
+            .and_then(|op| op.join())
         {
             Ok(r) if r == UserConsentVerificationResult::Verified => Hello::Verified,
             _ => Hello::Failed,
