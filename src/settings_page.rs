@@ -56,7 +56,7 @@ const KEYWORDS: [&str; 17] = [
     "system cpu priority proxy hardware acceleration",
     "reset defaults restore",
     "extensions",
-    "about version servo licence license credits welcome",
+    "about version servo licence license credits welcome error log logging diagnostics bug report",
 ];
 
 #[derive(Default)]
@@ -1202,6 +1202,30 @@ impl SettingsPage {
                         },
                     );
                     row(ui, "Credits", "Servo (MPL-2.0), egui (MIT/Apache-2.0), adblock-rust (MPL-2.0), EasyList and EasyPrivacy, NoCoin, Inter and JetBrains Mono (OFL)", true, |_| {});
+                });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Error logging",
+                        "Saves lumox.log and servo.log for bug reports (the sites you visit are in them; private windows never log). Applies after restarting Lumox",
+                        "lumox_set_error_log",
+                        &mut s.error_log,
+                        false,
+                    );
+                    row(
+                        ui,
+                        "Log folder",
+                        "Send lumox.log and servo.log (or the .old.log ones from the run before)",
+                        true,
+                        |ui| {
+                            if pill(ui, "Open folder", true) {
+                                if let Some(dir) = crate::storage::data_dir() {
+                                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                }
+                            }
+                        },
+                    );
                 });
             }
         }

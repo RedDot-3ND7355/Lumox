@@ -211,12 +211,16 @@ fn shortcut_char(event: &KeyEvent) -> Option<char> {
     letters.iter().find(|(k, _)| *k == code).map(|&(_, c)| c)
 }
 
-/// Diagnostics: Lumox's log goes to `lumox.log` and Servo's (its standard
-/// error output) to `servo.log` in the data folder; the previous run's logs
-/// are kept as `*.old.log`. Private windows write nothing, since the logs
-/// name the pages visited.
+/// Diagnostics (Settings › About › Error logging, off by default, or the
+/// LUMOX_LOG variable): Lumox's log goes to `lumox.log` and Servo's (its
+/// standard error output) to `servo.log` in the data folder; the previous
+/// run's logs are kept as `*.old.log`. Private windows write nothing, since
+/// the logs name the pages visited.
 fn start_log(mode: storage::Mode) {
     if mode == storage::Mode::Private {
+        return;
+    }
+    if !Settings::load().error_log && std::env::var_os("LUMOX_LOG").is_none() {
         return;
     }
     let Some(dir) = storage::data_dir() else {
