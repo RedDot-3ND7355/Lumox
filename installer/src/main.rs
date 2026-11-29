@@ -27,7 +27,13 @@ const WINDOW: [f32; 2] = [880.0, 720.0];
 const PANEL: [f32; 2] = [760.0, 600.0];
 
 fn main() -> eframe::Result {
-    let uninstall = std::env::args().any(|a| a == "--uninstall");
+    // "Uninstall Lumox.exe" (the copy Setup leaves in the install folder)
+    // uninstalls when opened directly too, not only with --uninstall.
+    let named_uninstall = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.file_stem().map(|n| n.to_string_lossy().to_lowercase()))
+        .is_some_and(|n| n.starts_with("uninstall"));
+    let uninstall = named_uninstall || std::env::args().any(|a| a == "--uninstall");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(if uninstall {
