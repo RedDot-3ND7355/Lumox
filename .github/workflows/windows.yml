@@ -87,6 +87,16 @@ jobs:
           $out = "dist\Lumox"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\release\lumox.exe $out
+          # WebGL turns on ANGLE in surfman: libEGL.dll and libGLESv2.dll
+          # (built by mozangle) must sit beside lumox.exe.
+          Get-ChildItem target\release -Recurse -Include *.dll -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\deps\\' } | ForEach-Object { Write-Host "Built DLL: $($_.FullName)" }
+          foreach ($angle in "libEGL.dll", "libGLESv2.dll") {
+            $f = Get-ChildItem target\release\build -Recurse -Filter $angle -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $f) { throw "$angle wasn't built (mozangle)" }
+            Copy-Item $f.FullName $out
+          }
           $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
