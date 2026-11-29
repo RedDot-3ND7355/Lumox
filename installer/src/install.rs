@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-/// lumox.exe, deflate-compressed by build.rs.
+/// lumox.exe and its GStreamer DLLs, deflate-compressed by build.rs (see its
+/// header for the layout).
 static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.deflate"));
 const PAYLOAD_SIZE: &str = env!("LUMOX_PAYLOAD_SIZE");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -168,27 +169,50 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
                 .into(),
         );
     }
-    // 1. Copy Lumox.
+    // 1. Copy Lumox (lumox.exe and the media DLLs beside it).
     set(p, 0.0, 0);
     std::fs::create_dir_all(&opts.dir)
         .map_err(|e| format!("Couldn't create {}: {e}", opts.dir.display()))?;
     let exe = opts.dir.join("lumox.exe");
-    let mut out = std::fs::File::create(&exe).map_err(|e| {
-        format!("Couldn't write lumox.exe ({e}). If Lumox is open, close it and try again.")
-    })?;
     let mut dec = flate2::read::DeflateDecoder::new(PAYLOAD);
     let mut buf = vec![0u8; 1 << 20];
     let mut written = 0u64;
+    let mut names: Vec<String> = Vec::new();
     loop {
-        let n = dec.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+        let mut len = [0u8; 2];
+        match dec.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
         }
-        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        written += n as u64;
-        set(p, 60.0 * written as f32 / size as f32, 0);
+        let mut name = vec![0u8; u16::from_le_bytes(len) as usize];
+        dec.read_exact(&mut name).map_err(|e| e.to_string())?;
+        let name = String::from_utf8_lossy(&name).to_string();
+        if name.contains(['/', '\\']) || name.contains("..") {
+            return Err("This setup is damaged. Download LumoxSetup again.".into());
+        }
+        let mut size_bytes = [0u8; 8];
+        dec.read_exact(&mut size_bytes).map_err(|e| e.to_string())?;
+        let mut left = u64::from_le_bytes(size_bytes);
+        let target = opts.dir.join(&name);
+        let mut out = std::fs::File::create(&target).map_err(|e| {
+            format!("Couldn't write {name} ({e}). If Lumox is open, close it and try again.")
+        })?;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = dec.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("This setup is damaged. Download LumoxSetup again.".into());
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            left -= n as u64;
+            written += n as u64;
+            set(p, 60.0 * written as f32 / size as f32, 0);
+        }
+        names.push(name);
     }
-    drop(out);
+    // What uninstall removes.
+    let _ = std::fs::write(opts.dir.join("files.txt"), names.join("\r\n"));
 
     // 2. Visual C++ runtime.
     set(p, 62.0, 1);
@@ -384,6 +408,15 @@ pub fn uninstall(dir: PathBuf, remove_data: bool, p: Shared) {
         .status();
     set(&p, 70.0, 2);
     let _ = std::fs::remove_file(dir.join("lumox.exe"));
+    // The media DLLs installed beside lumox.exe (listed by setup).
+    if let Ok(list) = std::fs::read_to_string(dir.join("files.txt")) {
+        for name in list.lines().map(str::trim).filter(|n| !n.is_empty()) {
+            if !name.contains(['/', '\\']) && !name.contains("..") {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("files.txt"));
     if remove_data {
         if let Some(data) = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Lumox"))
         {

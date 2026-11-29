@@ -24,6 +24,36 @@ jobs:
           pip install uv
           choco install llvm nasm -y --no-progress
 
+      # GStreamer: Servo plays <video>, <audio> and Web Audio with it. The same
+      # MSIs servo's `mach bootstrap` uses, unpacked (no system install).
+      - name: Cache GStreamer
+        id: gst-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\gst
+          key: gstreamer-msvc-x86_64-1.22.8
+
+      - name: Install GStreamer
+        shell: pwsh
+        run: |
+          $dir = "C:\gst"
+          if (-not (Get-ChildItem $dir -Recurse -Filter ffi-7.dll -ErrorAction SilentlyContinue)) {
+            $base = "https://github.com/servo/servo-build-deps/releases/download/msvc-deps"
+            foreach ($m in "gstreamer-1.0-msvc-x86_64-1.22.8.msi", "gstreamer-1.0-devel-msvc-x86_64-1.22.8.msi") {
+              Invoke-WebRequest "$base/$m" -OutFile "$env:RUNNER_TEMP\$m"
+              $p = Start-Process msiexec -ArgumentList "/a `"$env:RUNNER_TEMP\$m`" /qn TARGETDIR=$dir" -Wait -PassThru
+              if ($p.ExitCode -ne 0) { throw "msiexec failed on $m ($($p.ExitCode))" }
+            }
+          }
+          $ffi = Get-ChildItem $dir -Recurse -Filter ffi-7.dll | Select-Object -First 1
+          if (-not $ffi) { throw "GStreamer didn't unpack" }
+          $root = $ffi.Directory.Parent.FullName
+          Write-Host "GStreamer root: $root"
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root\" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+          if (-not (Test-Path "$root\bin\pkg-config.exe")) { choco install pkgconfiglite -y --no-progress }
+
       # Restore and save the cache in separate steps so a failed build still
       # saves the compiled Servo crates: the next run only rebuilds Lumox.
       - name: Restore cargo cache
@@ -42,16 +72,53 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Upload lumox.exe
+      # lumox.exe needs GStreamer's DLLs beside it, and Servo loads the media
+      # plugins from its own folder: gather the plugins servoshell ships plus
+      # every DLL they and lumox.exe link to (found with dumpbin).
+      - name: Gather Lumox with its media libraries
+        shell: pwsh
+        run: |
+          $root = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64.TrimEnd('\')
+          $out = "dist\Lumox"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\release\lumox.exe $out
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi"
+          foreach ($pl in $plugins) {
+            $f = "$root\lib\gstreamer-1.0\$pl.dll"
+            if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found" }
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          Get-ChildItem $out -Filter *.* | Where-Object { $_.Extension -in ".exe", ".dll" } | ForEach-Object { $queue.Enqueue($_.FullName) }
+          $seen = @{}
+          while ($queue.Count -gt 0) {
+            $file = $queue.Dequeue()
+            foreach ($line in (& $dumpbin /nologo /dependents $file)) {
+              $name = $line.Trim()
+              if ($name -notmatch '\.dll$' -or $seen.ContainsKey($name)) { continue }
+              $seen[$name] = $true
+              $src = "$root\bin\$name"
+              if ((Test-Path $src) -and -not (Test-Path "$out\$name")) {
+                Copy-Item $src $out
+                $queue.Enqueue("$out\$name")
+              }
+            }
+          }
+          $files = Get-ChildItem $out
+          Write-Host "Packaged $($files.Count) files, $([math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB)) MB"
+
+      - name: Upload Lumox (lumox.exe + media DLLs)
         uses: actions/upload-artifact@v4
         with:
           name: lumox-windows
-          path: target/release/lumox.exe
+          path: dist/Lumox
 
       # LumoxSetup.exe: the neon installer, with lumox.exe packed inside.
       - name: Build installer
         env:
-          LUMOX_PAYLOAD: ${{ github.workspace }}\target\release\lumox.exe
+          LUMOX_PAYLOAD: ${{ github.workspace }}\dist\Lumox
         run: cargo build --release --manifest-path installer/Cargo.toml
 
       - name: Save cargo cache

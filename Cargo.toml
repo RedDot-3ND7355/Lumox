@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -10,7 +10,10 @@ build = "build.rs"
 [dependencies]
 # Browser engine. Re-exports the embedding types we need (EventLoopWaker,
 # DevicePixel, input events, rendering contexts, …).
-servo = "=0.8.0"
+# media-gstreamer: <video>, <audio> and Web Audio (GStreamer, shipped next to
+# lumox.exe); default_web_features: WebGL, WebGPU, gamepads and the rest of
+# what servoshell 0.8 turns on.
+servo = { version = "=0.8.0", features = ["media-gstreamer", "default_web_features"] }
 
 # Windowing + event loop (same version Servo 0.8 is built and tested with)
 winit = "0.30.13"
@@ -31,7 +34,8 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 # Logging
 tracing = "0.1"
 # Writes the diagnostics log (lumox.log in the data folder).
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# No `tracing-log`: Servo installs its own `log` logger (setup_logging).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi", "env-filter"] }
 
 # Downloads and optional filter lists are fetched with a small blocking HTTP
 # client on background threads (Servo has no download API yet).
@@ -65,7 +69,7 @@ winresource = "0.1"
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
 # Windows Hello (UserConsentVerifier) before filling a saved card.
 windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 # Servo is huge; a little optimisation keeps debug builds usable.

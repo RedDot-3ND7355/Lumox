@@ -109,7 +109,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::var_os("RUST_LOG").is_none() {
         std::env::set_var(
             "RUST_LOG",
-            "error,script::dom::html::scripting::htmlscriptelement=off,\
+            "error,servo=warn,servo_media=warn,servo_media_gstreamer=warn,\
+             script::dom::html::scripting::htmlscriptelement=off,\
              script::scripting::script_module=off,script::dom::bindings::error=off",
         );
     }
@@ -210,9 +211,10 @@ fn shortcut_char(event: &KeyEvent) -> Option<char> {
     letters.iter().find(|(k, _)| *k == code).map(|&(_, c)| c)
 }
 
-/// Diagnostics: Lumox's and Servo's log go to `lumox.log` in the data folder
-/// (the previous run's log is kept as `lumox.old.log`). Private windows
-/// write nothing, since the log names the pages visited.
+/// Diagnostics: Lumox's log goes to `lumox.log` and Servo's (its standard
+/// error output) to `servo.log` in the data folder; the previous run's logs
+/// are kept as `*.old.log`. Private windows write nothing, since the logs
+/// name the pages visited.
 fn start_log(mode: storage::Mode) {
     if mode == storage::Mode::Private {
         return;
@@ -239,6 +241,22 @@ fn start_log(mode: storage::Mode) {
         .with_thread_names(true)
         .try_init();
     info!("Lumox {} log started", env!("CARGO_PKG_VERSION"));
+
+    // Servo logs with the `log` crate to standard error (`setup_logging`).
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+        let servo_log = dir.join("servo.log");
+        let _ = std::fs::rename(&servo_log, dir.join("servo.old.log"));
+        if let Ok(file) = std::fs::File::create(&servo_log) {
+            let handle = file.into_raw_handle();
+            // SAFETY: the handle stays open for the rest of the process.
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, handle as _);
+            }
+        }
+    }
 }
 
 // ── Tabs ─────────────────────────────────────────────────────────────────────
