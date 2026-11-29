@@ -147,6 +147,69 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(event_loop.run_app(&mut app)?)
 }
 
+/// The key of a Ctrl shortcut, lowercased. On Windows, Ctrl changes what
+/// the key "types" (control characters), and non-Latin layouts type other
+/// letters, so fall back to the key's position (like Chrome does).
+fn shortcut_char(event: &KeyEvent) -> Option<char> {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    if let Key::Character(text) = &event.logical_key {
+        let mut chars = text.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || matches!(c, '=' | '+' | '-') {
+                return Some(c);
+            }
+        }
+    }
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return None;
+    };
+    let letters = [
+        (KeyCode::KeyA, 'a'),
+        (KeyCode::KeyB, 'b'),
+        (KeyCode::KeyC, 'c'),
+        (KeyCode::KeyD, 'd'),
+        (KeyCode::KeyE, 'e'),
+        (KeyCode::KeyF, 'f'),
+        (KeyCode::KeyG, 'g'),
+        (KeyCode::KeyH, 'h'),
+        (KeyCode::KeyI, 'i'),
+        (KeyCode::KeyJ, 'j'),
+        (KeyCode::KeyK, 'k'),
+        (KeyCode::KeyL, 'l'),
+        (KeyCode::KeyM, 'm'),
+        (KeyCode::KeyN, 'n'),
+        (KeyCode::KeyO, 'o'),
+        (KeyCode::KeyP, 'p'),
+        (KeyCode::KeyQ, 'q'),
+        (KeyCode::KeyR, 'r'),
+        (KeyCode::KeyS, 's'),
+        (KeyCode::KeyT, 't'),
+        (KeyCode::KeyU, 'u'),
+        (KeyCode::KeyV, 'v'),
+        (KeyCode::KeyW, 'w'),
+        (KeyCode::KeyX, 'x'),
+        (KeyCode::KeyY, 'y'),
+        (KeyCode::KeyZ, 'z'),
+        (KeyCode::Digit0, '0'),
+        (KeyCode::Digit1, '1'),
+        (KeyCode::Digit2, '2'),
+        (KeyCode::Digit3, '3'),
+        (KeyCode::Digit4, '4'),
+        (KeyCode::Digit5, '5'),
+        (KeyCode::Digit6, '6'),
+        (KeyCode::Digit7, '7'),
+        (KeyCode::Digit8, '8'),
+        (KeyCode::Digit9, '9'),
+        (KeyCode::Equal, '='),
+        (KeyCode::Minus, '-'),
+        (KeyCode::NumpadAdd, '+'),
+        (KeyCode::NumpadSubtract, '-'),
+        (KeyCode::Numpad0, '0'),
+    ];
+    letters.iter().find(|(k, _)| *k == code).map(|&(_, c)| c)
+}
+
 /// Diagnostics: Lumox's and Servo's log go to `lumox.log` in the data folder
 /// (the previous run's log is kept as `lumox.old.log`). Private windows
 /// write nothing, since the log names the pages visited.
@@ -2104,36 +2167,142 @@ impl Lumox {
 
     /// Browser shortcuts that are never sent to the page. Returns true if handled.
     fn handle_shortcut(&self, event: &KeyEvent) -> bool {
-        if event.state != ElementState::Pressed || !self.modifiers.get().control_key() {
+        use winit::keyboard::NamedKey;
+        if event.state != ElementState::Pressed {
             return false;
         }
-        let Key::Character(ref c) = event.logical_key else {
+        let m = self.modifiers.get();
+        let (ctrl, shift, alt) = (m.control_key(), m.shift_key(), m.alt_key());
+        let repeat = event.repeat;
+
+        // Function and navigation keys.
+        if let Key::Named(named) = &event.logical_key {
+            match named {
+                NamedKey::F5 | NamedKey::BrowserRefresh if !repeat => self.run(Command::Reload),
+                NamedKey::F6 if !repeat => self.chrome.borrow_mut().focus_location(),
+                NamedKey::F11 if !repeat => self.toggle_fullscreen(),
+                NamedKey::BrowserBack => self.run(Command::Back),
+                NamedKey::BrowserForward => self.run(Command::Forward),
+                NamedKey::ArrowLeft if alt && !ctrl && !shift => self.run(Command::Back),
+                NamedKey::ArrowRight if alt && !ctrl && !shift => self.run(Command::Forward),
+                NamedKey::Tab if ctrl && !alt => self.cycle_tab(if shift { -1 } else { 1 }),
+                NamedKey::PageDown if ctrl && !alt && !shift => self.cycle_tab(1),
+                NamedKey::PageUp if ctrl && !alt && !shift => self.cycle_tab(-1),
+                _ => return false,
+            }
+            self.window.request_redraw();
+            return true;
+        }
+
+        // Ctrl + a letter, digit or zoom key. Ctrl+Alt is AltGr on Windows
+        // (it types characters like @ and €), so it's left alone.
+        if !ctrl || alt {
+            return false;
+        }
+        let Some(c) = shortcut_char(event) else {
             return false;
         };
-        match c.to_lowercase().as_str() {
-            "t" if self.modifiers.get().shift_key() => self.run(Command::ReopenClosed),
-            "t" => self.run(Command::NewTab),
-            "w" => self.run(Command::CloseTab(self.active.get())),
-            "l" => self.chrome.borrow_mut().focus_location(),
-            "r" => self.run(Command::Reload),
-            "h" => self.run(Command::OpenHistory),
-            "d" => self.run(Command::ToggleBookmark),
-            "j" => self.run(Command::OpenPage(PageKind::Downloads)),
-            "o" if self.modifiers.get().shift_key() => {
-                self.run(Command::OpenPage(PageKind::Bookmarks))
-            }
-            "n" if self.modifiers.get().shift_key() => {
-                self.run(Command::NewWindow("private".into()))
-            }
-            "n" => self.run(Command::NewWindow(String::new())),
-            "p" => self.run(Command::OpenPrint),
-            "f" => self.run(Command::OpenFind),
-            "k" => self.run(Command::OpenPalette),
-            "s" if self.modifiers.get().shift_key() => self.run(Command::ToggleSplit),
+        match c {
+            '=' | '+' => self.zoom_by(Some(1)),
+            '-' => self.zoom_by(Some(-1)),
+            '0' => self.zoom_by(None),
+            '1'..='8' if !repeat => self.activate_nth(c as usize - '1' as usize),
+            '9' if !repeat => self.activate_nth(usize::MAX),
+            _ if repeat => return false,
+            't' if shift => self.run(Command::ReopenClosed),
+            't' => self.run(Command::NewTab),
+            'w' => self.run(Command::CloseTab(self.active.get())),
+            'l' | 'e' => self.chrome.borrow_mut().focus_location(),
+            'r' => self.run(Command::Reload),
+            'h' => self.run(Command::OpenHistory),
+            'd' => self.run(Command::ToggleBookmark),
+            'j' => self.run(Command::OpenPage(PageKind::Downloads)),
+            'o' if shift => self.run(Command::OpenPage(PageKind::Bookmarks)),
+            'n' if shift => self.run(Command::NewWindow("private".into())),
+            'n' => self.run(Command::NewWindow(String::new())),
+            'p' => self.run(Command::OpenPrint),
+            'f' => self.run(Command::OpenFind),
+            'k' => self.run(Command::OpenPalette),
+            's' if shift => self.run(Command::ToggleSplit),
             _ => return false,
         }
         self.window.request_redraw();
         true
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab: the next or previous tab in this space.
+    fn cycle_tab(&self, delta: i64) {
+        let space = active_space();
+        let order: Vec<usize> = {
+            let tabs = self.tabs.borrow();
+            (0..tabs.len())
+                .filter(|&i| tabs[i].space == space)
+                .collect()
+        };
+        if order.len() < 2 {
+            return;
+        }
+        let pos = order
+            .iter()
+            .position(|&i| i == self.active.get())
+            .unwrap_or(0) as i64;
+        let n = order.len() as i64;
+        self.activate(order[(pos + delta).rem_euclid(n) as usize]);
+    }
+
+    /// Ctrl+1…8: that tab of this space; Ctrl+9 (`usize::MAX`): the last one.
+    fn activate_nth(&self, nth: usize) {
+        let space = active_space();
+        let order: Vec<usize> = {
+            let tabs = self.tabs.borrow();
+            (0..tabs.len())
+                .filter(|&i| tabs[i].space == space)
+                .collect()
+        };
+        let target = if nth == usize::MAX {
+            order.last()
+        } else {
+            order.get(nth)
+        };
+        if let Some(&i) = target {
+            self.activate(i);
+        }
+    }
+
+    /// Ctrl +/-: zoom the page in steps like Chrome's; Ctrl+0 (`None`): back to
+    /// the default zoom.
+    fn zoom_by(&self, step: Option<i32>) {
+        const STEPS: [f32; 15] = [
+            0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+        ];
+        let Some(webview) = self.focused_webview() else {
+            return;
+        };
+        let zoom = match step {
+            None => self.settings.borrow().default_zoom as f32 / 100.0,
+            Some(dir) => {
+                let now = webview.page_zoom();
+                let next = if dir > 0 {
+                    STEPS.iter().copied().find(|&z| z > now + 0.001)
+                } else {
+                    STEPS.iter().rev().copied().find(|&z| z < now - 0.001)
+                };
+                match next {
+                    Some(z) => z,
+                    None => return,
+                }
+            }
+        };
+        webview.set_page_zoom(zoom);
+    }
+
+    fn toggle_fullscreen(&self) {
+        let full = self.window.fullscreen().is_none();
+        self.window.set_fullscreen(if full {
+            Some(winit::window::Fullscreen::Borderless(None))
+        } else {
+            None
+        });
     }
 
     fn mouse_over_chrome(&self) -> bool {
@@ -2218,6 +2387,11 @@ impl Lumox {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers.set(modifiers.state()),
             WindowEvent::Focused(focused) => {
                 self.window_focused.set(*focused);
+                // Keys let go while another window had focus never send a
+                // release here: don't leave Ctrl/Shift/Alt "stuck".
+                if !*focused {
+                    self.modifiers.set(ModifiersState::empty());
+                }
                 self.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {

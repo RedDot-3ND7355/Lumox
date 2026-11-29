@@ -51,6 +51,11 @@ pub struct Suggest {
     pub anchor: Rect,
     remote: Remote,
     requested: String,
+    /// Which engine answer the list includes (so newer answers get folded in).
+    folded: String,
+    /// Bumped for every request; an answer that isn't the newest is dropped,
+    /// so a slow answer for "yo" can't overwrite the one for "you".
+    generation: Arc<std::sync::atomic::AtomicU64>,
     /// (query, time) of the next remote request, debounced.
     pending: Option<(String, f64)>,
     waker: Option<Arc<Mutex<Box<dyn Fn() + Send>>>>,
@@ -68,6 +73,8 @@ impl Default for Suggest {
             anchor: Rect::NOTHING,
             remote: Arc::new(Mutex::new(None)),
             requested: String::new(),
+            folded: String::new(),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending: None,
             waker: None,
             opened_at: 0.0,
@@ -186,8 +193,10 @@ impl Suggest {
             }
         }
         // Keep engine suggestions that still match what's typed.
+        self.folded.clear();
         if let Ok(guard) = self.remote.lock() {
             if let Some((rq, list)) = guard.as_ref() {
+                self.folded = rq.clone();
                 if q.starts_with(&rq.to_lowercase()) || rq.to_lowercase().starts_with(&q) {
                     for s in list.iter().filter(|s| s.to_lowercase().starts_with(&q)) {
                         if items.len() >= 10 {
@@ -214,12 +223,21 @@ impl Suggest {
     }
 
     fn fetch(&mut self, query: String, engine: usize) {
-        if self.requested == query {
+        // Already answered (a failed request is asked again).
+        let answered = self
+            .remote
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|(q, _)| *q == query));
+        if self.requested == query && answered {
             return;
         }
         self.requested = query.clone();
         let remote = self.remote.clone();
         let waker = self.waker.clone();
+        use std::sync::atomic::Ordering;
+        let generation = self.generation.clone();
+        let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
         let url = format!(
             "{}{}",
             ENDPOINTS[engine.min(ENDPOINTS.len() - 1)],
@@ -237,9 +255,16 @@ impl Suggest {
             else {
                 return;
             };
-            let Ok(text) = response.into_body().read_to_string() else {
+            // Some engines answer in Latin-1, not UTF-8: decode leniently.
+            let Ok(bytes) = response
+                .into_body()
+                .with_config()
+                .limit(1024 * 1024)
+                .read_to_vec()
+            else {
                 return;
             };
+            let text = String::from_utf8_lossy(&bytes);
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 return;
             };
@@ -253,6 +278,9 @@ impl Suggest {
                         .collect()
                 })
                 .unwrap_or_default();
+            if generation.load(Ordering::SeqCst) != mine {
+                return; // the user has typed on; a newer answer is coming
+            }
             if let Ok(mut guard) = remote.lock() {
                 *guard = Some((query, list));
             }
@@ -313,8 +341,7 @@ impl Suggest {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|(q, l)| (q.clone(), l.len())));
-        let have = self.items.iter().filter(|i| i.kind == Kind::Search).count();
-        if arrived.is_some_and(|(q, n)| q == self.requested && n > 0 && have == 0) {
+        if arrived.is_some_and(|(q, n)| q == self.requested && n > 0 && q != self.folded) {
             self.rebuild(bookmarks, history);
         }
         if !self.open || self.items.is_empty() || !self.anchor.is_positive() {
