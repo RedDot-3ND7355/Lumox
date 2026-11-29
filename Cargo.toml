@@ -66,6 +66,10 @@ getrandom = "0.4"
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+# Like servoshell on Windows: ANGLE (Direct3D) instead of WGL. WebGL turns on
+# surfman's EGL path, and no-wgl builds the libEGL/libGLESv2 DLLs it loads
+# (CI copies them beside lumox.exe).
+servo = { version = "=0.8.0", features = ["no-wgl"] }
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
 # Windows Hello (UserConsentVerifier) before filling a saved card.
 windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation"] }
