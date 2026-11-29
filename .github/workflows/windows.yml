@@ -70,6 +70,11 @@ jobs:
             windows-cargo-
 
       - name: Build
+        env:
+          # mozangle (WebGL) runs bindgen with choco's LLVM, older than the
+          # Clang 22 that Visual Studio 18's STL insists on.
+          BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+          CXXFLAGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
         run: cargo build --release
 
       # lumox.exe needs GStreamer's DLLs beside it, and Servo loads the media
