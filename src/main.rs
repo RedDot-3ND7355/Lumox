@@ -276,6 +276,21 @@ fn start_log(mode: storage::Mode) {
     }
 }
 
+/// Middle-click autoscroll: the page scrolls toward the pointer, faster the
+/// further it is from where the wheel was clicked.
+#[derive(Clone, Copy)]
+struct AutoScroll {
+    /// Where the wheel was pressed (device px in the page).
+    anchor: Point2D<f32, DevicePixel>,
+    /// Last scroll step.
+    last: Instant,
+    /// The pointer left the dead zone while the wheel was held: releasing the
+    /// wheel ends it (drag style). Otherwise it stays on until the next click.
+    dragged: bool,
+    /// The wheel is still held down.
+    held: bool,
+}
+
 // ── Tabs ─────────────────────────────────────────────────────────────────────
 
 /// A browser tab. When the tab freezer unloads it, `webview` is `None` and the
@@ -432,6 +447,16 @@ struct Lumox {
     /// A page is fullscreen (Fullscreen API), and whether the window was
     /// already fullscreen (F11) before it, so leaving puts it back as it was.
     page_fullscreen: Cell<Option<bool>>,
+    /// The link under the mouse (Servo reports it as status text), for
+    /// middle-click and Ctrl+click "open in new tab".
+    hovered_link: RefCell<Option<Url>>,
+    /// A Ctrl+click opened a link in a tab: its release isn't the page's.
+    swallow_left_release: Cell<bool>,
+    /// Middle-click autoscroll (like Chrome), while it's on.
+    autoscroll: Cell<Option<AutoScroll>>,
+    /// Tabs opened in the background from the current tab since it was
+    /// activated: the next one goes after them (like Chrome).
+    background_opened: Cell<usize>,
     /// Last mouse position in logical pixels from the window's top-left.
     mouse_logical: Cell<Option<(f32, f32)>>,
     modifiers: Cell<ModifiersState>,
@@ -499,6 +524,9 @@ impl Lumox {
         let previous = self.active.get();
         if index != previous {
             self.exit_page_fullscreen();
+            self.background_opened.set(0);
+            self.stop_autoscroll();
+            *self.hovered_link.borrow_mut() = None;
         }
         // Switching to the tab that's in split view's right pane ends split view.
         if self.split_key() == Some(self.tabs.borrow()[index].key) {
@@ -1516,6 +1544,7 @@ impl Lumox {
         if self.smooth.borrow().is_active() {
             self.window.request_redraw();
         }
+        self.tick_autoscroll();
 
         let tab_infos: Vec<TabInfo> = {
             let mut tabs = self.tabs.borrow_mut();
@@ -2350,6 +2379,88 @@ impl Lumox {
         webview.set_page_zoom(zoom);
     }
 
+    /// Open a link in a new tab next to the current one, without switching to
+    /// it (middle-click, Ctrl+click). Ctrl+Shift+click switches to it.
+    fn open_link_in_tab(&self, url: Url, switch: bool) {
+        let webview = self.new_webview(url);
+        let index = {
+            let mut tabs = self.tabs.borrow_mut();
+            let at = (self.active.get() + 1 + self.background_opened.get()).min(tabs.len());
+            tabs.insert(at, Tab::live(webview.clone()));
+            at
+        };
+        if switch {
+            self.activate(index);
+        } else {
+            webview.hide();
+            webview.set_focused(false);
+            self.background_opened.set(self.background_opened.get() + 1);
+            if let Some(w) = self.active_webview() {
+                w.set_focused(true);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    /// The link under the mouse, if it's one Lumox can open in a tab.
+    fn link_under_mouse(&self) -> Option<Url> {
+        self.hovered_link
+            .borrow()
+            .clone()
+            .filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
+    }
+
+    fn stop_autoscroll(&self) {
+        if self.autoscroll.take().is_some() {
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.set_autoscroll(None);
+            }
+            self.window.request_redraw();
+        }
+    }
+
+    /// One autoscroll step (each frame while it's on).
+    fn tick_autoscroll(&self) {
+        let Some(mut state) = self.autoscroll.get() else {
+            return;
+        };
+        let Some(webview) = self.active_webview() else {
+            self.stop_autoscroll();
+            return;
+        };
+        let now = Instant::now();
+        let dt = now.duration_since(state.last).as_secs_f32().min(0.05);
+        state.last = now;
+        let scale = self.window.scale_factor() as f32;
+        let dead = 12.0 * scale;
+        let pointer = self.mouse_in_page.get();
+        let speed = |d: f32| {
+            let past = (d.abs() - dead).max(0.0) / scale;
+            // Logical px per second: gentle near the anchor, quick far away.
+            d.signum() * (past * 6.0 + past * past * 0.04) * scale
+        };
+        let (dx, dy) = (
+            speed(pointer.x - state.anchor.x),
+            speed(pointer.y - state.anchor.y),
+        );
+        if state.held && (dx != 0.0 || dy != 0.0) {
+            state.dragged = true;
+        }
+        self.autoscroll.set(Some(state));
+        if dx != 0.0 || dy != 0.0 {
+            webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                WheelDelta {
+                    x: -(dx * dt) as f64,
+                    y: -(dy * dt) as f64,
+                    z: 0.0,
+                    mode: WheelMode::DeltaPixel,
+                },
+                state.anchor.into(),
+            )));
+        }
+        self.window.request_redraw();
+    }
+
     /// Ask the page to leave fullscreen and put the browser back right away
     /// (Servo confirms with `notify_fullscreen_state_changed`).
     fn exit_page_fullscreen(&self) {
@@ -2500,6 +2611,7 @@ impl Lumox {
                 if !*focused {
                     self.modifiers.set(ModifiersState::empty());
                     self.page_buttons.set(0);
+                    self.stop_autoscroll();
                 }
                 self.window.request_redraw();
             }
@@ -2509,6 +2621,35 @@ impl Lumox {
                     (position.x / scale) as f32,
                     (position.y / scale) as f32,
                 )));
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.autoscroll.get().is_some() =>
+            {
+                self.stop_autoscroll();
+                return;
+            }
+            WindowEvent::MouseWheel { .. } if self.autoscroll.get().is_some() => {
+                self.stop_autoscroll();
+                return;
+            }
+            // Autoscroll: any press ends it (and is used up, wherever it is),
+            // and letting go of the wheel after moving ends it too.
+            WindowEvent::MouseInput { state, button, .. } if self.autoscroll.get().is_some() => {
+                if let Some(mut auto) = self.autoscroll.get() {
+                    match (button, state) {
+                        (MouseButton::Middle, ElementState::Released) => {
+                            auto.held = false;
+                            if auto.dragged {
+                                self.stop_autoscroll();
+                            } else {
+                                self.autoscroll.set(Some(auto));
+                            }
+                        }
+                        (_, ElementState::Pressed) => self.stop_autoscroll(),
+                        _ => {}
+                    }
+                }
+                return;
             }
             WindowEvent::KeyboardInput { event, .. } if self.handle_shortcut(event) => return,
             _ => {}
@@ -2632,11 +2773,48 @@ impl Lumox {
                     ));
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Back, ElementState::Pressed) => self.run(Command::Back),
-                (MouseButton::Forward, ElementState::Pressed) => self.run(Command::Forward),
-                _ => self.handle_mouse_button(&webview, button, state),
-            },
+            WindowEvent::MouseInput { state, button, .. } => {
+                let ctrl = self.modifiers.get().control_key();
+                let shift = self.modifiers.get().shift_key();
+                match (button, state) {
+                    (MouseButton::Back, ElementState::Pressed) => self.run(Command::Back),
+                    (MouseButton::Forward, ElementState::Pressed) => self.run(Command::Forward),
+                    // Middle-click a link: new background tab. Elsewhere: autoscroll.
+                    (MouseButton::Middle, ElementState::Pressed) => {
+                        if let Some(url) = self.link_under_mouse() {
+                            self.open_link_in_tab(url, shift);
+                        } else {
+                            let anchor = self.mouse_in_page.get();
+                            self.autoscroll.set(Some(AutoScroll {
+                                anchor,
+                                last: Instant::now(),
+                                dragged: false,
+                                held: true,
+                            }));
+                            let origin = self.chrome.borrow().content_origin();
+                            let scale = self.window.scale_factor() as f32;
+                            self.chrome.borrow_mut().set_autoscroll(Some(egui::pos2(
+                                origin.0 + anchor.x / scale,
+                                origin.1 + anchor.y / scale,
+                            )));
+                            self.window.request_redraw();
+                        }
+                    }
+                    (MouseButton::Middle, ElementState::Released) => {}
+                    // Ctrl+click a link: new background tab (Ctrl+Shift: switch to it).
+                    (MouseButton::Left, ElementState::Pressed)
+                        if ctrl && self.link_under_mouse().is_some() =>
+                    {
+                        if let Some(url) = self.link_under_mouse() {
+                            self.open_link_in_tab(url, shift);
+                        }
+                        self.swallow_left_release.set(true);
+                    }
+                    (MouseButton::Left, ElementState::Released)
+                        if self.swallow_left_release.replace(false) => {}
+                    _ => self.handle_mouse_button(&webview, button, state),
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 // Smooth scrolling for mouse wheels (touchpads send pixel deltas).
                 let smooth = {
@@ -2720,6 +2898,15 @@ impl WebViewDelegate for Lumox {
             return; // a background tab or split view's other pane: stay as we are
         }
         self.set_page_fullscreen(is_fullscreen);
+    }
+    /// Servo reports the link under the mouse as status text.
+    fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
+        if self.active_webview().as_ref() != Some(&webview)
+            && self.split_webview().as_ref() != Some(&webview)
+        {
+            return;
+        }
+        *self.hovered_link.borrow_mut() = status.and_then(|s| Url::parse(s.trim()).ok());
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.window.request_redraw();
@@ -3259,6 +3446,10 @@ impl ApplicationHandler<WakerEvent> for App {
             mouse_in_page: Cell::new(Point2D::zero()),
             page_buttons: Cell::new(0),
             page_fullscreen: Cell::new(None),
+            hovered_link: RefCell::new(None),
+            swallow_left_release: Cell::new(false),
+            autoscroll: Cell::new(None),
+            background_opened: Cell::new(0),
             mouse_logical: Cell::new(None),
             modifiers: Cell::new(ModifiersState::empty()),
             inner_size: Cell::new(inner_size),

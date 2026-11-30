@@ -284,6 +284,8 @@ pub struct Chrome {
     /// A page went fullscreen (video, game): only the page is drawn, over the
     /// whole screen, with no tabs, toolbar or sidebar.
     page_fullscreen: bool,
+    /// Middle-click autoscroll: where it started (logical px), while it's on.
+    autoscroll: Option<Pos2>,
 }
 
 /// The second pane of split view, for drawing.
@@ -376,6 +378,7 @@ impl Chrome {
             eyedropper: None,
             active_space: 0,
             page_fullscreen: false,
+            autoscroll: None,
         }
     }
 
@@ -388,6 +391,11 @@ impl Chrome {
         let ctx = &self.egui.egui_ctx;
         let now = ctx.input(|i| i.time);
         ctx.data_mut(|d| d.insert_temp(Id::new("lumox_reload_kick"), now));
+    }
+
+    /// Middle-click autoscroll started (at this point) or ended.
+    pub fn set_autoscroll(&mut self, at: Option<Pos2>) {
+        self.autoscroll = at;
     }
 
     /// A page entered or left fullscreen.
@@ -866,6 +874,7 @@ impl Chrome {
             palette,
             eyedropper,
             active_space,
+            autoscroll,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1655,6 +1664,34 @@ impl Chrome {
                 if content_rect.contains(pos) && !over_ui && page.is_none() && !*welcome_open {
                     ctx.set_cursor_icon(page_cursor);
                 }
+            }
+
+            // Middle-click autoscroll: a glass disc with arrows where it began.
+            if let Some(at) = *autoscroll {
+                let painter = ctx.layer_painter(LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("lumox_autoscroll"),
+                ));
+                painter.circle_filled(at, 15.0, Color32::from_rgba_unmultiplied(24, 19, 31, 220));
+                painter.circle_stroke(
+                    at,
+                    15.0,
+                    Stroke::new(1.5_f32, Color32::from_rgb(139, 92, 246)),
+                );
+                painter.circle_filled(at, 2.5, Color32::from_rgb(34, 211, 238));
+                let arrow = Color32::from_rgb(228, 228, 231);
+                for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                    let dir = vec2(dx, dy);
+                    let tip = at + dir * 11.0;
+                    let side = vec2(-dy, dx) * 3.5;
+                    let base = at + dir * 6.5;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![tip, base + side, base - side],
+                        arrow,
+                        Stroke::NONE,
+                    ));
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
             }
 
             // The beams keep moving at an ambient frame rate paced by the app
