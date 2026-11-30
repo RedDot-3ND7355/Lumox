@@ -108,7 +108,7 @@ jobs:
             $new = [regex]::Replace($code, 'http1_title_case_headers\s*\(\s*true\s*\)', "http1_title_case_headers(true)`n        .http2_max_header_list_size($limit)", 1)
           }
           if ($new -eq $code) { throw "Patch didn't apply to $target" }
-          Set-Content -NoNewline $target $new
+          [System.IO.File]::WriteAllText((Resolve-Path $target).Path, $new)
           # In .cargo/config.toml rather than Cargo.toml so the cache key stays put.
           New-Item -ItemType Directory -Force .cargo | Out-Null
           Add-Content .cargo\config.toml "`n[patch.crates-io]`n$name = { path = `"patched/$name`" }`n"
