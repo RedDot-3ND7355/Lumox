@@ -79,7 +79,9 @@ jobs:
 
       # lumox.exe needs GStreamer's DLLs beside it, and Servo loads the media
       # plugins from its own folder: gather the plugins servoshell ships plus
-      # every DLL they and lumox.exe link to (found with dumpbin).
+      # every DLL they and lumox.exe link to (found with dumpbin). Lumox adds
+      # dav1d (AV1) and d3d11 (hardware H.264/H.265/VP9/AV1 decoding, so big
+      # videos don't stutter).
       - name: Gather Lumox with its media libraries
         shell: pwsh
         run: |
@@ -97,7 +99,7 @@ jobs:
             if (-not $f) { throw "$angle wasn't built (mozangle)" }
             Copy-Item $f.FullName $out
           }
-          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi"
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
             if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }
