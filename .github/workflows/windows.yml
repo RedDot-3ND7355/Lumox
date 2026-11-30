@@ -69,6 +69,51 @@ jobs:
             windows-cargo-${{ hashFiles('Cargo.toml') }}-
             windows-cargo-
 
+      # YouTube (and other Google sites) answer with HTTP/2 header blocks
+      # larger than Servo's HTTP client accepts, which surfaces as
+      # "client error (SendRequest)". Copy Servo's networking crate out of the
+      # registry, raise its HTTP/2 max header-list size to 64 KiB, and build
+      # against that copy through [patch.crates-io] in .cargo/config.toml.
+      - name: Patch Servo's HTTP/2 header-list limit
+        shell: pwsh
+        run: |
+          $limit = 64 * 1024
+          cargo fetch
+          if ($LASTEXITCODE) { throw "cargo fetch failed" }
+          $meta = cargo metadata --format-version 1 | ConvertFrom-Json
+          $pkgs = $meta.packages | Where-Object { $_.source -like 'registry*' -and $_.name -like 'servo*' }
+          $hit = $null
+          foreach ($p in $pkgs) {
+            $dir = Split-Path $p.manifest_path
+            $file = Get-ChildItem -Recurse "$dir\src" -Filter *.rs |
+              Select-String -List -Pattern 'http1_title_case_headers|http2_max_header_list_size' |
+              Select-Object -First 1
+            if ($file) { $hit = @{ pkg = $p; dir = $dir; file = $file.Path }; break }
+          }
+          if (-not $hit) {
+            $pkgs | ForEach-Object { "$($_.name) $($_.version)" }
+            throw "Couldn't find Servo's HTTP client builder in the crates above"
+          }
+          $name = $hit.pkg.name
+          $dest = "patched\$name"
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force patched | Out-Null
+          Copy-Item -Recurse $hit.dir $dest
+          $target = Join-Path $dest ($hit.file.Substring($hit.dir.Length).TrimStart('\'))
+          $code = Get-Content -Raw $target
+          if ($code -match 'http2_max_header_list_size\s*\(') {
+            $new = [regex]::Replace($code, 'http2_max_header_list_size\s*\([^)]*\)', "http2_max_header_list_size($limit)")
+          } else {
+            $new = [regex]::Replace($code, 'http1_title_case_headers\s*\(\s*true\s*\)', "http1_title_case_headers(true)`n        .http2_max_header_list_size($limit)", 1)
+          }
+          if ($new -eq $code) { throw "Patch didn't apply to $target" }
+          Set-Content -NoNewline $target $new
+          # In .cargo/config.toml rather than Cargo.toml so the cache key stays put.
+          New-Item -ItemType Directory -Force .cargo | Out-Null
+          Add-Content .cargo\config.toml "`n[patch.crates-io]`n$name = { path = `"patched/$name`" }`n"
+          Write-Host "Patched $name $($hit.pkg.version): $target"
+          Select-String -Path $target -Pattern 'http2_max_header_list_size' -Context 3,1
+
       - name: Build
         env:
           # mozangle (WebGL) runs bindgen with choco's LLVM, older than the
