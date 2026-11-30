@@ -124,12 +124,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Servo logs every request the ad blocker cancels as an error; keep the
     // console for real problems.
     if std::env::var_os("RUST_LOG").is_none() {
-        std::env::set_var(
-            "RUST_LOG",
-            "error,servo=warn,servo_media=warn,servo_media_gstreamer=warn,\
-             script::dom::html::scripting::htmlscriptelement=off,\
-             script::scripting::script_module=off,script::dom::bindings::error=off",
-        );
+        std::env::set_var("RUST_LOG", QUIET_LOG);
     }
 
     // lumox [--private | --guest] [--profile NAME] [address]
@@ -228,6 +223,18 @@ fn shortcut_char(event: &KeyEvent) -> Option<char> {
     letters.iter().find(|(k, _)| *k == code).map(|&(_, c)| c)
 }
 
+/// Servo's log filter by default: real problems only (the ad blocker's
+/// cancelled requests would otherwise flood it as errors).
+const QUIET_LOG: &str = "error,servo=warn,servo_media=warn,servo_media_gstreamer=warn,\
+    script::dom::html::scripting::htmlscriptelement=off,\
+    script::scripting::script_module=off,script::dom::bindings::error=off";
+
+/// With Error logging on: every warning, including networking (pages that
+/// fail with "client error (SendRequest)" and the like).
+const DIAGNOSTIC_LOG: &str = "warn,\
+    script::dom::html::scripting::htmlscriptelement=off,\
+    script::scripting::script_module=off,script::dom::bindings::error=off";
+
 /// Diagnostics (Settings › About › Error logging, off by default, or the
 /// LUMOX_LOG variable): Lumox's log goes to `lumox.log` and Servo's (its
 /// standard error output) to `servo.log` in the data folder; the previous
@@ -243,6 +250,9 @@ fn start_log(mode: storage::Mode) {
     let Some(dir) = storage::data_dir() else {
         return;
     };
+    if std::env::var("RUST_LOG").as_deref() == Ok(QUIET_LOG) {
+        std::env::set_var("RUST_LOG", DIAGNOSTIC_LOG);
+    }
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("lumox.log");
     let _ = std::fs::rename(&path, dir.join("lumox.old.log"));
@@ -3248,6 +3258,7 @@ impl WebViewDelegate for Lumox {
             return;
         }
         if request.is_for_main_frame {
+            info!("Navigate: {}", request.url.as_str());
             // Shields › tracking links: go to the clean address instead.
             if self.settings.borrow().clean_links {
                 if let Some(clean) = shields::clean_url(request.url.as_url()) {
