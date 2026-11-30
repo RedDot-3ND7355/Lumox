@@ -327,6 +327,8 @@ enum DevResult {
     Run(String),
     Timing(u64, String),
     Picked(String),
+    /// Text for the clipboard (Copy element / selector).
+    Copy(String),
     Storage(String),
 }
 
@@ -616,8 +618,10 @@ impl Lumox {
             *self.hovered_link.borrow_mut() = None;
         }
         // Switching to the tab that's in split view's right pane ends split view.
+        // The tab in split view's other pane: focus that pane (split stays).
         if self.split_key() == Some(self.tabs.borrow()[index].key) {
-            self.close_split();
+            self.run(Command::FocusPane(true));
+            return;
         }
 
         // Wake a frozen tab by loading its saved address again.
@@ -1460,6 +1464,20 @@ impl Lumox {
                 let file = v.get(1).and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let line = v.get(2).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let source = (!file.is_empty() && line > 0).then_some((file, line));
+                // Servo may have logged the same error already (without a link):
+                // keep just ours.
+                if let Some(key) = self.tab_key(webview) {
+                    if let Some(log) = self.dev_logs.borrow_mut().get_mut(&key) {
+                        let dup = log.console.iter().rposition(|e| {
+                            e.level == devtools::Level::Error
+                                && e.source.is_none()
+                                && e.message.contains(&message)
+                        });
+                        if let Some(i) = dup {
+                            log.console.remove(i);
+                        }
+                    }
+                }
                 self.dev_console(
                     webview,
                     devtools::ConsoleEntry {
@@ -1776,6 +1794,12 @@ impl Lumox {
                 }
                 self.dev_eval(devtools::inspect_at_js(), DevResult::Picked);
             }
+            A::CopyHtml(id) => self.dev_eval(devtools::copy_html_js(id), DevResult::Copy),
+            A::CopySelector(id) => self.dev_eval(devtools::selector_js(id), DevResult::Copy),
+            A::DeleteNode(id) => {
+                self.dev_eval(devtools::delete_js(id), |_| DevResult::Run(String::new()))
+            }
+            A::OpenUrl(url) => self.run(Command::OpenUrl(url)),
             A::Close => {}
         }
         self.window.request_redraw();
@@ -1824,6 +1848,13 @@ impl Lumox {
                 }
                 DevResult::Run(_) => {}
                 DevResult::Timing(key, s) => self.dev_merge_timing(key, &s),
+                DevResult::Copy(s) => {
+                    if !s.is_empty() {
+                        if let Ok(mut clip) = arboard::Clipboard::new() {
+                            let _ = clip.set_text(s);
+                        }
+                    }
+                }
                 DevResult::Picked(s) => {
                     if let Ok(id) = s.trim().parse::<u32>() {
                         chrome.devtools.on_picked(id);
@@ -2244,6 +2275,7 @@ impl Lumox {
         self.dev_sync();
         self.geo.poll();
 
+        let split_key_now = self.split_key();
         let tab_infos: Vec<TabInfo> = {
             let mut tabs = self.tabs.borrow_mut();
             tabs.iter_mut()
@@ -2268,6 +2300,7 @@ impl Lumox {
                         space: tab.space,
                         visible: tab.space == active_space(),
                         usage: self.tab_usage.borrow().get(&tab.key).copied(),
+                        split: Some(tab.key) == split_key_now,
                     }
                 })
                 .collect()
@@ -3641,6 +3674,21 @@ impl WebViewDelegate for Lumox {
             servo::ConsoleLogLevel::Debug | servo::ConsoleLogLevel::Trace => devtools::Level::Debug,
             _ => devtools::Level::Log,
         };
+        // Our error reporter already logged this one, with a link to its line.
+        if level == devtools::Level::Error {
+            if let Some(key) = self.tab_key(&webview) {
+                let dup = self.dev_logs.borrow().get(&key).is_some_and(|l| {
+                    l.console.iter().rev().take(5).any(|e| {
+                        e.level == devtools::Level::Error
+                            && e.source.is_some()
+                            && message.contains(&e.message)
+                    })
+                });
+                if dup {
+                    return;
+                }
+            }
+        }
         self.dev_console(
             &webview,
             devtools::ConsoleEntry {

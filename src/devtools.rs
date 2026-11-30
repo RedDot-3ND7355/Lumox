@@ -111,6 +111,13 @@ pub enum DevAction {
     ClearConsole,
     /// Right-click › Inspect: open DevTools on the element under the menu.
     InspectContext,
+    /// Copy an element's HTML / a CSS selector for it to the clipboard.
+    CopyHtml(u32),
+    CopySelector(u32),
+    /// Remove an element from the page.
+    DeleteNode(u32),
+    /// Open an address in a new tab.
+    OpenUrl(String),
     /// Download a file's text for Sources.
     FetchSource(String),
     /// Read status, sizes and timings from the page.
@@ -214,6 +221,13 @@ pub struct DevTools {
     editing: Option<String>,
     edit_error: Option<String>,
     needs_snapshot: bool,
+    /// Draggable dividers (like Chrome's): Elements tree share, Sources file
+    /// list width, Network details width.
+    el_split: f32,
+    src_list_w: f32,
+    net_detail_w: f32,
+    /// This frame's dividers: (which, hit rect, drags sideways, pane size).
+    dividers: Vec<(u8, Rect, bool, f32)>,
     /// Scroll the tree to the selected element (and unfold its parents)
     /// once the next tree arrives (picked on the page, right-click › Inspect).
     reveal: bool,
@@ -258,6 +272,10 @@ impl Default for DevTools {
             editing: None,
             edit_error: None,
             needs_snapshot: true,
+            el_split: 0.52,
+            src_list_w: 300.0,
+            net_detail_w: 360.0,
+            dividers: Vec::new(),
             reveal: false,
             console_filter: ConsoleFilter::All,
             console_input: String::new(),
@@ -586,12 +604,33 @@ impl DevTools {
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
                     ui.set_clip_rect(body);
+                    self.dividers.clear();
                     match self.tab {
                         Tab::Elements => self.elements(ui, body),
                         Tab::Console => self.console(ui, body),
                         Tab::Sources => self.sources(ui, body, now),
                         Tab::Network => self.network(ui, body),
                         Tab::Privacy => self.privacy(ui, body, now),
+                    }
+                    // Dividers last, so they win over the rows under them.
+                    for (which, rect, sideways, total) in std::mem::take(&mut self.dividers) {
+                        let d = divider(ui, Id::new(("lumox_dt_div", which)), rect, sideways);
+                        if d != 0.0 {
+                            match which {
+                                0 => {
+                                    self.el_split =
+                                        (self.el_split + d / total.max(1.0)).clamp(0.2, 0.8)
+                                }
+                                1 => {
+                                    self.src_list_w = (self.src_list_w + d)
+                                        .clamp(140.0, (total - 220.0).max(140.0))
+                                }
+                                _ => {
+                                    self.net_detail_w = (self.net_detail_w - d)
+                                        .clamp(240.0, (total - 300.0).max(240.0))
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -823,11 +862,30 @@ impl DevTools {
     }
 
     fn elements(&mut self, ui: &mut egui::Ui, body: Rect) {
+        // The tree / details divider can be dragged.
+        let frac = self.el_split.clamp(0.2, 0.8);
         let split = if self.dock_right {
-            body.height() * 0.5
+            body.height() * frac
         } else {
-            body.width() * 0.52
+            body.width() * frac
         };
+        let line = if self.dock_right {
+            Rect::from_min_max(
+                pos2(body.left(), body.top() + split - 3.0),
+                pos2(body.right(), body.top() + split + 3.0),
+            )
+        } else {
+            Rect::from_min_max(
+                pos2(body.left() + split - 3.0, body.top()),
+                pos2(body.left() + split + 3.0, body.bottom()),
+            )
+        };
+        let total = if self.dock_right {
+            body.height()
+        } else {
+            body.width()
+        };
+        self.dividers.push((0, line, !self.dock_right, total));
         let (tree_r, side_r) = if self.dock_right {
             (
                 Rect::from_min_max(body.min, pos2(body.right(), body.top() + split)),
@@ -961,6 +1019,38 @@ impl DevTools {
                             galley,
                             TEXT,
                         );
+                        resp.context_menu(|ui| {
+                            if ui.button("Edit as HTML").clicked() {
+                                self.selected = Some(n.id);
+                                self.actions.push(DevAction::Inspect(n.id));
+                                self.editing = Some(String::new());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy element").clicked() {
+                                self.actions.push(DevAction::CopyHtml(n.id));
+                                ui.close();
+                            }
+                            if ui.button("Copy selector").clicked() {
+                                self.actions.push(DevAction::CopySelector(n.id));
+                                ui.close();
+                            }
+                            if !n.text.is_empty() && ui.button("Copy text").clicked() {
+                                ui.ctx().copy_text(n.text.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Scroll into view").clicked() {
+                                self.selected = Some(n.id);
+                                self.actions.push(DevAction::Inspect(n.id));
+                                ui.close();
+                            }
+                            if ui.button("Delete element").clicked() {
+                                self.actions.push(DevAction::DeleteNode(n.id));
+                                self.actions.push(DevAction::Snapshot);
+                                ui.close();
+                            }
+                        });
                         if resp.double_clicked() {
                             self.selected = Some(n.id);
                             self.actions.push(DevAction::Inspect(n.id));
@@ -1061,14 +1151,18 @@ impl DevTools {
                                 .inner
                         })
                         .inner;
-                    let (apply_keys, cancel_keys) = ui.input(|i| {
+                    // (Never ask about focus inside `ui.input`: both lock egui's
+                    // context, and doing it nested froze Lumox.)
+                    let editor_focused = edit.has_focus();
+                    let (enter, escape, command) = ui.input(|i| {
                         (
-                            edit.has_focus()
-                                && i.key_pressed(egui::Key::Enter)
-                                && i.modifiers.command,
-                            edit.has_focus() && i.key_pressed(egui::Key::Escape),
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                            i.modifiers.command,
                         )
                     });
+                    let apply_keys = editor_focused && enter && command;
+                    let cancel_keys = editor_focused && escape;
                     if let Some(err) = &self.edit_error {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(err).color(PINK_SOFT).size(12.0));
@@ -1247,6 +1341,7 @@ impl DevTools {
             })
             .collect();
         let mut open: Option<(String, u32)> = None;
+        let mut clear_console = false;
         ui.scope_builder(UiBuilder::new().max_rect(list_r), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("lumox_dt_console")
@@ -1264,7 +1359,7 @@ impl DevTools {
                             );
                         });
                     }
-                    for e in shown {
+                    for e in shown.iter().copied() {
                         let (icon, ic, tc, bg) = match e.level {
                             Level::Error => {
                                 ("×", PINK, PINK_SOFT, a(Color32::from_rgb(236, 72, 153), 26))
@@ -1316,7 +1411,7 @@ impl DevTools {
                                         .unwrap_or(0.0);
                                     let msg_w = (ui.available_width() - src_w).max(80.0);
                                     ui.allocate_ui(vec2(msg_w, 18.0), |ui| {
-                                        ui.add(
+                                        let label = ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&e.message)
                                                     .font(mono(12.5))
@@ -1325,6 +1420,25 @@ impl DevTools {
                                             .wrap()
                                             .selectable(true),
                                         );
+                                        label.context_menu(|ui| {
+                                            if ui.button("Copy message").clicked() {
+                                                ui.ctx().copy_text(e.message.clone());
+                                                ui.close();
+                                            }
+                                            if ui.button("Copy all messages").clicked() {
+                                                let all: Vec<String> = entries
+                                                    .iter()
+                                                    .map(|e| e.message.clone())
+                                                    .collect();
+                                                ui.ctx().copy_text(all.join("\n"));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Clear console").clicked() {
+                                                clear_console = true;
+                                                ui.close();
+                                            }
+                                        });
                                     });
                                     if let Some((file, line)) = &e.source {
                                         let name = file.rsplit('/').next().unwrap_or(file);
@@ -1355,6 +1469,9 @@ impl DevTools {
         });
         if let Some((file, line)) = open {
             self.open_source(&file, Some(line));
+        }
+        if clear_console {
+            self.actions.push(DevAction::ClearConsole);
         }
 
         ui.scope_builder(
@@ -1398,11 +1515,19 @@ impl DevTools {
     // ── Sources ──────────────────────────────────────────────────────────────
 
     fn sources(&mut self, ui: &mut egui::Ui, body: Rect, now: f64) {
-        let list_w = if self.dock_right {
-            (body.width() * 0.38).min(260.0)
-        } else {
-            300.0_f32.min(body.width() * 0.4)
-        };
+        let list_w = self
+            .src_list_w
+            .clamp(140.0, (body.width() - 220.0).max(140.0));
+        self.src_list_w = list_w;
+        self.dividers.push((
+            1,
+            Rect::from_min_max(
+                pos2(body.left() + list_w - 3.0, body.top()),
+                pos2(body.left() + list_w + 3.0, body.bottom()),
+            ),
+            true,
+            body.width(),
+        ));
         let list_r = Rect::from_min_max(body.min, pos2(body.left() + list_w, body.bottom()));
         let code_r = Rect::from_min_max(pos2(list_r.right(), body.top()), body.max);
         ui.painter().line_segment(
@@ -1538,6 +1663,16 @@ impl DevTools {
                                     let url = f.url.clone();
                                     self.open_source(&url, None);
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Copy address").clicked() {
+                                        ui.ctx().copy_text(f.url.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Open in new tab").clicked() {
+                                        self.actions.push(DevAction::OpenUrl(f.url.clone()));
+                                        ui.close();
+                                    }
+                                });
                             }
                             ui.add_space(4.0);
                         }
@@ -1645,8 +1780,22 @@ impl DevTools {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for i in range {
                                 let n = i as u32 + 1;
-                                let (r, _) =
-                                    ui.allocate_exact_size(vec2(content_w, 21.0), Sense::hover());
+                                let (r, row) =
+                                    ui.allocate_exact_size(vec2(content_w, 21.0), Sense::click());
+                                row.context_menu(|ui| {
+                                    if ui.button("Copy line").clicked() {
+                                        ui.ctx().copy_text(lines[i].to_string());
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy file").clicked() {
+                                        ui.ctx().copy_text(shown.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy address").clicked() {
+                                        ui.ctx().copy_text(url.clone());
+                                        ui.close();
+                                    }
+                                });
                                 let p = ui.painter();
                                 if target == Some(n) {
                                     p.rect_filled(
@@ -1731,11 +1880,22 @@ impl DevTools {
             Stroke::new(1.0_f32, a(Color32::WHITE, 15)),
         );
 
-        let details_w = if self.net_selected.is_some() && body.width() > 760.0 {
-            360.0
+        let details_w = if self.net_selected.is_some() && body.width() > 560.0 {
+            self.net_detail_w
+                .clamp(240.0, (body.width() - 300.0).max(240.0))
         } else {
             0.0
         };
+        if details_w > 0.0 {
+            let x = body.right() - details_w;
+            self.net_detail_w = details_w;
+            self.dividers.push((
+                2,
+                Rect::from_min_max(pos2(x - 3.0, bar.bottom()), pos2(x + 3.0, body.bottom())),
+                true,
+                body.width(),
+            ));
+        }
         let table = Rect::from_min_max(
             pos2(body.left(), bar.bottom()),
             pos2(body.right() - details_w, body.bottom() - 28.0),
@@ -1933,6 +2093,28 @@ impl DevTools {
                         if resp.clicked() {
                             self.net_selected = if on { None } else { Some(e.url.clone()) };
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("Copy address").clicked() {
+                                ui.ctx().copy_text(e.url.clone());
+                                ui.close();
+                            }
+                            if ui.button("Open in new tab").clicked() {
+                                self.actions.push(DevAction::OpenUrl(e.url.clone()));
+                                ui.close();
+                            }
+                            if matches!(e.kind, "doc" | "css" | "js")
+                                && e.blocked.is_none()
+                                && ui.button("Open in Sources").clicked()
+                            {
+                                let url = e.url.clone();
+                                self.open_source(&url, None);
+                                ui.close();
+                            }
+                            if ui.button("Show details").clicked() {
+                                self.net_selected = Some(e.url.clone());
+                                ui.close();
+                            }
+                        });
                     }
                 });
         });
@@ -2077,107 +2259,108 @@ impl DevTools {
         }
         let blocked: Vec<&NetEntry> = net.iter().filter(|e| e.blocked.is_some()).collect();
 
-        // The mockup's grid: three cards, then "Sites" (two wide) and
-        // "Permissions". Narrow panels stack them.
-        let area = body.shrink2(vec2(16.0, 14.0));
+        // Masonry: columns of cards, each card as tall as its content, each new
+        // card going into the shortest column (heights from the last frame).
         let gap = 12.0;
-        let cols = if area.width() >= 900.0 {
+        let full = Rect::from_min_max(pos2(body.left(), body.top() + 1.0), body.max);
+        let inner_w = full.width() - 32.0 - 14.0;
+        let cols = if inner_w >= 900.0 {
             3
-        } else if area.width() >= 560.0 {
+        } else if inner_w >= 560.0 {
             2
         } else {
             1
         };
-        let col_w = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+        let col_w = ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
         let scroll_id = Id::new("lumox_dt_priv");
-        let full = Rect::from_min_max(pos2(body.left(), body.top() + 1.0), body.max);
+        let heights: Vec<f32> = (0..5)
+            .map(|k| {
+                ui.ctx()
+                    .data(|d| d.get_temp(scroll_id.with(("h", k, cols))))
+                    .unwrap_or(160.0)
+            })
+            .collect();
+        let mut columns: Vec<Vec<usize>> = vec![Vec::new(); cols];
+        let mut col_h = vec![0.0_f32; cols];
+        for (k, h) in heights.iter().enumerate() {
+            let c = (0..cols)
+                .min_by(|a, b| {
+                    col_h[*a]
+                        .partial_cmp(&col_h[*b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(0);
+            columns[c].push(k);
+            col_h[c] += h + gap;
+        }
         ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
             ui.set_clip_rect(full);
             egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(13.0);
-                    let top = ui.cursor().top();
-                    let left = area.left();
-                    // Card slots: (column, span) per card, row by row.
-                    let layout: Vec<Vec<(usize, usize)>> = match cols {
-                        3 => vec![vec![(0, 1), (1, 1), (2, 1)], vec![(0, 2), (2, 1)]],
-                        2 => vec![vec![(0, 1), (1, 1)], vec![(0, 1), (1, 1)], vec![(0, 2)]],
-                        _ => vec![
-                            vec![(0, 1)],
-                            vec![(0, 1)],
-                            vec![(0, 1)],
-                            vec![(0, 1)],
-                            vec![(0, 1)],
-                        ],
-                    };
-                    let mut y = top;
-                    let mut card = 0usize;
-                    for (row_i, row) in layout.iter().enumerate() {
-                        let row_id = scroll_id.with(("row", cols, row_i));
-                        let row_h: f32 = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(0.0);
-                        let mut tallest = 0.0_f32;
-                        for &(col, span) in row {
-                            let x = left + col as f32 * (col_w + gap);
-                            let w = col_w * span as f32 + gap * (span as f32 - 1.0);
-                            let slot = Rect::from_min_size(pos2(x, y), vec2(w, row_h.max(40.0)));
-                            let used = ui
-                                .scope_builder(
-                                    UiBuilder::new()
-                                        .max_rect(slot)
-                                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                                    |ui| {
-                                        egui::Frame::new()
-                                            .fill(a(Color32::WHITE, 6))
-                                            .stroke(Stroke::new(1.0_f32, a(Color32::WHITE, 18)))
-                                            .corner_radius(CornerRadius::same(12))
-                                            .inner_margin(egui::Margin::symmetric(14, 12))
-                                            .show(ui, |ui| {
-                                                ui.set_width(w - 28.0);
-                                                ui.spacing_mut().item_spacing.y = 8.0;
-                                                // Its own height, then stretch to the row's.
-                                                let natural = ui
-                                                    .scope(|ui| match card {
-                                                        0 => self.card_connection(
-                                                            ui,
-                                                            page_secure,
-                                                            insecure,
-                                                            https,
-                                                            &own,
-                                                        ),
-                                                        1 => {
-                                                            self.card_shields(ui, &blocked, &hosts)
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 14,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for column in &columns {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(col_w);
+                                            ui.spacing_mut().item_spacing.y = gap;
+                                            for &k in column {
+                                                let h = egui::Frame::new()
+                                                    .fill(a(Color32::WHITE, 6))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        a(Color32::WHITE, 18),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(12))
+                                                    .inner_margin(egui::Margin::symmetric(14, 12))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(col_w - 28.0);
+                                                        ui.spacing_mut().item_spacing.y = 8.0;
+                                                        match k {
+                                                            0 => self.card_connection(
+                                                                ui,
+                                                                page_secure,
+                                                                insecure,
+                                                                https,
+                                                                &own,
+                                                            ),
+                                                            1 => self
+                                                                .card_shields(ui, &blocked, &hosts),
+                                                            2 => self.card_storage(ui, now),
+                                                            3 => self.card_sites(ui, &hosts, &own),
+                                                            _ => self.card_permissions(ui),
                                                         }
-                                                        2 => self.card_storage(ui, now),
-                                                        3 => self.card_sites(ui, &hosts, &own),
-                                                        _ => self.card_permissions(ui),
                                                     })
                                                     .response
                                                     .rect
                                                     .height();
-                                                ui.set_min_height((row_h - 24.0).max(natural));
-                                                natural + 24.0
-                                            })
-                                            .inner
-                                    },
-                                )
-                                .inner;
-                            tallest = tallest.max(used);
-                            card += 1;
-                        }
-                        // Rows are as tall as their tallest card's content.
-                        if (tallest - row_h).abs() > 0.5 {
-                            ui.ctx().data_mut(|d| d.insert_temp(row_id, tallest));
-                            ui.ctx().request_repaint();
-                        }
-                        y += tallest.max(row_h) + gap;
-                    }
-                    // Tell the scroll area how tall the grid is.
-                    let extra = (y - ui.min_rect().bottom()).max(0.0);
-                    if extra > 0.0 {
-                        ui.allocate_space(vec2(1.0, extra));
-                    }
+                                                let key = scroll_id.with(("h", k, cols));
+                                                let old: f32 = ui
+                                                    .ctx()
+                                                    .data(|d| d.get_temp(key))
+                                                    .unwrap_or(0.0);
+                                                if (old - h).abs() > 0.5 {
+                                                    ui.ctx().data_mut(|d| d.insert_temp(key, h));
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                        });
                 });
         });
     }
@@ -2656,6 +2839,39 @@ fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
         mono(11.5),
         TEXT,
     );
+}
+
+/// A draggable divider between two panes; returns how far it moved.
+fn divider(ui: &mut egui::Ui, id: Id, rect: Rect, sideways: bool) -> f32 {
+    let resp = ui.interact(rect, id, Sense::drag());
+    let hot = resp.hovered() || resp.dragged();
+    if hot {
+        ui.ctx().set_cursor_icon(if sideways {
+            CursorIcon::ResizeHorizontal
+        } else {
+            CursorIcon::ResizeVertical
+        });
+        let c = rect.center();
+        let line = if sideways {
+            [pos2(c.x, rect.top()), pos2(c.x, rect.bottom())]
+        } else {
+            [pos2(rect.left(), c.y), pos2(rect.right(), c.y)]
+        };
+        ui.painter().line_segment(
+            line,
+            Stroke::new(2.0_f32, a(Color32::from_rgb(139, 92, 246), 200)),
+        );
+    }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        if sideways {
+            d.x
+        } else {
+            d.y
+        }
+    } else {
+        0.0
+    }
 }
 
 /// A row of fixed height: `left` from the left, `right` (in `right_w`) from
@@ -3311,6 +3527,26 @@ if(r&&typeof r.then==='function')return 'Promise {{ <pending> }}';\
 if(typeof r==='object'){{try{{var j=JSON.stringify(r,null,1);if(j&&j.length>4000)j=j.slice(0,4000)+'…';return j||String(r);}}catch(x){{return String(r);}}}}return String(r);}}\
 try{{var r=(0,eval)({code});return '0'+F(r);}}catch(e){{return '1'+(e&&e.name?e.name+': '+e.message:String(e));}}}})()"
     )
+}
+
+/// An element's outer HTML (for Copy).
+pub fn copy_html_js(id: u32) -> String {
+    format!("(function(){{{PRELUDE}var e=W.els[{id}];return e?e.outerHTML:'';}})()")
+}
+
+/// A CSS selector that finds the element (for Copy selector).
+pub fn selector_js(id: u32) -> String {
+    format!(
+        "(function(){{{PRELUDE}var e=W.els[{id}];if(!e)return '';var parts=[];\
+while(e&&e.nodeType===1&&e!==document.documentElement){{if(e.id){{parts.unshift('#'+(window.CSS&&CSS.escape?CSS.escape(e.id):e.id));break;}}\
+var p=e.parentElement,t=e.tagName.toLowerCase(),s=t;if(p){{var same=[].filter.call(p.children,function(c){{return c.tagName===e.tagName;}});\
+if(same.length>1)s+=':nth-of-type('+(same.indexOf(e)+1)+')';}}parts.unshift(s);e=p;}}return parts.join(' > ');}})()"
+    )
+}
+
+/// Remove an element from the page.
+pub fn delete_js(id: u32) -> String {
+    format!("(function(){{{PRELUDE}var e=W.els[{id}];if(e&&e.parentNode)e.parentNode.removeChild(e);return 'OK';}})()")
 }
 
 /// The element that was right-clicked (for Inspect): its id, or "".

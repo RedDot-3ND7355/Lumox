@@ -188,6 +188,8 @@ pub struct TabInfo {
     pub visible: bool,
     /// Page weight readings for the tab tooltip (see Command::TabUsage).
     pub usage: Option<TabUsage>,
+    /// Showing in split view's other pane.
+    pub split: bool,
 }
 
 /// What the tab tooltip shows about a tab's page. Servo runs every tab in one
@@ -973,7 +975,7 @@ impl Chrome {
                         }
                         // Window buttons, drawn like the mockup's .ib buttons.
                         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                        if icon_button(ui, Icon::Minimize, "Minimize").clicked() {
+                        if window_button(ui, 0, "Minimize").clicked() {
                             window.set_minimized(true);
                         }
                         let max_label = if window.is_maximized() {
@@ -981,10 +983,12 @@ impl Chrome {
                         } else {
                             "Maximize"
                         };
-                        if icon_button(ui, Icon::Maximize, max_label).clicked() {
+                        if window_button(ui, if window.is_maximized() { 2 } else { 1 }, max_label)
+                            .clicked()
+                        {
                             window.set_maximized(!window.is_maximized());
                         }
-                        if icon_button(ui, Icon::Close, "Close").clicked() {
+                        if window_button(ui, 3, "Close").clicked() {
                             commands.push(Command::Exit);
                         }
                     });
@@ -1569,7 +1573,8 @@ impl Chrome {
             // Split View mockup). The focused pane gets the travelling beam.
             let (left_rect, right_rect) = match &split {
                 Some(sv) => {
-                    let gap = 14.0;
+                    // The panes sit close together, a thin seam between them.
+                    let gap = 4.0;
                     let w = content_rect.width() - gap;
                     let split_x = content_rect.left() + (w * sv.ratio).clamp(160.0, w - 160.0);
                     (
@@ -1626,11 +1631,13 @@ impl Chrome {
                 ));
                 let time = ctx.input(|i| i.time) as f32;
                 for (r, focused) in [(left_rect, !sv.focus_right), (right, sv.focus_right)] {
+                    // Kept inside each pane (the glow no longer spills out).
+                    let inside = painter.with_clip_rect(r);
                     if focused {
-                        draw_beam(&painter, r.expand(1.5), 4.0, time, 1.0);
+                        draw_beam(&inside, r.shrink(1.5), 4.0, time, 1.0);
                     } else {
-                        painter.rect_stroke(
-                            r.expand(1.0),
+                        inside.rect_stroke(
+                            r.shrink(0.5),
                             CornerRadius::same(4),
                             Stroke::new(
                                 1.0_f32,
@@ -1643,7 +1650,7 @@ impl Chrome {
                 egui::Area::new(Id::new("lumox_split_handle"))
                     .order(egui::Order::Middle)
                     .fixed_pos(pos2(
-                        left_rect.right() + 7.0 - 7.0,
+                        left_rect.right() + 2.0 - 7.0,
                         content_rect.center().y - 60.0,
                     ))
                     .show(ctx, |ui| {
@@ -1956,6 +1963,78 @@ fn lumox_logo(ui: &mut egui::Ui) {
         Color32::WHITE,
     );
     resp.on_hover_text("Lumox");
+}
+
+/// Minimize (soft violet), maximize / restore (soft cyan) and close (soft
+/// red): a translucent tint that glows a little stronger on hover.
+/// `kind`: 0 minimize, 1 maximize, 2 restore, 3 close.
+fn window_button(ui: &mut egui::Ui, kind: u8, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let response = response.on_hover_text(label);
+    let tint = match kind {
+        0 => Color32::from_rgb(167, 139, 250),
+        1 | 2 => Color32::from_rgb(103, 232, 249),
+        _ => Color32::from_rgb(248, 113, 113),
+    };
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.25);
+    let painter = ui.painter();
+    let tinted = |alpha: f32| {
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (alpha * 255.0) as u8)
+    };
+    if hover > 0.01 {
+        let glow = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 16,
+            spread: 0,
+            color: tinted(0.30 * hover),
+        };
+        painter.add(glow.as_shape(rect.shrink(4.0), 10u8));
+    }
+    painter.rect_filled(
+        rect.shrink(3.0),
+        CornerRadius::same(10),
+        tinted(0.10 + 0.16 * hover),
+    );
+    painter.rect_stroke(
+        rect.shrink(3.0),
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, tinted(0.18 + 0.30 * hover)),
+        StrokeKind::Inside,
+    );
+    let ink = lerp_color(tint, Color32::WHITE, 0.25 + 0.5 * hover);
+    let st = Stroke::new(1.6_f32, ink);
+    let c = rect.center();
+    match kind {
+        0 => painter.line_segment([c + vec2(-5.0, 0.5), c + vec2(5.0, 0.5)], st),
+        1 => painter.rect_stroke(
+            Rect::from_center_size(c, vec2(10.0, 10.0)),
+            CornerRadius::same(2),
+            st,
+            StrokeKind::Middle,
+        ),
+        2 => {
+            painter.rect_stroke(
+                Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(8.0, 8.0)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([c + vec2(-1.5, -4.5), c + vec2(4.5, -4.5)], st);
+            painter.line_segment([c + vec2(4.5, -4.5), c + vec2(4.5, 1.5)], st);
+        }
+        _ => {
+            painter.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], st);
+            painter.line_segment([c + vec2(4.5, -4.5), c + vec2(-4.5, 4.5)], st);
+        }
+    }
+    response
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)) as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {

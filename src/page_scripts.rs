@@ -51,6 +51,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
     let mut out = vec![
         crate::devtools::ERROR_REPORTER.to_string(),
         MEDIA_GATE.to_string(),
+        ADOPTED_SHEETS.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -405,4 +406,56 @@ const MEDIA_GATE: &str = r#"(function () {
       console.debug('__lumox_dt__:perm:' + id + ':' + wants.join(','));
     });
   };
+})();"#;
+
+/// Servo 0.8 has no constructable stylesheets, so scripts that set
+/// `document.adoptedStyleSheets` (GitHub, Lit components) throw. This shims
+/// `new CSSStyleSheet()` + `replaceSync` and mirrors adopted sheets into
+/// `<style>` elements.
+const ADOPTED_SHEETS: &str = r#"(function () {
+  if (window.__lumoxAdopted) return;
+  window.__lumoxAdopted = true;
+  try { if ('adoptedStyleSheets' in Document.prototype) return; } catch (e) { return; }
+  var Native = window.CSSStyleSheet, works = false;
+  try { new Native(); works = true; } catch (e) {}
+  function Sheet() {
+    if (works) { var n = new Native(); n.__lumoxText = ''; return n; }
+    this.__lumoxText = ''; this.cssRules = [];
+  }
+  if (!works) Sheet.prototype = Object.create(Native ? Native.prototype : Object.prototype);
+  var P = works ? Native.prototype : Sheet.prototype;
+  P.replaceSync = function (t) { this.__lumoxText = String(t); refresh(this); };
+  P.replace = function (t) { this.replaceSync(t); return Promise.resolve(this); };
+  if (!works) window.CSSStyleSheet = Sheet;
+  var hosts = [];
+  function refresh(sheet) {
+    hosts.forEach(function (h) {
+      if ((h.__lumoxSheets || []).indexOf(sheet) >= 0) render(h);
+    });
+  }
+  function render(host) {
+    var root = host === document ? document.head || document.documentElement : host;
+    (host.__lumoxStyles || []).forEach(function (s) { s.remove(); });
+    host.__lumoxStyles = (host.__lumoxSheets || []).map(function (sh) {
+      var el = document.createElement('style');
+      el.setAttribute('data-lumox-adopted', '');
+      el.textContent = sh.__lumoxText || '';
+      root.appendChild(el);
+      return el;
+    });
+  }
+  function define(proto) {
+    if (!proto) return;
+    Object.defineProperty(proto, 'adoptedStyleSheets', {
+      configurable: true,
+      get: function () { return this.__lumoxSheets || (this.__lumoxSheets = []); },
+      set: function (v) {
+        this.__lumoxSheets = Array.prototype.slice.call(v || []);
+        if (hosts.indexOf(this) < 0) hosts.push(this);
+        render(this);
+      }
+    });
+  }
+  define(Document.prototype);
+  define(window.ShadowRoot && ShadowRoot.prototype);
 })();"#;

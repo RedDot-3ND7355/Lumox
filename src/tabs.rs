@@ -227,6 +227,27 @@ pub fn horizontal(
         k = end + 1;
     }
 
+    // The tab in split view's other pane: a cyan twin of the indicator, so
+    // both halves of the split show in the strip.
+    for (index, tab) in tabs.iter().enumerate() {
+        if tab.split && index != active {
+            if let (Some(&l), Some(&w)) = (lefts.get(index), widths.get(index)) {
+                let r = Rect::from_min_size(pos2(l, start.y), vec2(w, TAB_H));
+                painter.rect_filled(
+                    r,
+                    CornerRadius::same(13),
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 22),
+                );
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 90)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+
     // The sliding indicator under the active tab.
     if let (Some(&l), Some(&w)) = (lefts.get(active), widths.get(active)) {
         let ix = if dragged_index == Some(active) {
