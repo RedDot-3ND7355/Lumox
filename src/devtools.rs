@@ -488,6 +488,21 @@ impl DevTools {
             .order(Order::Middle)
             .fixed_pos(panel.min)
             .show(ctx, |ui| {
+                // The mockup's look for scrollbars, text boxes and selections.
+                {
+                    let style = ui.style_mut();
+                    let mut scroll = egui::style::ScrollStyle::floating();
+                    scroll.bar_width = 8.0;
+                    scroll.floating_width = 4.0;
+                    scroll.foreground_color = false;
+                    style.spacing.scroll = scroll;
+                    let w = &mut style.visuals.widgets;
+                    w.inactive.bg_fill = a(Color32::from_rgb(139, 92, 246), 170);
+                    w.hovered.bg_fill = Color32::from_rgb(34, 211, 238);
+                    w.active.bg_fill = Color32::from_rgb(167, 139, 250);
+                    style.visuals.selection.bg_fill = a(Color32::from_rgb(139, 92, 246), 110);
+                    style.visuals.text_cursor.stroke = Stroke::new(2.0_f32, VIOLET_SOFT);
+                }
                 let (rect, _) = ui.allocate_exact_size(panel.size(), Sense::hover());
                 let painter = ui.painter().with_clip_rect(rect);
                 crate::ui::gradient_rect(
@@ -561,6 +576,10 @@ impl DevTools {
                     }
                 });
             });
+
+        // Stay above the other middle-layer chrome (sidebar edge, split rims),
+        // so wheel scrolling reaches the panel's lists everywhere.
+        ctx.move_to_top(egui::LayerId::new(Order::Middle, Id::new("lumox_devtools")));
 
         // Keep the page highlight in step with the hovered / selected element.
         if self.tab == Tab::Elements && !self.picking {
@@ -988,18 +1007,31 @@ impl DevTools {
                             .size(10.5),
                     );
                     ui.add_space(4.0);
-                    let edit = egui::ScrollArea::vertical()
-                        .id_salt("lumox_dt_edit")
-                        .max_height((side_r.height() - 130.0).max(80.0))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut draft)
-                                    .id(Id::new("lumox_dt_html"))
-                                    .code_editor()
-                                    .font(mono(12.5))
-                                    .desired_rows(6)
-                                    .desired_width(f32::INFINITY),
-                            )
+                    // The editor: a neon-rimmed box (the mockup's), scrolling inside.
+                    let box_h = (side_r.height() - 130.0).max(90.0);
+                    let (box_r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), box_h), Sense::hover());
+                    let focused = ui.memory(|m| m.has_focus(Id::new("lumox_dt_html")));
+                    let _ = focused;
+                    neon_frame(ui.painter(), box_r, 10, true);
+                    let edit = ui
+                        .scope_builder(UiBuilder::new().max_rect(box_r.shrink(8.0)), |ui| {
+                            ui.set_clip_rect(box_r.shrink(2.0));
+                            egui::ScrollArea::vertical()
+                                .id_salt("lumox_dt_edit")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut draft)
+                                            .id(Id::new("lumox_dt_html"))
+                                            .code_editor()
+                                            .frame(false)
+                                            .font(mono(12.5))
+                                            .desired_rows(6)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                })
+                                .inner
                         })
                         .inner;
                     let (apply_keys, cancel_keys) = ui.input(|i| {
@@ -1276,12 +1308,15 @@ impl DevTools {
                             .font(mono(15.0))
                             .color(Color32::from_rgb(139, 92, 246)),
                     );
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.console_input)
-                            .id(Id::new("lumox_dt_js"))
-                            .font(mono(12.5))
-                            .hint_text("Run JavaScript in this page")
-                            .desired_width(f32::INFINITY),
+                    let w = ui.available_width();
+                    let edit = neon_input(
+                        ui,
+                        Id::new("lumox_dt_js"),
+                        &mut self.console_input,
+                        "Run JavaScript in this page (try 6 * 7 or document.title)",
+                        vec2(w, 30.0),
+                        8,
+                        mono(12.5),
                     );
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let code = std::mem::take(&mut self.console_input);
@@ -1337,6 +1372,7 @@ impl DevTools {
         ui.scope_builder(
             UiBuilder::new().max_rect(list_r.shrink2(vec2(0.0, 6.0))),
             |ui| {
+                ui.set_clip_rect(list_r);
                 egui::ScrollArea::vertical()
                     .id_salt("lumox_dt_files")
                     .auto_shrink([false, false])
@@ -1408,8 +1444,15 @@ impl DevTools {
                                     if blocked { MUTED } else { tc },
                                 );
                                 let name = file_name(&f.url);
+                                let p = p.with_clip_rect(
+                                    Rect::from_min_max(
+                                        r.min,
+                                        pos2(list_r.right() - 8.0, r.bottom()),
+                                    )
+                                    .intersect(p.clip_rect()),
+                                );
                                 let nr = p.text(
-                                    pos2(r.left() + 66.0, r.center().y),
+                                    pos2(r.left() + 70.0, r.center().y),
                                     Align2::LEFT_CENTER,
                                     &name,
                                     mono(12.0),
@@ -1425,7 +1468,10 @@ impl DevTools {
                                     p.line_segment(
                                         [
                                             pos2(nr.left(), r.center().y),
-                                            pos2(nr.right(), r.center().y),
+                                            pos2(
+                                                nr.right().min(list_r.right() - 8.0),
+                                                r.center().y,
+                                            ),
                                         ],
                                         Stroke::new(1.0_f32, MUTED),
                                     );
@@ -1501,71 +1547,78 @@ impl DevTools {
         let view = Rect::from_min_max(pos2(code_r.left(), head.bottom()), code_r.max);
         ui.scope_builder(
             UiBuilder::new().max_rect(view.shrink2(vec2(0.0, 6.0))),
-            |ui| match text {
-                None => {
-                    ui.label(egui::RichText::new("   Loading…").color(MUTED).size(12.5));
-                }
-                Some(Err(e)) => {
-                    ui.label(
-                        egui::RichText::new(format!("   Couldn't load this file: {e}"))
-                            .color(PINK_SOFT)
-                            .size(12.5),
-                    );
-                }
-                Some(Ok(t)) => {
-                    let lang = lang_of(&url);
-                    let shown = if self.pretty {
-                        pretty_print(&t, lang)
-                    } else {
-                        t
-                    };
-                    let lines: Vec<&str> = shown.lines().collect();
-                    let target = self.source_line;
-                    let scroll_to = target.map(|l| (l.saturating_sub(4)) as f32 * 21.0);
-                    let mut area = egui::ScrollArea::both()
-                        .id_salt("lumox_dt_code")
-                        .auto_shrink([false, false]);
-                    if let Some(y) = scroll_to {
-                        area = area.vertical_scroll_offset(y);
-                        self.source_line = None;
+            |ui| {
+                ui.set_clip_rect(view);
+                match text {
+                    None => {
+                        ui.label(egui::RichText::new("   Loading…").color(MUTED).size(12.5));
                     }
-                    area.show_rows(ui, 21.0, lines.len(), |ui, range| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for i in range {
-                            let n = i as u32 + 1;
-                            let (r, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width().max(view.width()), 21.0),
-                                Sense::hover(),
-                            );
-                            let p = ui.painter();
-                            if target == Some(n) {
-                                p.rect_filled(
-                                    r,
-                                    CornerRadius::ZERO,
-                                    a(Color32::from_rgb(236, 72, 153), 20),
+                    Some(Err(e)) => {
+                        ui.label(
+                            egui::RichText::new(format!("   Couldn't load this file: {e}"))
+                                .color(PINK_SOFT)
+                                .size(12.5),
+                        );
+                    }
+                    Some(Ok(t)) => {
+                        let lang = lang_of(&url);
+                        let shown = if self.pretty {
+                            pretty_print(&t, lang)
+                        } else {
+                            t
+                        };
+                        let lines: Vec<&str> = shown.lines().collect();
+                        let longest = lines
+                            .iter()
+                            .map(|l| l.chars().count().min(LINE_CAP))
+                            .max()
+                            .unwrap_or(0);
+                        let content_w = (78.0 + longest as f32 * 7.6).max(view.width());
+                        let target = self.source_line;
+                        let scroll_to = target.map(|l| (l.saturating_sub(4)) as f32 * 21.0);
+                        let mut area = egui::ScrollArea::both()
+                            .id_salt("lumox_dt_code")
+                            .auto_shrink([false, false]);
+                        if let Some(y) = scroll_to {
+                            area = area.vertical_scroll_offset(y);
+                            self.source_line = None;
+                        }
+                        area.show_rows(ui, 21.0, lines.len(), |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for i in range {
+                                let n = i as u32 + 1;
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(content_w, 21.0), Sense::hover());
+                                let p = ui.painter();
+                                if target == Some(n) {
+                                    p.rect_filled(
+                                        r,
+                                        CornerRadius::ZERO,
+                                        a(Color32::from_rgb(236, 72, 153), 20),
+                                    );
+                                    p.line_segment(
+                                        [r.left_top(), r.left_bottom()],
+                                        Stroke::new(3.0_f32, Color32::from_rgb(236, 72, 153)),
+                                    );
+                                }
+                                p.text(
+                                    pos2(r.left() + 46.0, r.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    n.to_string(),
+                                    mono(12.0),
+                                    if target == Some(n) { PINK } else { FAINT },
                                 );
-                                p.line_segment(
-                                    [r.left_top(), r.left_bottom()],
-                                    Stroke::new(3.0_f32, Color32::from_rgb(236, 72, 153)),
+                                let line = lines[i];
+                                let clipped: String = line.chars().take(LINE_CAP).collect();
+                                let galley = p.layout_job(highlight(&clipped, lang));
+                                p.galley(
+                                    pos2(r.left() + 62.0, r.center().y - galley.size().y / 2.0),
+                                    galley,
+                                    TEXT,
                                 );
                             }
-                            p.text(
-                                pos2(r.left() + 46.0, r.center().y),
-                                Align2::RIGHT_CENTER,
-                                n.to_string(),
-                                mono(12.0),
-                                if target == Some(n) { PINK } else { FAINT },
-                            );
-                            let line = lines[i];
-                            let clipped: String = line.chars().take(4000).collect();
-                            let galley = p.layout_job(highlight(&clipped, lang));
-                            p.galley(
-                                pos2(r.left() + 62.0, r.center().y - galley.size().y / 2.0),
-                                galley,
-                                TEXT,
-                            );
-                        }
-                    });
+                        });
+                    }
                 }
             },
         );
@@ -1602,12 +1655,14 @@ impl DevTools {
                             self.preserve = !self.preserve;
                             self.actions.push(DevAction::SetPreserveLog(self.preserve));
                         }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.net_query)
-                                .id(Id::new("lumox_dt_netq"))
-                                .font(mono(11.5))
-                                .hint_text("Filter by URL")
-                                .desired_width(170.0),
+                        neon_input(
+                            ui,
+                            Id::new("lumox_dt_netq"),
+                            &mut self.net_query,
+                            "Filter by URL",
+                            vec2(190.0, 26.0),
+                            13,
+                            mono(11.5),
                         );
                     });
                 });
@@ -1876,6 +1931,7 @@ impl DevTools {
                 Stroke::new(1.0_f32, a(Color32::WHITE, 15)),
             );
             ui.scope_builder(UiBuilder::new().max_rect(d.shrink2(vec2(16.0, 12.0))), |ui| {
+                ui.set_clip_rect(d);
                 egui::ScrollArea::vertical().id_salt("lumox_dt_req").auto_shrink([false, false]).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(file_name(&e.url)).font(mono(12.5)).color(Color32::from_rgb(244, 244, 245))).truncate());
@@ -1913,10 +1969,13 @@ impl DevTools {
                         ("Took", e.duration_ms.map(|d| format!("{} ms", d.round())).unwrap_or_else(|| "—".into())),
                     ];
                     for (k, v) in rows {
-                        ui.horizontal_top(|ui| {
-                            ui.add_sized(vec2(84.0, 18.0), egui::Label::new(egui::RichText::new(k).font(mono(11.5)).color(CYAN)));
-                            ui.add(egui::Label::new(egui::RichText::new(v).font(mono(11.5)).color(TEXT)).wrap().selectable(true));
-                        });
+                        ui.label(egui::RichText::new(k).font(mono(11.0)).color(CYAN));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(v).font(mono(11.5)).color(TEXT))
+                                .wrap()
+                                .selectable(true),
+                        );
+                        ui.add_space(4.0);
                     }
                     ui.add_space(10.0);
                     if chip(ui, "Open in Sources", false, None).clicked() && matches!(e.kind, "doc" | "css" | "js") && e.blocked.is_none() {
@@ -2012,31 +2071,38 @@ impl DevTools {
                                             .inner_margin(egui::Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
                                                 ui.set_width(w - 28.0);
-                                                ui.set_min_height((row_h - 24.0).max(0.0));
                                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                                match card {
-                                                    0 => self.card_connection(
-                                                        ui,
-                                                        page_secure,
-                                                        insecure,
-                                                        https,
-                                                        &own,
-                                                    ),
-                                                    1 => self.card_shields(ui, &blocked, &hosts),
-                                                    2 => self.card_storage(ui, now),
-                                                    3 => self.card_sites(ui, &hosts, &own),
-                                                    _ => self.card_permissions(ui),
-                                                }
+                                                // Its own height, then stretch to the row's.
+                                                let natural = ui
+                                                    .scope(|ui| match card {
+                                                        0 => self.card_connection(
+                                                            ui,
+                                                            page_secure,
+                                                            insecure,
+                                                            https,
+                                                            &own,
+                                                        ),
+                                                        1 => {
+                                                            self.card_shields(ui, &blocked, &hosts)
+                                                        }
+                                                        2 => self.card_storage(ui, now),
+                                                        3 => self.card_sites(ui, &hosts, &own),
+                                                        _ => self.card_permissions(ui),
+                                                    })
+                                                    .response
+                                                    .rect
+                                                    .height();
+                                                ui.set_min_height((row_h - 24.0).max(natural));
+                                                natural + 24.0
                                             })
-                                            .response
-                                            .rect
-                                            .height()
+                                            .inner
                                     },
                                 )
                                 .inner;
                             tallest = tallest.max(used);
                             card += 1;
                         }
+                        // Rows are as tall as their tallest card's content.
                         if (tallest - row_h).abs() > 0.5 {
                             ui.ctx().data_mut(|d| d.insert_temp(row_id, tallest));
                             ui.ctx().request_repaint();
@@ -2105,14 +2171,17 @@ impl DevTools {
         hosts: &BTreeMap<String, (usize, usize)>,
     ) {
         let on = self.data.shields_on;
-        ui.horizontal(|ui| {
-            card_title(ui, CardIcon::Shield, "Shields on this page", VIOLET);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if switch(ui, Id::new("lumox_dt_shields"), on).clicked() {
-                    self.actions.push(DevAction::SetShields(!on));
-                }
-            });
-        });
+        let mut flip = false;
+        split_row(
+            ui,
+            24.0,
+            |ui| card_title(ui, CardIcon::Shield, "Shields on this page", VIOLET),
+            48.0,
+            |ui| flip = switch(ui, Id::new("lumox_dt_shields"), on).clicked(),
+        );
+        if flip {
+            self.actions.push(DevAction::SetShields(!on));
+        }
         if !on {
             ui.add(
                 egui::Label::new(
@@ -2145,18 +2214,26 @@ impl DevTools {
         };
         ui.label(egui::RichText::new(line).size(12.5).color(VIOLET_SOFT));
         for (h, (_, b)) in hosts.iter().filter(|(_, (_, b))| *b > 0) {
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, PINK);
-                ui.label(egui::RichText::new(h).font(mono(11.5)).color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            split_row(
+                ui,
+                18.0,
+                |ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, PINK);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(h).font(mono(11.5)).color(TEXT))
+                            .truncate(),
+                    );
+                },
+                40.0,
+                |ui| {
                     ui.label(
                         egui::RichText::new(b.to_string())
                             .font(mono(11.5))
                             .color(Color32::from_rgb(249, 168, 212)),
                     );
-                });
-            });
+                },
+            );
         }
     }
 
@@ -2280,23 +2357,29 @@ impl DevTools {
             ("notifications", "Notifications"),
         ] {
             let state = perms.iter().find(|(f, _)| f == feature).map(|(_, a)| *a);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(name).size(12.0).color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, c, next) = match state {
-                        None => ("Ask", TEXT_DIM, Some(true)),
-                        Some(true) => ("Allowed", GREEN, Some(false)),
-                        Some(false) => ("Blocked", PINK, None),
-                    };
-                    if chip(ui, label, false, Some(c))
+            let (label, c, next) = match state {
+                None => ("Ask", TEXT_DIM, Some(true)),
+                Some(true) => ("Allowed", GREEN, Some(false)),
+                Some(false) => ("Blocked", PINK, None),
+            };
+            let mut clicked = false;
+            split_row(
+                ui,
+                26.0,
+                |ui| {
+                    ui.label(egui::RichText::new(name).size(12.0).color(TEXT));
+                },
+                110.0,
+                |ui| {
+                    clicked = chip(ui, label, false, Some(c))
                         .on_hover_text("Click to change")
                         .clicked()
-                    {
-                        self.actions
-                            .push(DevAction::SetPermission(feature.to_string(), next));
-                    }
-                });
-            });
+                },
+            );
+            if clicked {
+                self.actions
+                    .push(DevAction::SetPermission(feature.to_string(), next));
+            }
         }
     }
 }
@@ -2493,12 +2576,116 @@ fn card_title(ui: &mut egui::Ui, icon: CardIcon, title: &str, color: Color32) {
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(k).font(mono(11.5)).color(CYAN));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(v).font(mono(11.5)).color(TEXT));
-        });
-    });
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let p = ui.painter();
+    p.text(
+        pos2(r.left(), r.center().y),
+        Align2::LEFT_CENTER,
+        k,
+        mono(11.5),
+        CYAN,
+    );
+    p.text(
+        pos2(r.right(), r.center().y),
+        Align2::RIGHT_CENTER,
+        v,
+        mono(11.5),
+        TEXT,
+    );
+}
+
+/// A row of fixed height: `left` from the left, `right` (in `right_w`) from
+/// the right. Fixed height keeps centred widgets from stretching cards.
+fn split_row(
+    ui: &mut egui::Ui,
+    h: f32,
+    left: impl FnOnce(&mut egui::Ui),
+    right_w: f32,
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let lr = Rect::from_min_max(
+        r.min,
+        pos2((r.right() - right_w - 8.0).max(r.left()), r.bottom()),
+    );
+    let rr = Rect::from_min_max(pos2(r.right() - right_w, r.top()), r.max);
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(lr)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_clip_rect(lr.intersect(ui.clip_rect()));
+            left(ui)
+        },
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rr)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        right,
+    );
+}
+
+/// A text box drawn like the mockup's: dark glass, faint rim, violet rim and
+/// glow while focused.
+fn neon_input(
+    ui: &mut egui::Ui,
+    id: Id,
+    text: &mut String,
+    hint: &str,
+    size: egui::Vec2,
+    radius: u8,
+    font: FontId,
+) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let focused = ui.memory(|m| m.has_focus(id));
+    neon_frame(ui.painter(), r, radius, focused);
+    let inner = r.shrink2(vec2(10.0, 0.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(id)
+                    .frame(false)
+                    .font(font)
+                    .text_color(TEXT)
+                    .hint_text(egui::RichText::new(hint).color(MUTED))
+                    .vertical_align(egui::Align::Center)
+                    .desired_width(inner.width()),
+            )
+        },
+    )
+    .inner
+}
+
+/// The input's box: #ffffff08 fill, #ffffff1a rim; violet rim and a soft
+/// glow when focused.
+fn neon_frame(painter: &egui::Painter, r: Rect, radius: u8, focused: bool) {
+    if focused {
+        painter.rect_filled(
+            r.expand(3.0),
+            CornerRadius::same(radius.saturating_add(3)),
+            a(Color32::from_rgb(139, 92, 246), 34),
+        );
+    }
+    painter.rect_filled(r, CornerRadius::same(radius), Color32::from_rgb(14, 12, 22));
+    painter.rect_filled(r, CornerRadius::same(radius), a(Color32::WHITE, 8));
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(radius),
+        Stroke::new(
+            1.0_f32,
+            if focused {
+                Color32::from_rgb(139, 92, 246)
+            } else {
+                a(Color32::WHITE, 26)
+            },
+        ),
+        StrokeKind::Inside,
+    );
 }
 
 /// The nested margin / border / padding / content boxes.
@@ -2834,6 +3021,10 @@ fn pretty_print(text: &str, lang: Lang) -> String {
         .join("\n")
 }
 
+/// Longest line Sources draws (minified files can have one huge line; pretty
+/// print splits them).
+const LINE_CAP: usize = 3000;
+
 /// Colour one line of code (a simple tokenizer, like the mockup's).
 fn highlight(line: &str, lang: Lang) -> LayoutJob {
     let mut job = LayoutJob::default();
@@ -2878,12 +3069,16 @@ fn highlight(line: &str, lang: Lang) -> LayoutJob {
     ];
     while i < chars.len() {
         let c = chars[i];
-        let rest: String = chars[i..].iter().collect();
+        let starts = |pat: &str| {
+            let p: Vec<char> = pat.chars().collect();
+            chars.len() >= i + p.len() && chars[i..i + p.len()] == p[..]
+        };
         // Comments.
-        if (lang == Lang::Js && rest.starts_with("//"))
-            || rest.starts_with("/*")
-            || (lang == Lang::Html && rest.starts_with("<!--"))
+        if (lang == Lang::Js && starts("//"))
+            || starts("/*")
+            || (lang == Lang::Html && starts("<!--"))
         {
+            let rest: String = chars[i..].iter().collect();
             push(&rest, Color32::from_rgb(107, 114, 128));
             break;
         }
