@@ -137,7 +137,8 @@ pub fn set_cpu_cap(percent: Option<u32>) {
             },
             Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
                 // In 1/100ths of a percent.
-                CpuRate: percent.unwrap_or(100).clamp(5, 100) * 100,
+                // Windows rejects a rate when the limit is off.
+                CpuRate: percent.map_or(0, |p| p.clamp(5, 100) * 100),
             },
         };
         // SAFETY: `info` is a valid JOBOBJECT_CPU_RATE_CONTROL_INFORMATION of the size passed.
