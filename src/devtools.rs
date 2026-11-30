@@ -507,9 +507,12 @@ impl DevTools {
                 // The mockup's look for scrollbars, text boxes and selections.
                 {
                     let style = ui.style_mut();
-                    let mut scroll = egui::style::ScrollStyle::floating();
+                    // Solid bars, 8 px everywhere, against each pane's right edge.
+                    let mut scroll = egui::style::ScrollStyle::solid();
                     scroll.bar_width = 8.0;
-                    scroll.floating_width = 4.0;
+                    scroll.bar_inner_margin = 4.0;
+                    scroll.bar_outer_margin = 2.0;
+                    scroll.handle_min_length = 28.0;
                     scroll.foreground_color = false;
                     style.spacing.scroll = scroll;
                     let w = &mut style.visuals.widgets;
@@ -1095,57 +1098,88 @@ impl DevTools {
                     }
                     return;
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt("lumox_dt_side")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        box_model(ui, &d);
-                        ui.add_space(12.0);
-                        egui::Frame::new()
-                            .fill(a(Color32::WHITE, 6))
-                            .stroke(Stroke::new(1.0_f32, a(Color32::WHITE, 15)))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new("COMPUTED STYLES")
-                                        .color(MUTED)
-                                        .size(10.5),
-                                );
-                                ui.add_space(4.0);
-                                for (k, v) in &d.styles {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            egui::RichText::new(k).font(mono(12.0)).color(CYAN),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(":").font(mono(12.0)).color(MUTED),
-                                        );
-                                        if let Some(c) = css_color(v) {
-                                            let (sw, _) = ui.allocate_exact_size(
-                                                vec2(10.0, 10.0),
-                                                Sense::hover(),
+                // The scroll area spans the whole pane (bar at its edge); the
+                // content keeps its 16 px margins inside.
+                let full = Rect::from_min_max(
+                    pos2(side_r.left() + 1.0, ui.cursor().top()),
+                    side_r.right_bottom(),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
+                    ui.set_clip_rect(full);
+                    egui::ScrollArea::vertical()
+                        .id_salt("lumox_dt_side")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 15,
+                                    right: 16,
+                                    top: 0,
+                                    bottom: 12,
+                                })
+                                .show(ui, |ui| {
+                                    box_model(ui, &d);
+                                    ui.add_space(12.0);
+                                    egui::Frame::new()
+                                        .fill(a(Color32::WHITE, 6))
+                                        .stroke(Stroke::new(1.0_f32, a(Color32::WHITE, 15)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new("COMPUTED STYLES")
+                                                    .color(MUTED)
+                                                    .size(10.5),
                                             );
-                                            ui.painter().rect_filled(sw, CornerRadius::same(3), c);
-                                            ui.painter().rect_stroke(
-                                                sw,
-                                                CornerRadius::same(3),
-                                                Stroke::new(1.0_f32, a(Color32::WHITE, 64)),
-                                                StrokeKind::Inside,
-                                            );
-                                        }
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(v).font(mono(12.0)).color(TEXT),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                }
-                            });
-                    });
+                                            ui.add_space(4.0);
+                                            for (k, v) in &d.styles {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(
+                                                        egui::RichText::new(k)
+                                                            .font(mono(12.0))
+                                                            .color(CYAN),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(":")
+                                                            .font(mono(12.0))
+                                                            .color(MUTED),
+                                                    );
+                                                    if let Some(c) = css_color(v) {
+                                                        let (sw, _) = ui.allocate_exact_size(
+                                                            vec2(10.0, 10.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            sw,
+                                                            CornerRadius::same(3),
+                                                            c,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            sw,
+                                                            CornerRadius::same(3),
+                                                            Stroke::new(
+                                                                1.0_f32,
+                                                                a(Color32::WHITE, 64),
+                                                            ),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(v)
+                                                                .font(mono(12.0))
+                                                                .color(TEXT),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            }
+                                        });
+                                });
+                        });
+                });
             },
         );
     }
@@ -1954,9 +1988,11 @@ impl DevTools {
                 [d.left_top(), d.left_bottom()],
                 Stroke::new(1.0_f32, a(Color32::WHITE, 15)),
             );
-            ui.scope_builder(UiBuilder::new().max_rect(d.shrink2(vec2(16.0, 12.0))), |ui| {
-                ui.set_clip_rect(d);
+            let d_in = Rect::from_min_max(pos2(d.left() + 1.0, d.top()), d.max);
+            ui.scope_builder(UiBuilder::new().max_rect(d_in), |ui| {
+                ui.set_clip_rect(d_in);
                 egui::ScrollArea::vertical().id_salt("lumox_dt_req").auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 15, right: 16, top: 12, bottom: 12 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(file_name(&e.url)).font(mono(12.5)).color(Color32::from_rgb(244, 244, 245))).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2006,6 +2042,7 @@ impl DevTools {
                         let url = e.url.clone();
                         self.open_source(&url, None);
                     }
+                    });
                 });
             });
         }
@@ -2053,11 +2090,14 @@ impl DevTools {
         };
         let col_w = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
         let scroll_id = Id::new("lumox_dt_priv");
-        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+        let full = Rect::from_min_max(pos2(body.left(), body.top() + 1.0), body.max);
+        ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
+            ui.set_clip_rect(full);
             egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.add_space(13.0);
                     let top = ui.cursor().top();
                     let left = area.left();
                     // Card slots: (column, span) per card, row by row.
