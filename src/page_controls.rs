@@ -607,11 +607,14 @@ fn context_menu(
         extras.push(("Pick a colour…".into(), Command::PickColor));
         let _ = url;
     }
-    if !extras.is_empty() {
-        rows.push(MenuRow::Sep);
-        for (label, cmd) in extras {
-            rows.push(MenuRow::Lumox(label, Some(cmd)));
-        }
+    // DevTools on the element under the menu (Ctrl+Shift+C picks one instead).
+    extras.push((
+        "Inspect".into(),
+        Command::Dev(crate::devtools::DevAction::InspectContext),
+    ));
+    rows.push(MenuRow::Sep);
+    for (label, cmd) in extras {
+        rows.push(MenuRow::Lumox(label, Some(cmd)));
     }
 
     let height: f32 = rows

@@ -109,6 +109,8 @@ pub enum DevAction {
     /// Run JavaScript in the page.
     Run(String),
     ClearConsole,
+    /// Right-click › Inspect: open DevTools on the element under the menu.
+    InspectContext,
     /// Download a file's text for Sources.
     FetchSource(String),
     /// Read status, sizes and timings from the page.
@@ -399,6 +401,14 @@ impl DevTools {
             styles,
             html: s("html"),
         });
+    }
+
+    /// Right-click › Inspect: open on Elements; the element follows.
+    pub fn open_for_inspect(&mut self, now: f64) {
+        if !self.open {
+            self.toggle(now);
+        }
+        self.tab = Tab::Elements;
     }
 
     /// The user picked an element on the page.
@@ -1336,7 +1346,12 @@ impl DevTools {
                             ui.horizontal(|ui| {
                                 ui.add_space(14.0);
                                 ui.label(egui::RichText::new("◎").color(TEXT_DIM).size(11.0));
-                                ui.label(egui::RichText::new(host).size(12.0).color(
+                                let host_label = if host.is_empty() {
+                                    "This page (inline)"
+                                } else {
+                                    host.as_str()
+                                };
+                                ui.label(egui::RichText::new(host_label).size(12.0).color(
                                     if blocked_site {
                                         MUTED
                                     } else {
@@ -1436,57 +1451,53 @@ impl DevTools {
             return;
         };
         let text = self.source_text.get(&url).cloned();
-        ui.scope_builder(
-            UiBuilder::new().max_rect(head.shrink2(vec2(14.0, 6.0))),
-            |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                url.trim_start_matches("https://")
-                                    .trim_start_matches("http://"),
-                            )
-                            .font(mono(12.0))
-                            .color(TEXT),
-                        )
-                        .truncate(),
-                    );
-                    if let Some(Ok(t)) = &text {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}",
-                                kind_label(&url),
-                                human_size(t.len() as u64)
-                            ))
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if chip(
-                            ui,
-                            if now - self.copied_at < 1.5 {
-                                "Copied"
-                            } else {
-                                "Copy"
-                            },
-                            false,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            if let Some(Ok(t)) = &text {
-                                ui.ctx().copy_text(t.clone());
-                                self.copied_at = now;
-                            }
-                        }
-                        if chip(ui, "{ } Pretty print", self.pretty, None).clicked() {
-                            self.pretty = !self.pretty;
-                        }
-                    });
-                });
-            },
+        // Buttons on the right; the address (shortened) gets the rest.
+        let inner = head.shrink2(vec2(14.0, 6.0));
+        let buttons_w = 230.0_f32.min(inner.width() * 0.5);
+        let label_r = Rect::from_min_max(
+            inner.min,
+            pos2(inner.right() - buttons_w - 10.0, inner.bottom()),
         );
+        let buttons_r = Rect::from_min_max(pos2(inner.right() - buttons_w, inner.top()), inner.max);
+        ui.scope_builder(UiBuilder::new().max_rect(label_r), |ui| {
+            ui.set_clip_rect(label_r);
+            ui.horizontal_centered(|ui| {
+                let shown = display_url(&url);
+                let meta = match &text {
+                    Some(Ok(t)) => format!("{} · {}", kind_label(&url), human_size(t.len() as u64)),
+                    _ => String::new(),
+                };
+                let meta_w = if meta.is_empty() { 0.0 } else { 110.0 };
+                ui.allocate_ui(vec2((label_r.width() - meta_w).max(60.0), 24.0), |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(shown).font(mono(12.0)).color(TEXT))
+                            .truncate(),
+                    )
+                    .on_hover_text(url.chars().take(300).collect::<String>());
+                });
+                if !meta.is_empty() {
+                    ui.label(egui::RichText::new(meta).size(11.0).color(MUTED));
+                }
+            });
+        });
+        ui.scope_builder(UiBuilder::new().max_rect(buttons_r), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if now - self.copied_at < 1.5 {
+                    "Copied"
+                } else {
+                    "Copy"
+                };
+                if chip(ui, label, false, None).clicked() {
+                    if let Some(Ok(t)) = &text {
+                        ui.ctx().copy_text(t.clone());
+                        self.copied_at = now;
+                    }
+                }
+                if chip(ui, "{ } Pretty print", self.pretty, None).clicked() {
+                    self.pretty = !self.pretty;
+                }
+            });
+        });
         let view = Rect::from_min_max(pos2(code_r.left(), head.bottom()), code_r.max);
         ui.scope_builder(
             UiBuilder::new().max_rect(view.shrink2(vec2(0.0, 6.0))),
@@ -1930,6 +1941,8 @@ impl DevTools {
             .filter(|e| e.url.starts_with("http://") || e.url.starts_with("ws://"))
             .count();
         let page_secure = self.data.page_url.starts_with("https://");
+        let own = self.data.host.clone();
+        // host -> (requests, blocked)
         let mut hosts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for e in &net {
             let h = host_of(&e.url);
@@ -1943,150 +1956,348 @@ impl DevTools {
             }
         }
         let blocked: Vec<&NetEntry> = net.iter().filter(|e| e.blocked.is_some()).collect();
-        ui.scope_builder(UiBuilder::new().max_rect(body.shrink2(vec2(16.0, 14.0))), |ui| {
-            egui::ScrollArea::vertical().id_salt("lumox_dt_priv").auto_shrink([false, false]).show(ui, |ui| {
-                let cols = if ui.available_width() > 900.0 { 3 } else if ui.available_width() > 560.0 { 2 } else { 1 };
-                let gap = 12.0;
-                let card_w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                let mut cards: Vec<Box<dyn FnOnce(&mut egui::Ui, &mut Self)>> = Vec::new();
-                let host = self.data.host.clone();
-                cards.push(Box::new(move |ui, _me| {
-                    card_title(ui, if page_secure { "🔒  Connection" } else { "⚠  Connection" });
-                    ui.label(egui::RichText::new(if page_secure && insecure == 0 { "Secure (HTTPS)" } else if page_secure { "Secure page, some insecure content" } else { "Not secure (HTTP)" }).size(12.5).color(if page_secure && insecure == 0 { GREEN } else { AMBER }));
-                    ui.label(egui::RichText::new(if page_secure && insecure == 0 { format!("Everything on this page came over an encrypted connection to {host}.") } else { "Some of what this page loads isn't encrypted, so it can be read or changed on the way.".into() }).size(12.0).color(TEXT_DIM));
-                    kv(ui, "HTTPS requests", &https.to_string());
-                    kv(ui, "Insecure (http)", &insecure.to_string());
-                }));
-                let shields_on = self.data.shields_on;
-                let blocked_hosts: Vec<(String, usize)> = hosts.iter().filter(|(_, (_, b))| *b > 0).map(|(h, (_, b))| (h.clone(), *b)).collect();
-                let blocked_n = blocked.len();
-                let kinds = (
-                    blocked.iter().filter(|e| e.blocked == Some("tracker")).count(),
-                    blocked.iter().filter(|e| e.blocked == Some("ad")).count(),
-                    blocked.iter().filter(|e| e.blocked == Some("miner")).count(),
-                );
-                cards.push(Box::new(move |ui, me| {
-                    ui.horizontal(|ui| {
-                        card_title(ui, "🛡  Shields on this page");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if switch(ui, Id::new("lumox_dt_shields"), shields_on).clicked() {
-                                me.actions.push(DevAction::SetShields(!shields_on));
-                            }
-                        });
-                    });
-                    if shields_on {
-                        let mut parts = Vec::new();
-                        if kinds.0 > 0 { parts.push(format!("{} trackers", kinds.0)); }
-                        if kinds.1 > 0 { parts.push(format!("{} ads", kinds.1)); }
-                        if kinds.2 > 0 { parts.push(format!("{} miners", kinds.2)); }
-                        let line = if blocked_n == 0 { "Nothing to block here.".to_string() } else { format!("{blocked_n} requests blocked: {}", parts.join(", ")) };
-                        ui.label(egui::RichText::new(line).size(12.5).color(VIOLET_SOFT));
-                        for (h, n) in &blocked_hosts {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("●").size(8.0).color(PINK));
-                                ui.label(egui::RichText::new(h).font(mono(11.5)).color(TEXT));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(n.to_string()).font(mono(11.5)).color(Color32::from_rgb(249, 168, 212)));
-                                });
-                            });
+
+        // The mockup's grid: three cards, then "Sites" (two wide) and
+        // "Permissions". Narrow panels stack them.
+        let area = body.shrink2(vec2(16.0, 14.0));
+        let gap = 12.0;
+        let cols = if area.width() >= 900.0 {
+            3
+        } else if area.width() >= 560.0 {
+            2
+        } else {
+            1
+        };
+        let col_w = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+        let scroll_id = Id::new("lumox_dt_priv");
+        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(scroll_id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    let left = area.left();
+                    // Card slots: (column, span) per card, row by row.
+                    let layout: Vec<Vec<(usize, usize)>> = match cols {
+                        3 => vec![vec![(0, 1), (1, 1), (2, 1)], vec![(0, 2), (2, 1)]],
+                        2 => vec![vec![(0, 1), (1, 1)], vec![(0, 1), (1, 1)], vec![(0, 2)]],
+                        _ => vec![
+                            vec![(0, 1)],
+                            vec![(0, 1)],
+                            vec![(0, 1)],
+                            vec![(0, 1)],
+                            vec![(0, 1)],
+                        ],
+                    };
+                    let mut y = top;
+                    let mut card = 0usize;
+                    for (row_i, row) in layout.iter().enumerate() {
+                        let row_id = scroll_id.with(("row", cols, row_i));
+                        let row_h: f32 = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(0.0);
+                        let mut tallest = 0.0_f32;
+                        for &(col, span) in row {
+                            let x = left + col as f32 * (col_w + gap);
+                            let w = col_w * span as f32 + gap * (span as f32 - 1.0);
+                            let slot = Rect::from_min_size(pos2(x, y), vec2(w, row_h.max(40.0)));
+                            let used = ui
+                                .scope_builder(
+                                    UiBuilder::new()
+                                        .max_rect(slot)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(a(Color32::WHITE, 6))
+                                            .stroke(Stroke::new(1.0_f32, a(Color32::WHITE, 18)))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(14, 12))
+                                            .show(ui, |ui| {
+                                                ui.set_width(w - 28.0);
+                                                ui.set_min_height((row_h - 24.0).max(0.0));
+                                                ui.spacing_mut().item_spacing.y = 8.0;
+                                                match card {
+                                                    0 => self.card_connection(
+                                                        ui,
+                                                        page_secure,
+                                                        insecure,
+                                                        https,
+                                                        &own,
+                                                    ),
+                                                    1 => self.card_shields(ui, &blocked, &hosts),
+                                                    2 => self.card_storage(ui, now),
+                                                    3 => self.card_sites(ui, &hosts, &own),
+                                                    _ => self.card_permissions(ui),
+                                                }
+                                            })
+                                            .response
+                                            .rect
+                                            .height()
+                                    },
+                                )
+                                .inner;
+                            tallest = tallest.max(used);
+                            card += 1;
                         }
-                    } else {
-                        ui.label(egui::RichText::new("Off for this site: ads and trackers load. Reload the page to apply.").size(12.5).color(AMBER));
-                    }
-                }));
-                let storage = self.storage.clone();
-                let cleared = now - self.cleared_at < 2.0;
-                cards.push(Box::new(move |ui, me| {
-                    card_title(ui, "🗄  Cookies and site data");
-                    match &storage {
-                        Some(s) => {
-                            kv(ui, "Cookies", &s.cookies.to_string());
-                            kv(ui, "Local storage", &format!("{} keys · {}", s.local, human_size(s.local_bytes)));
-                            kv(ui, "Session storage", &format!("{} keys", s.session));
+                        if (tallest - row_h).abs() > 0.5 {
+                            ui.ctx().data_mut(|d| d.insert_temp(row_id, tallest));
+                            ui.ctx().request_repaint();
                         }
-                        None => {
-                            ui.label(egui::RichText::new("Reading…").size(12.0).color(MUTED));
-                        }
+                        y += tallest.max(row_h) + gap;
                     }
-                    ui.add_space(4.0);
-                    if chip(ui, if cleared { "Cleared" } else { "Clear site data" }, false, Some(PINK)).clicked() {
-                        me.actions.push(DevAction::ClearSiteData);
-                        me.cleared_at = ui.input(|i| i.time);
-                        me.actions.push(DevAction::RefreshStorage);
+                    // Tell the scroll area how tall the grid is.
+                    let extra = (y - ui.min_rect().bottom()).max(0.0);
+                    if extra > 0.0 {
+                        ui.allocate_space(vec2(1.0, extra));
                     }
-                }));
-                let own = self.data.host.clone();
-                let parties: Vec<(String, usize, usize)> = hosts.iter().map(|(h, (n, b))| (h.clone(), *n, *b)).collect();
-                cards.push(Box::new(move |ui, _me| {
-                    card_title(ui, "◎  Sites this page talked to");
-                    for (h, n, b) in &parties {
-                        let first = *h == own || h.ends_with(&format!(".{own}"));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(h).font(mono(11.5)).color(TEXT)).truncate());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (tag, c) = if *b > 0 && *b == *n { ("Blocked", PINK) } else if first { ("First-party", GREEN) } else { ("Third-party", TEXT_DIM) };
-                                ui.label(egui::RichText::new(tag).size(11.0).color(c));
-                                ui.label(egui::RichText::new(format!("{n} req")).font(mono(11.0)).color(TEXT_DIM));
-                            });
-                        });
-                    }
-                }));
-                let perms = self.data.permissions.clone();
-                cards.push(Box::new(move |ui, me| {
-                    card_title(ui, "⚙  Permissions");
-                    for feature in ["camera", "microphone", "location", "notifications"] {
-                        let state = perms.iter().find(|(f, _)| f == feature).map(|(_, a)| *a);
-                        ui.horizontal(|ui| {
-                            let mut name = feature.to_string();
-                            if let Some(c) = name.get_mut(0..1) {
-                                c.make_ascii_uppercase();
-                            }
-                            ui.label(egui::RichText::new(name).size(12.0).color(TEXT));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (label, c, next) = match state {
-                                    None => ("Ask", TEXT_DIM, Some(true)),
-                                    Some(true) => ("Allowed", GREEN, Some(false)),
-                                    Some(false) => ("Blocked", PINK, None),
-                                };
-                                if chip(ui, label, false, Some(c)).clicked() {
-                                    me.actions.push(DevAction::SetPermission(feature.to_string(), next));
-                                }
-                            });
-                        });
-                    }
-                }));
-                let mut iter = cards.into_iter();
-                loop {
-                    let mut row: Vec<Box<dyn FnOnce(&mut egui::Ui, &mut Self)>> = Vec::new();
-                    for _ in 0..cols {
-                        if let Some(c) = iter.next() {
-                            row.push(c);
-                        }
-                    }
-                    if row.is_empty() {
-                        break;
-                    }
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for c in row {
-                            ui.allocate_ui(vec2(card_w, 0.0), |ui| {
-                                egui::Frame::new()
-                                    .fill(a(Color32::WHITE, 6))
-                                    .stroke(Stroke::new(1.0_f32, a(Color32::WHITE, 18)))
-                                    .corner_radius(CornerRadius::same(12))
-                                    .inner_margin(egui::Margin::symmetric(14, 12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w - 28.0);
-                                        ui.spacing_mut().item_spacing.y = 6.0;
-                                        c(ui, self);
-                                    });
-                            });
-                        }
-                    });
-                    ui.add_space(gap);
+                });
+        });
+    }
+
+    fn card_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        secure: bool,
+        insecure: usize,
+        https: usize,
+        host: &str,
+    ) {
+        let ok = secure && insecure == 0;
+        card_title(
+            ui,
+            if ok {
+                CardIcon::Lock
+            } else {
+                CardIcon::Warning
+            },
+            "Connection",
+            if ok { GREEN } else { AMBER },
+        );
+        ui.label(
+            egui::RichText::new(if ok {
+                "Secure (HTTPS)"
+            } else if secure {
+                "Secure page, some insecure content"
+            } else {
+                "Not secure (HTTP)"
+            })
+            .size(12.5)
+            .color(if ok { GREEN } else { AMBER }),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(if ok {
+                    format!("Everything on this page came over an encrypted connection to {host}. No mixed content.")
+                } else {
+                    "Some of what this page loads isn't encrypted, so it can be read or changed on the way.".to_string()
+                })
+                .size(12.0)
+                .color(TEXT_DIM),
+            )
+            .wrap(),
+        );
+        kv(ui, "HTTPS requests", &https.to_string());
+        kv(ui, "Insecure (http)", &insecure.to_string());
+    }
+
+    fn card_shields(
+        &mut self,
+        ui: &mut egui::Ui,
+        blocked: &[&NetEntry],
+        hosts: &BTreeMap<String, (usize, usize)>,
+    ) {
+        let on = self.data.shields_on;
+        ui.horizontal(|ui| {
+            card_title(ui, CardIcon::Shield, "Shields on this page", VIOLET);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if switch(ui, Id::new("lumox_dt_shields"), on).clicked() {
+                    self.actions.push(DevAction::SetShields(!on));
                 }
             });
         });
+        if !on {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Off for this site: ads and trackers load. Reload the page to apply.",
+                    )
+                    .size(12.5)
+                    .color(AMBER),
+                )
+                .wrap(),
+            );
+            return;
+        }
+        let ads = blocked.iter().filter(|e| e.blocked == Some("ad")).count();
+        let miners = blocked
+            .iter()
+            .filter(|e| e.blocked == Some("miner"))
+            .count();
+        let line = if blocked.is_empty() {
+            "Nothing blocked on this page.".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if ads > 0 {
+                parts.push(format!("{ads} ads and trackers"));
+            }
+            if miners > 0 {
+                parts.push(format!("{miners} crypto-miners"));
+            }
+            format!("{} requests blocked: {}", blocked.len(), parts.join(", "))
+        };
+        ui.label(egui::RichText::new(line).size(12.5).color(VIOLET_SOFT));
+        for (h, (_, b)) in hosts.iter().filter(|(_, (_, b))| *b > 0) {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, PINK);
+                ui.label(egui::RichText::new(h).font(mono(11.5)).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(b.to_string())
+                            .font(mono(11.5))
+                            .color(Color32::from_rgb(249, 168, 212)),
+                    );
+                });
+            });
+        }
+    }
+
+    fn card_storage(&mut self, ui: &mut egui::Ui, now: f64) {
+        card_title(ui, CardIcon::Database, "Cookies and site data", AMBER);
+        match self.storage.clone() {
+            Some(s) => {
+                kv(ui, "Cookies", &s.cookies.to_string());
+                kv(
+                    ui,
+                    "Local storage",
+                    &format!("{} keys · {}", s.local, human_size(s.local_bytes)),
+                );
+                kv(ui, "Session storage", &format!("{} keys", s.session));
+            }
+            None => {
+                ui.label(egui::RichText::new("Reading…").size(12.0).color(MUTED));
+            }
+        }
+        let cleared = now - self.cleared_at < 2.0;
+        if chip(
+            ui,
+            if cleared {
+                "Cleared"
+            } else {
+                "Clear site data"
+            },
+            false,
+            Some(PINK),
+        )
+        .clicked()
+        {
+            self.actions.push(DevAction::ClearSiteData);
+            self.actions.push(DevAction::RefreshStorage);
+            self.cleared_at = now;
+        }
+    }
+
+    fn card_sites(
+        &mut self,
+        ui: &mut egui::Ui,
+        hosts: &BTreeMap<String, (usize, usize)>,
+        own: &str,
+    ) {
+        card_title(ui, CardIcon::Globe, "Sites this page talked to", CYAN);
+        if hosts.is_empty() {
+            ui.label(
+                egui::RichText::new("No requests yet. Reload the page to see them.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            return;
+        }
+        let w = ui.available_width();
+        for (h, (n, b)) in hosts {
+            let first = !own.is_empty()
+                && (h == own || h.ends_with(&format!(".{own}")) || own.ends_with(&format!(".{h}")));
+            let (role, tag, c) = if *b > 0 && b == n {
+                ("Blocked by Shields", "Blocked", PINK)
+            } else if first {
+                ("This site", "First-party", GREEN)
+            } else {
+                ("Another site", "Third-party", TEXT_DIM)
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+            let p = ui.painter();
+            let cy = r.center().y;
+            let c1 = r.left();
+            let c2 = r.left() + w * 0.42;
+            let c4 = r.right() - 84.0;
+            let c3 = c4 - 96.0;
+            p.with_clip_rect(Rect::from_min_max(r.min, pos2(c2 - 8.0, r.bottom())))
+                .text(pos2(c1, cy), Align2::LEFT_CENTER, h, mono(11.5), TEXT);
+            p.with_clip_rect(Rect::from_min_max(
+                pos2(c2, r.top()),
+                pos2(c3 - 8.0, r.bottom()),
+            ))
+            .text(
+                pos2(c2, cy),
+                Align2::LEFT_CENTER,
+                role,
+                FontId::proportional(12.0),
+                TEXT_DIM,
+            );
+            p.text(
+                pos2(c3, cy),
+                Align2::LEFT_CENTER,
+                format!("{n} request{}", if *n == 1 { "" } else { "s" }),
+                mono(11.5),
+                TEXT_DIM,
+            );
+            let tag_r = Rect::from_min_size(pos2(c4, cy - 10.0), vec2(84.0, 20.0));
+            p.rect_stroke(
+                tag_r,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, c),
+                StrokeKind::Inside,
+            );
+            p.text(
+                tag_r.center(),
+                Align2::CENTER_CENTER,
+                tag,
+                FontId::proportional(11.0),
+                c,
+            );
+        }
+    }
+
+    fn card_permissions(&mut self, ui: &mut egui::Ui) {
+        card_title(
+            ui,
+            CardIcon::Sliders,
+            "Permissions",
+            Color32::from_rgb(249, 168, 212),
+        );
+        let perms = self.data.permissions.clone();
+        for (feature, name) in [
+            ("camera", "Camera"),
+            ("microphone", "Microphone"),
+            ("location", "Location"),
+            ("notifications", "Notifications"),
+        ] {
+            let state = perms.iter().find(|(f, _)| f == feature).map(|(_, a)| *a);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(name).size(12.0).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, c, next) = match state {
+                        None => ("Ask", TEXT_DIM, Some(true)),
+                        Some(true) => ("Allowed", GREEN, Some(false)),
+                        Some(false) => ("Blocked", PINK, None),
+                    };
+                    if chip(ui, label, false, Some(c))
+                        .on_hover_text("Click to change")
+                        .clicked()
+                    {
+                        self.actions
+                            .push(DevAction::SetPermission(feature.to_string(), next));
+                    }
+                });
+            });
+        }
     }
 }
 
@@ -2197,13 +2408,88 @@ fn switch(ui: &mut egui::Ui, id: Id, on: bool) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn card_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .size(13.0)
-            .strong()
-            .color(Color32::from_rgb(244, 244, 245)),
-    );
+#[derive(Clone, Copy)]
+enum CardIcon {
+    Lock,
+    Warning,
+    Shield,
+    Database,
+    Globe,
+    Sliders,
+}
+
+/// A card heading with a small line icon, like the mockup's.
+fn card_title(ui: &mut egui::Ui, icon: CardIcon, title: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        let p = ui.painter();
+        let c = r.center();
+        let st = Stroke::new(1.6_f32, color);
+        match icon {
+            CardIcon::Lock => {
+                p.rect_stroke(
+                    Rect::from_center_size(c + vec2(0.0, 2.5), vec2(11.0, 8.0)),
+                    CornerRadius::same(2),
+                    st,
+                    StrokeKind::Middle,
+                );
+                let arc: Vec<egui::Pos2> = (0..=10)
+                    .map(|i| {
+                        let t = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+                        c + vec2(3.2 * t.cos(), -1.5 + 3.5 * t.sin())
+                    })
+                    .collect();
+                p.add(egui::Shape::line(arc, st));
+            }
+            CardIcon::Warning => {
+                p.add(egui::Shape::closed_line(
+                    vec![c + vec2(0.0, -6.0), c + vec2(6.5, 5.5), c + vec2(-6.5, 5.5)],
+                    st,
+                ));
+                p.line_segment([c + vec2(0.0, -2.0), c + vec2(0.0, 1.5)], st);
+            }
+            CardIcon::Shield => {
+                p.add(egui::Shape::closed_line(
+                    vec![
+                        c + vec2(0.0, -7.0),
+                        c + vec2(6.0, -4.5),
+                        c + vec2(5.0, 2.0),
+                        c + vec2(0.0, 7.0),
+                        c + vec2(-5.0, 2.0),
+                        c + vec2(-6.0, -4.5),
+                    ],
+                    st,
+                ));
+            }
+            CardIcon::Database => {
+                p.rect_stroke(
+                    Rect::from_center_size(c, vec2(11.0, 13.0)),
+                    CornerRadius::same(4),
+                    st,
+                    StrokeKind::Middle,
+                );
+                p.line_segment([c + vec2(-5.5, -1.5), c + vec2(5.5, -1.5)], st);
+                p.line_segment([c + vec2(-5.5, 2.5), c + vec2(5.5, 2.5)], st);
+            }
+            CardIcon::Globe => {
+                p.circle_stroke(c, 6.5, st);
+                p.line_segment([c + vec2(-6.5, 0.0), c + vec2(6.5, 0.0)], st);
+                p.add(egui::Shape::ellipse_stroke(c, vec2(2.8, 6.5), st));
+            }
+            CardIcon::Sliders => {
+                p.line_segment([c + vec2(-6.5, -3.0), c + vec2(6.5, -3.0)], st);
+                p.line_segment([c + vec2(-6.5, 3.5), c + vec2(6.5, 3.5)], st);
+                p.circle_filled(c + vec2(2.5, -3.0), 2.2, color);
+                p.circle_filled(c + vec2(-2.0, 3.5), 2.2, color);
+            }
+        }
+        ui.label(
+            egui::RichText::new(title)
+                .size(13.0)
+                .strong()
+                .color(Color32::from_rgb(244, 244, 245)),
+        );
+    });
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
@@ -2318,6 +2604,77 @@ fn file_name(url: &str) -> String {
         name.push_str(q);
     }
     name
+}
+
+/// A short address for headers and lists (data: pages are long).
+fn display_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let mime = rest.split([',', ';']).next().unwrap_or("text/plain");
+        return format!("data:{mime} (inline page, {} characters)", url.len());
+    }
+    url.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string()
+}
+
+/// The contents of a data: address (percent-encoded or base64).
+pub fn decode_data_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if meta.ends_with(";base64") {
+        let clean: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64_decode(&percent_decode(&clean))?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Some(percent_decode(data))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        })
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|c| *c != b'=').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (k, c) in chunk.iter().enumerate() {
+            n |= val(*c)? << (18 - 6 * k);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 fn human_size(b: u64) -> String {
@@ -2697,6 +3054,14 @@ try{{var r=(0,eval)({code});return '0'+F(r);}}catch(e){{return '1'+(e&&e.name?e.
     )
 }
 
+/// The element that was right-clicked (for Inspect): its id, or "".
+pub fn inspect_at_js() -> String {
+    format!(
+        "(function(){{{PRELUDE}var p=window.__lumoxCtx;if(!p)return '';var e=document.elementFromPoint(p[0],p[1]);\
+if(!e||e.id==='__lumox_dt_hl')return '';return String(idOf(e));}})()"
+    )
+}
+
 /// Status, sizes and timings from the page's Resource Timing records.
 pub const TIMING_JS: &str = "(function(){try{var out={r:[],n:null};\
 performance.getEntriesByType('resource').forEach(function(e){out.r.push([e.name,e.initiatorType||'',e.startTime||0,e.duration||0,e.transferSize||e.encodedBodySize||e.decodedBodySize||0,e.responseStatus||0]);});\
@@ -2713,6 +3078,7 @@ try{o.session=sessionStorage.length;}catch(x){}return JSON.stringify(o);})()";
 /// the Console can link them into Sources.
 pub const ERROR_REPORTER: &str = "(function(){if(window.__lumoxErrors)return;window.__lumoxErrors=true;\
 addEventListener('error',function(e){if(!e||!e.message)return;try{console.debug('__lumox_dt__:err:'+JSON.stringify([e.message,e.filename||'',e.lineno||0]));}catch(x){}},true);\
+addEventListener('contextmenu',function(e){window.__lumoxCtx=[e.clientX,e.clientY];},true);\
 addEventListener('unhandledrejection',function(e){var r=e&&e.reason;try{console.debug('__lumox_dt__:err:'+JSON.stringify(['Uncaught (in promise) '+(r&&r.name?r.name+': '+r.message:String(r)),'',0]));}catch(x){}});\
 window.__lumoxDTHl=function(id){var W=window.__lumoxDT;if(!W)return;var e=W.els[id];var h=document.getElementById('__lumox_dt_hl');\
 if(!h){h=document.createElement('div');h.id='__lumox_dt_hl';h.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;background:#8b5cf62e;outline:1.5px solid #8b5cf6;box-shadow:0 0 18px #8b5cf688;border-radius:2px;transition:all .12s ease';var l=document.createElement('div');l.style.cssText='position:absolute;left:0;top:100%;margin-top:6px;padding:4px 9px;border-radius:7px;background:#18131fee;border:1px solid #8b5cf6;box-shadow:0 0 12px #8b5cf688;font:11.5px JetBrains Mono,Consolas,monospace;color:#c4b5fd;white-space:nowrap';h.appendChild(l);(document.body||document.documentElement).appendChild(h);}\

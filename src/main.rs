@@ -326,6 +326,7 @@ enum DevResult {
     Applied(String),
     Run(String),
     Timing(u64, String),
+    Picked(String),
     Storage(String),
 }
 
@@ -1689,6 +1690,10 @@ impl Lumox {
                                 .map_err(|_| "Bad file address".to_string())?;
                             return std::fs::read_to_string(path).map_err(|e| e.to_string());
                         }
+                        if parsed.scheme() == "data" {
+                            return devtools::decode_data_url(&url)
+                                .ok_or_else(|| "This inline page couldn't be read".to_string());
+                        }
                         if !matches!(parsed.scheme(), "http" | "https") {
                             return Err("Only web and file addresses can be shown".into());
                         }
@@ -1764,6 +1769,13 @@ impl Lumox {
                     }
                 }
             }
+            A::InspectContext => {
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    let now = chrome.time();
+                    chrome.devtools.open_for_inspect(now);
+                }
+                self.dev_eval(devtools::inspect_at_js(), DevResult::Picked);
+            }
             A::Close => {}
         }
         self.window.request_redraw();
@@ -1812,6 +1824,11 @@ impl Lumox {
                 }
                 DevResult::Run(_) => {}
                 DevResult::Timing(key, s) => self.dev_merge_timing(key, &s),
+                DevResult::Picked(s) => {
+                    if let Ok(id) = s.trim().parse::<u32>() {
+                        chrome.devtools.on_picked(id);
+                    }
+                }
                 DevResult::Storage(s) => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
                         let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
