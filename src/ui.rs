@@ -281,6 +281,9 @@ pub struct Chrome {
     eyedropper: Option<crate::eyedropper::Eyedropper>,
     /// The space on screen (set by the app each frame).
     active_space: usize,
+    /// A page went fullscreen (video, game): only the page is drawn, over the
+    /// whole screen, with no tabs, toolbar or sidebar.
+    page_fullscreen: bool,
 }
 
 /// The second pane of split view, for drawing.
@@ -372,6 +375,7 @@ impl Chrome {
             palette: None,
             eyedropper: None,
             active_space: 0,
+            page_fullscreen: false,
         }
     }
 
@@ -386,7 +390,19 @@ impl Chrome {
         ctx.data_mut(|d| d.insert_temp(Id::new("lumox_reload_kick"), now));
     }
 
+    /// A page entered or left fullscreen.
+    pub fn set_page_fullscreen(&mut self, on: bool) {
+        self.page_fullscreen = on;
+        if on {
+            self.surrender_focus();
+            self.close_floating();
+        }
+    }
+
     pub fn has_keyboard_focus(&self) -> bool {
+        if self.page_fullscreen {
+            return false;
+        }
         self.egui.egui_ctx.memory(|m| m.focused().is_some())
             || self.passwords.is_open()
             || self.history_window.is_open()
@@ -415,6 +431,9 @@ impl Chrome {
 
     /// Is this point (logical px) on Lumox's UI rather than on the web page?
     pub fn is_chrome_at(&self, x: f32, y: f32) -> bool {
+        if self.page_fullscreen {
+            return false;
+        }
         let p = pos2(x, y);
         self.passwords.is_open()
             || self.print.is_some()
@@ -727,6 +746,51 @@ impl Chrome {
         }
     }
 
+    /// Page fullscreen: the active page over the whole window, nothing else.
+    fn update_fullscreen(&mut self, window: &Window, active_webview: Option<&WebView>) {
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let full = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(size.width as f32 / scale, size.height as f32 / scale),
+        );
+        let rendering_context = self.rendering_context.clone();
+        self.egui.run(window, |ctx| {
+            let ppp = ctx.pixels_per_point();
+            ctx.layer_painter(LayerId::background()).rect_filled(
+                full,
+                CornerRadius::ZERO,
+                Color32::BLACK,
+            );
+            if let Some(webview) = active_webview {
+                let (w, h) = (full.width() * ppp, full.height() * ppp);
+                let current = webview.size();
+                if (w - current.width).abs() > 0.5 || (h - current.height).abs() > 0.5 {
+                    webview.resize(winit::dpi::PhysicalSize::new(
+                        w.max(1.0) as u32,
+                        h.max(1.0) as u32,
+                    ));
+                }
+                webview.paint();
+            }
+            if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
+                ctx.layer_painter(LayerId::background()).add(PaintCallback {
+                    rect: full,
+                    callback: Arc::new(CallbackFn::new(move |info, painter| {
+                        let clip = info.viewport_in_pixels();
+                        let rect_in_parent = ERect::new(
+                            Point2D::new(clip.left_px, clip.from_bottom_px),
+                            Size2D::new(clip.width_px, clip.height_px),
+                        );
+                        render_to_parent(painter.gl(), rect_in_parent)
+                    })),
+                });
+            }
+        });
+        self.content_rect = full;
+        self.split_rects = None;
+    }
+
     /// Lay out the chrome, size and paint the active web view, and collect commands.
     pub fn update(
         &mut self,
@@ -751,6 +815,11 @@ impl Chrome {
         self.rendering_context
             .make_current()
             .expect("Could not make RenderingContext current");
+
+        if self.page_fullscreen {
+            self.update_fullscreen(window, active_webview);
+            return Vec::new();
+        }
 
         let mut commands = Vec::new();
         let Self {

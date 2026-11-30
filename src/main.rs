@@ -429,6 +429,9 @@ struct Lumox {
     /// down the page keeps the mouse (drags, sliders, drag-to-fit captchas),
     /// even over the chrome or outside the page.
     page_buttons: Cell<u8>,
+    /// A page is fullscreen (Fullscreen API), and whether the window was
+    /// already fullscreen (F11) before it, so leaving puts it back as it was.
+    page_fullscreen: Cell<Option<bool>>,
     /// Last mouse position in logical pixels from the window's top-left.
     mouse_logical: Cell<Option<(f32, f32)>>,
     modifiers: Cell<ModifiersState>,
@@ -494,6 +497,9 @@ impl Lumox {
         }
         let index = index.min(len - 1);
         let previous = self.active.get();
+        if index != previous {
+            self.exit_page_fullscreen();
+        }
         // Switching to the tab that's in split view's right pane ends split view.
         if self.split_key() == Some(self.tabs.borrow()[index].key) {
             self.close_split();
@@ -2216,6 +2222,15 @@ impl Lumox {
 
         // Function and navigation keys.
         if let Key::Named(named) = &event.logical_key {
+            // Esc (or F11) leaves a page's fullscreen, before the page sees it.
+            if self.page_fullscreen.get().is_some()
+                && matches!(named, NamedKey::Escape | NamedKey::F11)
+            {
+                if !repeat {
+                    self.exit_page_fullscreen();
+                }
+                return true;
+            }
             match named {
                 NamedKey::F5 | NamedKey::BrowserRefresh if !repeat => self.run(Command::Reload),
                 NamedKey::F6 if !repeat => self.chrome.borrow_mut().focus_location(),
@@ -2333,6 +2348,45 @@ impl Lumox {
             }
         };
         webview.set_page_zoom(zoom);
+    }
+
+    /// Ask the page to leave fullscreen and put the browser back right away
+    /// (Servo confirms with `notify_fullscreen_state_changed`).
+    fn exit_page_fullscreen(&self) {
+        if self.page_fullscreen.get().is_none() {
+            return;
+        }
+        for tab in self.tabs.borrow().iter() {
+            if let Some(webview) = &tab.webview {
+                webview.exit_fullscreen();
+            }
+        }
+        self.set_page_fullscreen(false);
+    }
+
+    fn set_page_fullscreen(&self, on: bool) {
+        match (on, self.page_fullscreen.get()) {
+            (true, None) => {
+                let was = self.window.fullscreen().is_some();
+                self.page_fullscreen.set(Some(was));
+                if !was {
+                    let monitor = self.window.current_monitor();
+                    self.window
+                        .set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
+                }
+            }
+            (false, Some(was)) => {
+                self.page_fullscreen.set(None);
+                if !was {
+                    self.window.set_fullscreen(None);
+                }
+            }
+            _ => return,
+        }
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.set_page_fullscreen(on);
+        }
+        self.window.request_redraw();
     }
 
     fn toggle_fullscreen(&self) {
@@ -2659,6 +2713,14 @@ fn tab_title(webview: &WebView) -> String {
 
 /// Servo calls these when pages change. We mostly redraw; `redraw` reads fresh state.
 impl WebViewDelegate for Lumox {
+    /// A page entered or left fullscreen (a video's fullscreen button, a game):
+    /// make the window fullscreen and show only the page, like other browsers.
+    fn notify_fullscreen_state_changed(&self, webview: WebView, is_fullscreen: bool) {
+        if is_fullscreen && self.active_webview().as_ref() != Some(&webview) {
+            return; // a background tab or split view's other pane: stay as we are
+        }
+        self.set_page_fullscreen(is_fullscreen);
+    }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.window.request_redraw();
     }
@@ -3196,6 +3258,7 @@ impl ApplicationHandler<WakerEvent> for App {
             me: RefCell::new(Weak::new()),
             mouse_in_page: Cell::new(Point2D::zero()),
             page_buttons: Cell::new(0),
+            page_fullscreen: Cell::new(None),
             mouse_logical: Cell::new(None),
             modifiers: Cell::new(ModifiersState::empty()),
             inner_size: Cell::new(inner_size),

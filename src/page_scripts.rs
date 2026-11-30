@@ -305,7 +305,8 @@ const NEON_CONTROLS: &str = r#"(function () {
     }
     function layout() {
       var view = window.innerHeight, full = root.scrollHeight;
-      if (full <= view + 1) { track.style.display = 'none'; return; }
+      // Nothing over a fullscreen video or game.
+      if (document.fullscreenElement || full <= view + 1) { track.style.display = 'none'; return; }
       track.style.display = 'block';
       var h = track.clientHeight;
       var th = Math.max(36, view / full * h);
@@ -319,6 +320,7 @@ const NEON_CONTROLS: &str = r#"(function () {
       idle = setTimeout(function () { if (!dragging) lit(false); }, 900);
     }, { passive: true });
     window.addEventListener('resize', layout);
+    document.addEventListener('fullscreenchange', layout);
     track.addEventListener('mouseenter', function () { lit(true); });
     track.addEventListener('mouseleave', function () { if (!dragging) lit(false); });
     track.addEventListener('mousedown', function (e) {
