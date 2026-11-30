@@ -24,8 +24,12 @@ use crate::ui::{
 
 /// Space the rail takes when pinned: 14 margin + 70 rail + 14 gap.
 pub const RAIL_WIDTH: f32 = 98.0;
-/// The invisible strip on the left edge that reveals the rail.
-const EDGE_WIDTH: f32 = 14.0;
+/// The invisible strip on the left edge that reveals the rail. It never takes
+/// clicks from the page, and the rail only comes out after the pointer rests
+/// there for `EDGE_DWELL` seconds (so passing over it, or using the page's
+/// own left edge, doesn't pop it open).
+const EDGE_WIDTH: f32 = 6.0;
+const EDGE_DWELL: f64 = 0.3;
 const RAIL_W: f32 = 70.0;
 const PANEL_W: f32 = 380.0;
 const ICON: f32 = 46.0;
@@ -168,6 +172,8 @@ pub struct Sidebar {
     opened_at: f64,
     /// Screen areas the sidebar covered last frame (logical px), for input routing.
     covered: Vec<Rect>,
+    /// When the pointer arrived at the left edge (None: not there).
+    edge_since: Option<f64>,
     // Cleaner choices.
     clean: [bool; 5],
     cleaned_at: Option<f64>,
@@ -179,6 +185,7 @@ impl Default for Sidebar {
             open: None,
             opened_at: 0.0,
             covered: Vec::new(),
+            edge_since: None,
             clean: [true, false, false, false, false],
             cleaned_at: None,
         }
@@ -229,7 +236,19 @@ impl Sidebar {
 
         // ── Open / auto-hide ────────────────────────────────────────────────
         let edge = Rect::from_min_size(area.min, vec2(EDGE_WIDTH, area.height()));
-        let hovering = pointer.is_some_and(|p| edge.contains(p) || self.covers(p));
+        let at_edge = pointer.is_some_and(|p| edge.contains(p));
+        if at_edge {
+            let since = *self.edge_since.get_or_insert(now);
+            if now - since < EDGE_DWELL {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    EDGE_DWELL - (now - since),
+                ));
+            }
+        } else {
+            self.edge_since = None;
+        }
+        let dwelled = self.edge_since.is_some_and(|t| now - t >= EDGE_DWELL);
+        let hovering = dwelled || pointer.is_some_and(|p| self.covers(p));
         let open = settings.sidebar_pinned || self.open.is_some() || hovering;
         // translateX(-110 → 0) over .7 s with cubic-bezier(.34,1.35,.5,1).
         let linear =
@@ -239,9 +258,6 @@ impl Sidebar {
             ctx.animate_bool_with_time(Id::new("lumox_rail_fade"), open, 0.4 * motion.max(0.01));
 
         self.covered.clear();
-        if !settings.sidebar_pinned {
-            self.covered.push(edge);
-        }
 
         // ── The breathing edge line (always visible; dim while open) ────────
         {
@@ -316,7 +332,10 @@ impl Sidebar {
             ),
             vec2(RAIL_W, area.height() - 32.0),
         );
-        self.covered.push(rail.expand(4.0));
+        // Only a rail that's (mostly) out takes the pointer from the page.
+        if fade > 0.5 {
+            self.covered.push(rail.expand(4.0));
+        }
         let current_open = self.open;
 
         egui::Area::new(Id::new("lumox_rail"))
