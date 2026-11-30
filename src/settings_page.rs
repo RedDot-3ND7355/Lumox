@@ -1208,7 +1208,7 @@ impl SettingsPage {
                     toggle_row(
                         ui,
                         "Error logging",
-                        "Saves lumox.log and servo.log for bug reports (the sites you visit are in them; private windows never log). Applies after restarting Lumox",
+                        "Saves lumox.log, servo.log and gst.log (media) for bug reports (the sites you visit are in them; private windows never log). Applies after restarting Lumox",
                         "lumox_set_error_log",
                         &mut s.error_log,
                         false,
@@ -1216,7 +1216,7 @@ impl SettingsPage {
                     row(
                         ui,
                         "Log folder",
-                        "Send lumox.log and servo.log (or the .old.log ones from the run before)",
+                        "Send lumox.log, servo.log and gst.log (or the .old.log ones from the run before)",
                         true,
                         |ui| {
                             if pill(ui, "Open folder", true) {

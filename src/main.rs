@@ -246,6 +246,19 @@ fn start_log(mode: storage::Mode) {
         .try_init();
     info!("Lumox {} log started", env!("CARGO_PKG_VERSION"));
 
+    // GStreamer (video, audio, Web Audio): its warnings and errors go to
+    // gst.log, plus the audio sink, player and clock details.
+    if std::env::var_os("GST_DEBUG").is_none() {
+        let gst_log = dir.join("gst.log");
+        let _ = std::fs::rename(&gst_log, dir.join("gst.old.log"));
+        std::env::set_var(
+            "GST_DEBUG",
+            "2,wasapi*:4,audiobasesink:4,basesink:3,playbin*:3,servo*:4",
+        );
+        std::env::set_var("GST_DEBUG_FILE", &gst_log);
+        std::env::set_var("GST_DEBUG_NO_COLOR", "1");
+    }
+
     // Servo logs with the `log` crate to standard error (`setup_logging`).
     #[cfg(windows)]
     {
@@ -412,6 +425,10 @@ struct Lumox {
     me: RefCell<Weak<Lumox>>,
     /// Last mouse position, relative to the top-left of the web page, in device pixels.
     mouse_in_page: Cell<Point2D<f32, DevicePixel>>,
+    /// Mouse buttons pressed on the page and not yet released: while any is
+    /// down the page keeps the mouse (drags, sliders, drag-to-fit captchas),
+    /// even over the chrome or outside the page.
+    page_buttons: Cell<u8>,
     /// Last mouse position in logical pixels from the window's top-left.
     mouse_logical: Cell<Option<(f32, f32)>>,
     modifiers: Cell<ModifiersState>,
@@ -2346,9 +2363,19 @@ impl Lumox {
             position.x as f32 - ox * scale,
             position.y as f32 - oy * scale,
         );
-        let previous = self.mouse_in_page.replace(point);
-
         let page: Rect<f32, DevicePixel> = webview.size().into();
+        if self.page_buttons.get() > 0 {
+            // Dragging: keep the page informed, pinned to its edges.
+            let size = webview.size();
+            let pinned = Point2D::new(
+                point.x.clamp(0.0, (size.width - 1.0).max(0.0)),
+                point.y.clamp(0.0, (size.height - 1.0).max(0.0)),
+            );
+            self.mouse_in_page.set(pinned);
+            webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pinned.into())));
+            return;
+        }
+        let previous = self.mouse_in_page.replace(point);
         if !page.contains(point) || self.mouse_over_chrome() {
             if page.contains(previous) {
                 webview.notify_input_event(InputEvent::MouseLeftViewport(
@@ -2363,9 +2390,14 @@ impl Lumox {
     fn handle_mouse_button(&self, webview: &WebView, button: MouseButton, state: ElementState) {
         let point = self.mouse_in_page.get();
         let page: Rect<f32, DevicePixel> = webview.size().into();
-        if !page.contains(point) {
+        let captured = self.page_buttons.get() > 0;
+        if !page.contains(point) && !(captured && state == ElementState::Released) {
             return;
         }
+        self.page_buttons.set(match state {
+            ElementState::Pressed => self.page_buttons.get().saturating_add(1),
+            ElementState::Released => self.page_buttons.get().saturating_sub(1),
+        });
         let button = match button {
             MouseButton::Left => ServoMouseButton::Primary,
             MouseButton::Right => ServoMouseButton::Secondary,
@@ -2413,6 +2445,7 @@ impl Lumox {
                 // release here: don't leave Ctrl/Shift/Alt "stuck".
                 if !*focused {
                     self.modifiers.set(ModifiersState::empty());
+                    self.page_buttons.set(0);
                 }
                 self.window.request_redraw();
             }
@@ -2429,6 +2462,12 @@ impl Lumox {
 
         // Decide whether egui (the chrome) or the web page gets this event.
         let to_page = match &event {
+            // A drag that started on the page ends on the page, wherever the
+            // mouse is let go.
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } if self.page_buttons.get() > 0 => true,
             WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } => {
                 let over_page = !self.mouse_over_chrome();
                 if over_page {
@@ -2530,6 +2569,7 @@ impl Lumox {
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_mouse_move(&webview, position, origin)
             }
+            WindowEvent::CursorLeft { .. } if self.page_buttons.get() > 0 => {}
             WindowEvent::CursorLeft { .. } => {
                 let page: Rect<f32, DevicePixel> = webview.size().into();
                 if page.contains(self.mouse_in_page.get()) {
@@ -3155,6 +3195,7 @@ impl ApplicationHandler<WakerEvent> for App {
             vault: RefCell::new(Vault::load()),
             me: RefCell::new(Weak::new()),
             mouse_in_page: Cell::new(Point2D::zero()),
+            page_buttons: Cell::new(0),
             mouse_logical: Cell::new(None),
             modifiers: Cell::new(ModifiersState::empty()),
             inner_size: Cell::new(inner_size),
