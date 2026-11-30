@@ -149,6 +149,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     storage::init(mode, profile);
     newtab::set_mode(mode);
+    newtab::set_shortcuts(&Settings::load().shortcuts);
     start_log(mode);
     let explicit_address = address.is_some();
     let start_url = address
@@ -508,6 +509,13 @@ struct Lumox {
     dev_logs: RefCell<HashMap<u64, TabDev>>,
     dev_results: Rc<RefCell<Vec<DevResult>>>,
     dev_sources: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
+    /// New-tab shortcuts: icon lookups finished on worker threads, the pages
+    /// waiting for them (by host), icons found this session (by host), and
+    /// tab actions to run on the next frame.
+    shortcut_icons: Arc<Mutex<Vec<(String, Result<Option<String>, String>)>>>,
+    shortcut_pages: RefCell<Vec<(WebView, String)>>,
+    shortcut_icon_cache: RefCell<HashMap<String, String>>,
+    shortcut_cmds: RefCell<Vec<Command>>,
     /// Real positions for navigator.geolocation (Windows Location).
     geo: Rc<geolocation::LumoxGeolocation>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
@@ -2212,6 +2220,187 @@ impl Lumox {
         Some((url.to_string(), tab_title(&webview)))
     }
 
+    /// A message from the new-tab page's shortcut tiles.
+    fn shortcut_request(&self, webview: &WebView, path: &str, pairs: &HashMap<String, String>) {
+        let get = |k: &str| pairs.get(k).map(String::as_str).unwrap_or("");
+        let web_url = |s: &str| {
+            Url::parse(s)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+        };
+        match path {
+            "/sc-save" => {
+                #[derive(serde::Deserialize)]
+                struct Incoming {
+                    name: String,
+                    url: String,
+                    color: String,
+                }
+                let Ok(items) = serde_json::from_str::<Vec<Incoming>>(get("data")) else {
+                    return;
+                };
+                let cache = self.shortcut_icon_cache.borrow();
+                let mut s = self.settings.borrow_mut();
+                let old = std::mem::take(&mut s.shortcuts);
+                s.shortcuts = items
+                    .into_iter()
+                    .filter_map(|i| {
+                        let url = web_url(&i.url)?.to_string();
+                        let host = shortcut_host(&url);
+                        let icon = cache
+                            .get(&host)
+                            .cloned()
+                            .or_else(|| {
+                                old.iter()
+                                    .find(|o| shortcut_host(&o.url) == host)
+                                    .map(|o| o.icon.clone())
+                            })
+                            .unwrap_or_default();
+                        let color = if i.color.len() == 7
+                            && i.color.starts_with('#')
+                            && i.color[1..].chars().all(|c| c.is_ascii_hexdigit())
+                        {
+                            i.color
+                        } else {
+                            "#a78bfa".into()
+                        };
+                        Some(settings::Shortcut {
+                            name: i.name.chars().take(60).collect(),
+                            url,
+                            color,
+                            icon,
+                        })
+                    })
+                    .take(settings::Shortcut::MAX)
+                    .collect();
+                newtab::set_shortcuts(&s.shortcuts);
+            }
+            "/sc-open" => {
+                let Some(url) = web_url(get("url")) else {
+                    return;
+                };
+                let command = match get("how") {
+                    "split" => Command::SplitWithUrl(url.to_string()),
+                    "private" => {
+                        storage::launch(&["--private", url.as_str()]);
+                        return;
+                    }
+                    _ => Command::OpenUrl(url.to_string()),
+                };
+                self.shortcut_cmds.borrow_mut().push(command);
+                self.window.request_redraw();
+            }
+            "/sc-copy" => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(get("text").to_string());
+                }
+            }
+            "/sc-icon" => {
+                let Some(url) = web_url(get("url")) else {
+                    return;
+                };
+                let host = shortcut_host(url.as_str());
+                self.shortcut_pages
+                    .borrow_mut()
+                    .push((webview.clone(), host.clone()));
+                if let Some(icon) = self.shortcut_icon_cache.borrow().get(&host).cloned() {
+                    if let Ok(mut q) = self.shortcut_icons.lock() {
+                        let found = (icon != "none").then_some(icon);
+                        q.push((url.to_string(), Ok(found)));
+                    }
+                    self.window.request_redraw();
+                    return;
+                }
+                let out = self.shortcut_icons.clone();
+                let waker = self.window_waker();
+                let page = url.to_string();
+                std::thread::spawn(move || {
+                    let result = newtab::fetch_icon(&page);
+                    if let Ok(mut q) = out.lock() {
+                        q.push((page, result));
+                    }
+                    waker();
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Run shortcut actions and hand finished icon lookups to the pages.
+    fn shortcut_sync(&self) {
+        let commands: Vec<Command> = self.shortcut_cmds.borrow_mut().drain(..).collect();
+        for command in commands {
+            self.run(command);
+        }
+        let found: Vec<(String, Result<Option<String>, String>)> = self
+            .shortcut_icons
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if found.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (url, result) in found {
+            let host = shortcut_host(&url);
+            // "" = couldn't reach the site (try again later), "none" = no icon.
+            let icon = match result {
+                Ok(Some(data)) => data,
+                Ok(None) => "none".to_string(),
+                Err(e) => {
+                    info!("Shortcut icon for {host}: {e}");
+                    String::new()
+                }
+            };
+            if !icon.is_empty() {
+                self.shortcut_icon_cache
+                    .borrow_mut()
+                    .insert(host.clone(), icon.clone());
+                let mut s = self.settings.borrow_mut();
+                for sc in s
+                    .shortcuts
+                    .iter_mut()
+                    .filter(|sc| shortcut_host(&sc.url) == host)
+                {
+                    if sc.icon != icon {
+                        sc.icon = icon.clone();
+                        changed = true;
+                    }
+                }
+            }
+            let pages: Vec<WebView> = {
+                let mut waiting = self.shortcut_pages.borrow_mut();
+                let (hit, keep): (Vec<_>, Vec<_>) =
+                    waiting.drain(..).partition(|(_, h)| *h == host);
+                *waiting = keep;
+                hit.into_iter().map(|(w, _)| w).collect()
+            };
+            let js = format!(
+                "window.__lumoxShortcutIcon&&window.__lumoxShortcutIcon({},{})",
+                serde_json::to_string(&url).unwrap_or_default(),
+                serde_json::to_string(&icon).unwrap_or_default()
+            );
+            for page in pages {
+                page.evaluate_javascript(
+                    js.clone(),
+                    |_: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {},
+                );
+            }
+        }
+        if changed {
+            newtab::set_shortcuts(&self.settings.borrow().shortcuts);
+        }
+    }
+
+    /// Redraw the open site-info popover with fresh permissions.
+    fn refresh_site_popover(&self) {
+        if let Some(summary) = self.site_summary(false) {
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.update_site_info(summary);
+            }
+        }
+    }
+
     /// What the active site has stored, for the site-info popover.
     fn site_summary(&self, cleared: bool) -> Option<SiteSummary> {
         let url = self.active_webview()?.url()?;
@@ -2237,6 +2426,14 @@ impl Lumox {
             local_storage: types.contains(StorageType::Local),
             session_storage: types.contains(StorageType::Session),
             cleared,
+            permissions: self
+                .settings
+                .borrow()
+                .site_permissions
+                .iter()
+                .filter(|(s, _, _)| *s == host)
+                .map(|(_, f, a)| (f.clone(), *a))
+                .collect(),
             host,
         })
     }
@@ -2273,6 +2470,7 @@ impl Lumox {
         }
         self.tick_autoscroll();
         self.dev_sync();
+        self.shortcut_sync();
         self.geo.poll();
 
         let split_key_now = self.split_key();
@@ -2959,11 +3157,21 @@ impl Lumox {
                     }
                 });
             }
-            Command::RememberPermission(site, feature, allow) => {
-                let mut s = self.settings.borrow_mut();
-                s.site_permissions
+            Command::ForgetPermission(site, feature) => {
+                self.settings
+                    .borrow_mut()
+                    .site_permissions
                     .retain(|(a, b, _)| !(*a == site && *b == feature));
-                s.site_permissions.push((site, feature, allow));
+                self.refresh_site_popover();
+            }
+            Command::RememberPermission(site, feature, allow) => {
+                {
+                    let mut s = self.settings.borrow_mut();
+                    s.site_permissions
+                        .retain(|(a, b, _)| !(*a == site && *b == feature));
+                    s.site_permissions.push((site, feature, allow));
+                }
+                self.refresh_site_popover();
             }
             Command::Download(url) => {
                 self.begin_download(&url);
@@ -4005,6 +4213,18 @@ impl WebViewDelegate for Lumox {
                 return;
             }
             let from_new_tab = webview.url().is_some_and(|u| newtab::is_new_tab(&u));
+            // The new-tab shortcut tiles (only the new-tab page may change them).
+            if request.url.as_url().path().starts_with("/sc-") {
+                let path = request.url.as_url().path().to_string();
+                let pairs: HashMap<String, String> =
+                    request.url.as_url().query_pairs().into_owned().collect();
+                let response = WebResourceResponse::new(request.url.as_url().clone());
+                load.intercept(response).cancel();
+                if from_new_tab {
+                    self.shortcut_request(&webview, &path, &pairs);
+                }
+                return;
+            }
             let pairs: std::collections::HashMap<String, String> =
                 request.url.as_url().query_pairs().into_owned().collect();
             let response = WebResourceResponse::new(request.url.as_url().clone());
@@ -4258,6 +4478,10 @@ impl ApplicationHandler<WakerEvent> for App {
             dev_logs: RefCell::new(HashMap::new()),
             dev_results: Rc::new(RefCell::new(Vec::new())),
             dev_sources: Arc::new(Mutex::new(Vec::new())),
+            shortcut_icons: Arc::new(Mutex::new(Vec::new())),
+            shortcut_pages: RefCell::new(Vec::new()),
+            shortcut_icon_cache: RefCell::new(HashMap::new()),
+            shortcut_cmds: RefCell::new(Vec::new()),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {
@@ -4517,4 +4741,15 @@ impl EventLoopWaker for Waker {
             warn!(?error, "Failed to wake event loop");
         }
     }
+}
+
+/// A shortcut's site, for matching icons: lower-case host without "www.".
+fn shortcut_host(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+        })
+        .unwrap_or_default()
 }

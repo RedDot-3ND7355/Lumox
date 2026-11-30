@@ -123,6 +123,8 @@ pub struct Settings {
     /// Built-in: element zapper; hidden elements per site (host, selector).
     pub zapper: bool,
     pub zapped: Vec<(String, String)>,
+    /// The new-tab page's shortcut tiles (at most 12).
+    pub shortcuts: Vec<Shortcut>,
     /// Built-in: user scripts (Greasemonkey / Tampermonkey style).
     pub user_scripts_on: bool,
     pub user_scripts: Vec<UserScriptEntry>,
@@ -145,6 +147,42 @@ pub struct UserScriptEntry {
     pub enabled: bool,
     /// Run when the document is ready instead of at start.
     pub run_at_end: bool,
+}
+
+/// A new-tab shortcut tile.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Shortcut {
+    pub name: String,
+    pub url: String,
+    /// The glow colour, `#rrggbb`.
+    pub color: String,
+    /// The site's icon as a `data:` URL; empty while unknown, "none" if the
+    /// site has none (the tile then shows its letter).
+    pub icon: String,
+}
+
+impl Shortcut {
+    pub const MAX: usize = 12;
+
+    pub fn defaults() -> Vec<Shortcut> {
+        [
+            ("GitHub", "https://github.com", "#a78bfa"),
+            ("docs.rs", "https://docs.rs", "#f59e0b"),
+            ("crates.io", "https://crates.io", "#34d399"),
+            ("Servo", "https://servo.org", "#22d3ee"),
+            ("Rust Blog", "https://blog.rust-lang.org", "#fb7185"),
+            ("Wikipedia", "https://www.wikipedia.org", "#e4e4e7"),
+        ]
+        .into_iter()
+        .map(|(name, url, color)| Shortcut {
+            name: name.into(),
+            url: url.into(),
+            color: color.into(),
+            icon: String::new(),
+        })
+        .collect()
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -225,6 +263,7 @@ impl Default for Settings {
             clean_links: true,
             zapper: true,
             zapped: Vec::new(),
+            shortcuts: Shortcut::defaults(),
             user_scripts_on: true,
             user_scripts: Vec::new(),
             color_picker: true,

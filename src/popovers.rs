@@ -21,6 +21,17 @@ pub struct SiteSummary {
     pub local_storage: bool,
     pub session_storage: bool,
     pub cleared: bool,
+    /// Remembered permission answers for this host: (feature, allowed).
+    pub permissions: Vec<(String, bool)>,
+}
+
+/// Extra height the site popover needs for its permission rows.
+fn permissions_height(site: &SiteSummary) -> f32 {
+    if site.permissions.is_empty() {
+        0.0
+    } else {
+        28.0 + site.permissions.len() as f32 * 30.0
+    }
 }
 
 pub enum Popover {
@@ -72,7 +83,7 @@ impl Popovers {
     /// Area the open popover covers (for mouse routing).
     pub fn rect(&self) -> Option<Rect> {
         let height = match self.current.as_ref()? {
-            Popover::SiteInfo(_) => 290.0,
+            Popover::SiteInfo(s) => 290.0 + permissions_height(s),
             Popover::Bookmark { .. } => 250.0,
             Popover::Downloads => 300.0,
             Popover::SavePassword { .. } => 214.0,
@@ -200,13 +211,110 @@ impl Popovers {
                                 commands.push(Command::ClearSite(name.clone()));
                             }
                         }
-                        painter.text(
-                            pos2(inner.left(), button.bottom() + 12.0),
-                            Align2::LEFT_TOP,
-                            "Permissions arrive when Servo exposes them",
-                            FontId::proportional(11.5),
-                            MUTED,
-                        );
+                        let mut y = button.bottom() + 16.0;
+                        if site.permissions.is_empty() {
+                            painter.text(
+                                pos2(inner.left(), y - 4.0),
+                                Align2::LEFT_TOP,
+                                "No permissions asked for yet",
+                                FontId::proportional(11.5),
+                                MUTED,
+                            );
+                        } else {
+                            painter.text(
+                                pos2(inner.left(), y),
+                                Align2::LEFT_TOP,
+                                "PERMISSIONS",
+                                FontId::monospace(11.0),
+                                LABEL,
+                            );
+                            y += 24.0;
+                            for (feature, allowed) in &site.permissions {
+                                let row = Rect::from_min_size(
+                                    pos2(inner.left(), y),
+                                    vec2(inner.width(), 26.0),
+                                );
+                                let mut name = feature.clone();
+                                if let Some(first) = name.get_mut(0..1) {
+                                    first.make_ascii_uppercase();
+                                }
+                                painter.text(
+                                    pos2(row.left(), row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(13.5),
+                                    PAGE_TEXT,
+                                );
+                                // Reset (forget the answer), then Allowed/Blocked, which flips it.
+                                let reset = Rect::from_center_size(
+                                    pos2(row.right() - 11.0, row.center().y),
+                                    vec2(22.0, 22.0),
+                                );
+                                let r = ui.interact(
+                                    reset,
+                                    ui.id().with(("perm_reset", feature)),
+                                    egui::Sense::click(),
+                                );
+                                let x_c = if r.hovered() { PAGE_TEXT } else { MUTED };
+                                if r.hovered() {
+                                    painter.rect_filled(
+                                        reset,
+                                        CornerRadius::same(6),
+                                        Color32::from_white_alpha(14),
+                                    );
+                                }
+                                let c = reset.center();
+                                for (a, b) in [
+                                    (vec2(-4.0, -4.0), vec2(4.0, 4.0)),
+                                    (vec2(4.0, -4.0), vec2(-4.0, 4.0)),
+                                ] {
+                                    painter
+                                        .line_segment([c + a, c + b], egui::Stroke::new(1.4, x_c));
+                                }
+                                if r.on_hover_text("Ask again next time").clicked() {
+                                    commands.push(Command::ForgetPermission(
+                                        site.host.clone(),
+                                        feature.clone(),
+                                    ));
+                                }
+                                let tone = if *allowed {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                };
+                                let pill = Rect::from_min_max(
+                                    pos2(reset.left() - 84.0, row.top() + 1.0),
+                                    pos2(reset.left() - 6.0, row.bottom() - 1.0),
+                                );
+                                let p = ui.interact(
+                                    pill,
+                                    ui.id().with(("perm_flip", feature)),
+                                    egui::Sense::click(),
+                                );
+                                painter.rect(
+                                    pill,
+                                    CornerRadius::same(13),
+                                    crate::ui::with_alpha(tone, if p.hovered() { 44 } else { 26 }),
+                                    egui::Stroke::new(1.0, crate::ui::with_alpha(tone, 110)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    pill.center(),
+                                    Align2::CENTER_CENTER,
+                                    if *allowed { "Allowed" } else { "Blocked" },
+                                    FontId::proportional(12.0),
+                                    tone,
+                                );
+                                if p.on_hover_text("Click to change").clicked() {
+                                    commands.push(Command::RememberPermission(
+                                        site.host.clone(),
+                                        feature.clone(),
+                                        !*allowed,
+                                    ));
+                                }
+                                y += 30.0;
+                            }
+                        }
                     }
                     Some(Popover::Bookmark { url, title }) => {
                         let star_c = pos2(inner.left() + 10.0, inner.top() + 12.0);

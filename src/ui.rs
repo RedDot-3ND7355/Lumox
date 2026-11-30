@@ -101,6 +101,8 @@ pub enum Command {
     CloseOverlays,
     /// Remember a permission answer: site, feature, allowed.
     RememberPermission(String, String, bool),
+    /// Forget a site's answer so it asks again.
+    ForgetPermission(String, String),
     /// Download this address.
     Download(String),
     /// Open this address in split view beside the current tab.
