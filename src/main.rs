@@ -104,6 +104,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .install_default()
         .expect("Failed to install crypto provider");
 
+    // GStreamer looks for its plugins next to lumox.exe only. Servo loads its
+    // own list from there, but extra decoders Lumox ships (AV1 via dav1d,
+    // hardware decoding via d3d11) must be found by GStreamer's own scan, and
+    // a GStreamer installed elsewhere on the PC must not be mixed in.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+    {
+        if std::env::var_os("GST_PLUGIN_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_PATH", &dir);
+        }
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &dir);
+        }
+    }
+
     // Servo logs every request the ad blocker cancels as an error; keep the
     // console for real problems.
     if std::env::var_os("RUST_LOG").is_none() {
