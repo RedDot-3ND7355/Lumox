@@ -47,7 +47,11 @@ pub fn needs_reload(old: &Settings, new: &Settings) -> bool {
 }
 
 pub fn scripts(s: &Settings) -> Vec<String> {
-    let mut out = Vec::new();
+    // Always: uncaught errors for DevTools, and the camera / microphone prompt.
+    let mut out = vec![
+        crate::devtools::ERROR_REPORTER.to_string(),
+        MEDIA_GATE.to_string(),
+    ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
     }
@@ -371,4 +375,34 @@ const NEON_CONTROLS: &str = r#"(function () {
   } else {
     apply();
   }
+})();"#;
+
+/// Camera and microphone: Servo starts capturing without asking, so Lumox
+/// wraps getUserMedia to ask first (once per site, remembered like other
+/// permissions). The answer comes back through `window.__lumoxPermAnswer`.
+const MEDIA_GATE: &str = r#"(function () {
+  if (window.__lumoxMediaGate || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  window.__lumoxMediaGate = true;
+  var md = navigator.mediaDevices, original = md.getUserMedia.bind(md), next = 0, waiting = {};
+  window.__lumoxPermAnswer = function (id, allowed) {
+    var w = waiting[id];
+    if (!w) return;
+    delete waiting[id];
+    w(allowed);
+  };
+  md.getUserMedia = function (c) {
+    c = c || {};
+    var wants = [];
+    if (c.video) wants.push('camera');
+    if (c.audio) wants.push('microphone');
+    if (!wants.length) return original(c);
+    var id = ++next;
+    return new Promise(function (resolve, reject) {
+      waiting[id] = function (allowed) {
+        if (allowed) original(c).then(resolve, reject);
+        else reject(new DOMException('Permission denied', 'NotAllowedError'));
+      };
+      console.debug('__lumox_dt__:perm:' + id + ':' + wants.join(','));
+    });
+  };
 })();"#;

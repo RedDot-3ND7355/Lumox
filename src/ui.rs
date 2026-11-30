@@ -166,6 +166,8 @@ pub enum Command {
     FocusPane(bool),
     /// Restart Lumox (a setting that applies from the next start), tabs and all.
     Restart,
+    /// Something the DevTools panel needs done in the page.
+    Dev(crate::devtools::DevAction),
     /// Reload every open page (a built-in extension was turned off).
     ReloadAllTabs,
 }
@@ -293,6 +295,8 @@ pub struct Chrome {
     /// The floating neon toast (restart / reload notices), and where it is.
     toast: Option<crate::toast::Toast>,
     toast_rect: Rect,
+    /// F12: Elements, Console, Sources, Network, Privacy & Security.
+    pub devtools: crate::devtools::DevTools,
 }
 
 /// The second pane of split view, for drawing.
@@ -388,6 +392,7 @@ impl Chrome {
             autoscroll: None,
             toast: None,
             toast_rect: Rect::NOTHING,
+            devtools: Default::default(),
         }
     }
 
@@ -900,6 +905,7 @@ impl Chrome {
             autoscroll,
             toast,
             toast_rect,
+            devtools,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -931,6 +937,7 @@ impl Chrome {
                 .show_inside(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        lumox_logo(ui);
                         set_space_names(settings.spaces.iter().map(|s| s.name.clone()).collect());
                         space_pill(ui, settings, *active_space, tabs, &mut commands);
                         if !settings.vertical_tabs {
@@ -1251,7 +1258,13 @@ impl Chrome {
             // ── Web content ──────────────────────────────────────────────────
             let mut content_rect = below_toolbar;
             content_rect.min.x += reserved;
+            // DevTools takes the bottom (or right) of the page area.
+            let (page_area, dev_area) = devtools.split(content_rect);
+            let content_rect = page_area;
             *content_rect_out = content_rect;
+            if let Some(panel) = dev_area {
+                devtools.show(ctx, panel, &mut commands);
+            }
 
             // ── Password manager (modal glass window) ────────────────────────
             // The password manager is a page over the web content, like the mockup.
@@ -1910,6 +1923,40 @@ fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
 
 /// A 36×36 toolbar button with a hand-drawn stroke icon (like the mockup's SVGs)
 /// and a soft violet glow on hover.
+/// The Lumox logo at the start of the tab strip, with a soft neon halo.
+fn lumox_logo(ui: &mut egui::Ui) {
+    let id = Id::new("lumox_logo_tex");
+    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = tex.unwrap_or_else(|| {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [64, 64],
+            include_bytes!("../assets/lumox-64.rgba"),
+        );
+        let t = ui
+            .ctx()
+            .load_texture("lumox_logo", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    for k in 0..4 {
+        painter.circle_filled(
+            c,
+            11.0 + 3.0 * k as f32,
+            Color32::from_rgba_unmultiplied(139, 92, 246, (26 - 6 * k) as u8),
+        );
+    }
+    painter.image(
+        tex.id(),
+        Rect::from_center_size(c, vec2(22.0, 22.0)),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    resp.on_hover_text("Lumox");
+}
+
 fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     let response = response.on_hover_text(label);

@@ -16,11 +16,13 @@ mod app_menu;
 mod bookmarks;
 mod bookmarks_page;
 mod crash_log;
+mod devtools;
 mod download_page;
 mod downloads;
 mod extensions_page;
 mod eyedropper;
 mod filter_lists;
+mod geolocation;
 mod history;
 mod history_window;
 mod keyutils;
@@ -307,6 +309,44 @@ fn start_log(mode: storage::Mode) {
     }
 }
 
+/// What DevTools keeps for one tab: its console messages and network log.
+#[derive(Default)]
+struct TabDev {
+    console: Vec<devtools::ConsoleEntry>,
+    network: Vec<devtools::NetEntry>,
+    started: Option<Instant>,
+    /// (DOMContentLoaded, load) in ms.
+    timing: Option<(f64, f64)>,
+}
+
+/// Answers from the page for DevTools (filled by evaluate_javascript callbacks).
+enum DevResult {
+    Tree(String),
+    Details(String),
+    Applied(String),
+    Run(String),
+    Timing(u64, String),
+    Storage(String),
+}
+
+/// Map Servo's request destination to the Network tab's types.
+fn net_kind(destination: &str, main_frame: bool) -> &'static str {
+    if main_frame {
+        return "doc";
+    }
+    match destination {
+        "Document" | "IFrame" | "Frame" => "doc",
+        "Style" | "Xslt" => "css",
+        "Script" | "Worker" | "SharedWorker" | "ServiceWorker" | "AudioWorklet"
+        | "PaintWorklet" | "Json" => "js",
+        "Image" => "img",
+        "Font" => "font",
+        "Audio" | "Video" | "Track" => "media",
+        "None" => "fetch",
+        _ => "other",
+    }
+}
+
 /// Middle-click autoscroll: the page scrolls toward the pointer, faster the
 /// further it is from where the wheel was clicked.
 #[derive(Clone, Copy)]
@@ -460,6 +500,13 @@ struct Lumox {
     startup_settings: Settings,
     /// Which restart-only settings the last toast was about ("" = none).
     restart_offered: RefCell<String>,
+    /// DevTools: per-tab console and network logs (by tab key), page answers,
+    /// and downloaded source files.
+    dev_logs: RefCell<HashMap<u64, TabDev>>,
+    dev_results: Rc<RefCell<Vec<DevResult>>>,
+    dev_sources: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
+    /// Real positions for navigator.geolocation (Windows Location).
+    geo: Rc<geolocation::LumoxGeolocation>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
     /// Where the last smoothed wheel turn happened (device px in the page).
     smooth_point: Cell<Point2D<f32, DevicePixel>>,
@@ -528,6 +575,7 @@ impl Lumox {
             .hidpi_scale_factor(self.scale())
             .delegate(delegate)
             .user_content_manager(self.content.clone())
+            .geolocation_delegate(self.geo.clone())
             .build();
         let zoom = self.settings.borrow().default_zoom;
         if zoom != 100 {
@@ -561,6 +609,9 @@ impl Lumox {
             self.exit_page_fullscreen();
             self.background_opened.set(0);
             self.stop_autoscroll();
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.devtools.page_changed();
+            }
             *self.hovered_link.borrow_mut() = None;
         }
         // Switching to the tab that's in split view's right pane ends split view.
@@ -1372,6 +1423,506 @@ impl Lumox {
     /// Set up the built-in extensions for the current settings: user scripts
     /// (pop-up blocker, neon controls) and the ad-block lists. `force`
     /// re-checks filter lists that may have finished downloading.
+    // ── DevTools ─────────────────────────────────────────────────────────
+
+    /// Shields switched off for this page's site (DevTools › Privacy).
+    fn shields_off_for(&self, page: &str) -> bool {
+        let host = devtools::host_of(page);
+        if host.is_empty() {
+            return false;
+        }
+        let bare = host.trim_start_matches("www.");
+        self.settings
+            .borrow()
+            .shields_off_sites
+            .iter()
+            .any(|s| s == bare || host.ends_with(&format!(".{s}")))
+    }
+
+    /// Messages Lumox's page scripts send through the console.
+    fn dev_signal(&self, webview: &WebView, signal: &str) {
+        if let Some(id) = signal.strip_prefix("pick:") {
+            if let Ok(id) = id.trim().parse::<u32>() {
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    chrome.devtools.on_picked(id);
+                }
+                self.window.request_redraw();
+            }
+        } else if let Some(json) = signal.strip_prefix("err:") {
+            if let Ok(serde_json::Value::Array(v)) = serde_json::from_str::<serde_json::Value>(json)
+            {
+                let message = v
+                    .first()
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Error")
+                    .to_string();
+                let file = v.get(1).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let line = v.get(2).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let source = (!file.is_empty() && line > 0).then_some((file, line));
+                self.dev_console(
+                    webview,
+                    devtools::ConsoleEntry {
+                        level: devtools::Level::Error,
+                        message,
+                        source,
+                    },
+                );
+            }
+        } else if let Some(rest) = signal.strip_prefix("perm:") {
+            self.media_permission(webview, rest);
+        }
+    }
+
+    /// A page asked for the camera and/or microphone (getUserMedia, gated by
+    /// Lumox's page script): ask once per site, like other permissions.
+    fn media_permission(&self, webview: &WebView, request: &str) {
+        let mut parts = request.splitn(2, ':');
+        let Some(id) = parts.next().and_then(|i| i.parse::<u64>().ok()) else {
+            return;
+        };
+        let features: Vec<String> = parts
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .filter(|f| matches!(*f, "camera" | "microphone"))
+            .map(str::to_string)
+            .collect();
+        if features.is_empty() {
+            return;
+        }
+        let site = webview
+            .url()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "This page".into());
+        let remembered: Vec<Option<bool>> = {
+            let s = self.settings.borrow();
+            features
+                .iter()
+                .map(|f| {
+                    s.site_permissions
+                        .iter()
+                        .find(|(st, ft, _)| *st == site && ft == f)
+                        .map(|(_, _, a)| *a)
+                })
+                .collect()
+        };
+        if remembered.iter().any(|r| *r == Some(false)) {
+            page_controls::answer_page_permission(webview, id, false);
+        } else if remembered.iter().all(|r| *r == Some(true)) {
+            page_controls::answer_page_permission(webview, id, true);
+        } else {
+            let feature = if features.iter().any(|f| f == "camera") {
+                servo::PermissionFeature::Camera
+            } else {
+                servo::PermissionFeature::Microphone
+            };
+            self.controls
+                .borrow_mut()
+                .permissions
+                .push(page_controls::PermissionPrompt {
+                    answer: page_controls::PermissionAnswer::Page {
+                        webview: webview.clone(),
+                        id,
+                        features,
+                    },
+                    site,
+                    feature,
+                });
+            self.window.request_redraw();
+        }
+    }
+
+    /// A tab started loading a new page: a fresh log (unless "Keep on reload").
+    fn dev_navigated(&self, webview: &WebView, url: &str) {
+        let Some(key) = self.tab_key(webview) else {
+            return;
+        };
+        let keep = self
+            .chrome
+            .try_borrow()
+            .map(|c| c.devtools.preserve_log())
+            .unwrap_or(false);
+        {
+            let mut logs = self.dev_logs.borrow_mut();
+            let log = logs.entry(key).or_default();
+            if !keep {
+                log.console.clear();
+                log.network.clear();
+            }
+            log.started = Some(Instant::now());
+            log.timing = None;
+            log.network.push(devtools::NetEntry {
+                url: url.to_string(),
+                kind: "doc",
+                start_ms: 0.0,
+                blocked: None,
+                status: None,
+                size: None,
+                duration_ms: None,
+                initiator: Some("Navigation".into()),
+            });
+        }
+        if self.active_webview().as_ref() == Some(webview) {
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.devtools.page_changed();
+            }
+        }
+    }
+
+    /// A request a page made (blocked or not), for the Network tab.
+    fn dev_request(
+        &self,
+        webview: &WebView,
+        url: &str,
+        kind: &'static str,
+        blocked: Option<&'static str>,
+    ) {
+        let Some(key) = self.tab_key(webview) else {
+            return;
+        };
+        let mut logs = self.dev_logs.borrow_mut();
+        let log = logs.entry(key).or_default();
+        let started = *log.started.get_or_insert_with(Instant::now);
+        if log.network.len() >= 3000 {
+            log.network.remove(0);
+        }
+        log.network.push(devtools::NetEntry {
+            url: url.to_string(),
+            kind,
+            start_ms: started.elapsed().as_secs_f64() * 1000.0,
+            blocked,
+            status: None,
+            size: None,
+            duration_ms: None,
+            initiator: None,
+        });
+    }
+
+    fn dev_console(&self, webview: &WebView, entry: devtools::ConsoleEntry) {
+        let Some(key) = self.tab_key(webview) else {
+            return;
+        };
+        let mut logs = self.dev_logs.borrow_mut();
+        let log = logs.entry(key).or_default();
+        if log.console.len() >= 2000 {
+            log.console.remove(0);
+        }
+        log.console.push(entry);
+        drop(logs);
+        if self.chrome.try_borrow().is_ok_and(|c| c.devtools.open) {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Evaluate a DevTools script in the active page; its string answer goes
+    /// to `make`.
+    fn dev_eval(&self, script: String, make: impl FnOnce(String) -> DevResult + 'static) {
+        let Some(webview) = self.active_webview() else {
+            return;
+        };
+        let results = self.dev_results.clone();
+        let waker = self.window_waker();
+        webview.evaluate_javascript(
+            script,
+            move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                if let Ok(servo::JSValue::String(s)) = r {
+                    results.borrow_mut().push(make(s));
+                    waker();
+                }
+            },
+        );
+    }
+
+    /// Run what the DevTools panel asked for.
+    fn dev_action(&self, action: devtools::DevAction) {
+        use devtools::DevAction as A;
+        match action {
+            A::Snapshot => self.dev_eval(devtools::tree_js(), DevResult::Tree),
+            A::Highlight(id) => {
+                self.dev_eval(
+                    devtools::highlight_js(id),
+                    |_| DevResult::Run(String::new()),
+                )
+            }
+            A::Inspect(id) => self.dev_eval(devtools::inspect_js(id), DevResult::Details),
+            A::Pick(on) => self.dev_eval(devtools::pick_js(on), |_| DevResult::Run(String::new())),
+            A::ApplyHtml(id, html) => {
+                self.dev_eval(devtools::apply_html_js(id, &html), DevResult::Applied)
+            }
+            A::Run(code) => {
+                if let Some(w) = self.active_webview() {
+                    self.dev_console(
+                        &w,
+                        devtools::ConsoleEntry {
+                            level: devtools::Level::Input,
+                            message: code.clone(),
+                            source: None,
+                        },
+                    );
+                }
+                self.dev_eval(devtools::run_js(&code), DevResult::Run);
+            }
+            A::ClearConsole => {
+                if let Some(key) = self.tabs.borrow().get(self.active.get()).map(|t| t.key) {
+                    if let Some(log) = self.dev_logs.borrow_mut().get_mut(&key) {
+                        log.console.clear();
+                    }
+                }
+            }
+            A::ClearNetwork => {
+                if let Some(key) = self.tabs.borrow().get(self.active.get()).map(|t| t.key) {
+                    if let Some(log) = self.dev_logs.borrow_mut().get_mut(&key) {
+                        log.network.clear();
+                    }
+                }
+            }
+            A::SetPreserveLog(_) => {}
+            A::FetchSource(url) => {
+                let out = self.dev_sources.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<String, String> {
+                        let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
+                        if parsed.scheme() == "file" {
+                            let path = parsed
+                                .to_file_path()
+                                .map_err(|_| "Bad file address".to_string())?;
+                            return std::fs::read_to_string(path).map_err(|e| e.to_string());
+                        }
+                        if !matches!(parsed.scheme(), "http" | "https") {
+                            return Err("Only web and file addresses can be shown".into());
+                        }
+                        let agent: ureq::Agent = ureq::Agent::config_builder()
+                            .timeout_global(Some(Duration::from_secs(20)))
+                            .build()
+                            .into();
+                        let bytes = agent
+                            .get(&url)
+                            .header(
+                                "User-Agent",
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.8",
+                            )
+                            .call()
+                            .map_err(|e| e.to_string())?
+                            .into_body()
+                            .with_config()
+                            .limit(8 * 1024 * 1024)
+                            .read_to_vec()
+                            .map_err(|e| e.to_string())?;
+                        Ok(String::from_utf8_lossy(&bytes).into_owned())
+                    })();
+                    if let Ok(mut q) = out.lock() {
+                        q.push((url, result));
+                    }
+                    waker();
+                });
+            }
+            A::RefreshTiming => {
+                if let Some(key) = self.tabs.borrow().get(self.active.get()).map(|t| t.key) {
+                    self.dev_eval(devtools::TIMING_JS.to_string(), move |s| {
+                        DevResult::Timing(key, s)
+                    });
+                }
+            }
+            A::RefreshStorage => {
+                self.dev_eval(devtools::STORAGE_JS.to_string(), DevResult::Storage)
+            }
+            A::ClearSiteData => {
+                if let Some(summary) = self.site_summary(false) {
+                    if let Some(site) = summary.site.clone() {
+                        self.servo
+                            .site_data_manager()
+                            .clear_site_data(&[site.as_str()], StorageType::all());
+                    }
+                }
+            }
+            A::SetShields(on) => {
+                if let Some((url, _)) = self.current_page() {
+                    let host = devtools::host_of(&url)
+                        .trim_start_matches("www.")
+                        .to_string();
+                    if !host.is_empty() {
+                        let mut s = self.settings.borrow_mut();
+                        s.shields_off_sites.retain(|h| *h != host);
+                        if !on {
+                            s.shields_off_sites.push(host);
+                        }
+                    }
+                }
+            }
+            A::SetPermission(feature, allow) => {
+                if let Some(host) = self
+                    .active_webview()
+                    .and_then(|w| w.url())
+                    .and_then(|u| u.host_str().map(str::to_string))
+                {
+                    let mut s = self.settings.borrow_mut();
+                    s.site_permissions
+                        .retain(|(site, f, _)| !(*site == host && *f == feature));
+                    if let Some(allow) = allow {
+                        s.site_permissions.push((host, feature, allow));
+                    }
+                }
+            }
+            A::Close => {}
+        }
+        self.window.request_redraw();
+    }
+
+    /// Hand DevTools its data and the page's answers (each frame it's open).
+    fn dev_sync(&self) {
+        let results: Vec<DevResult> = self.dev_results.borrow_mut().drain(..).collect();
+        let sources: Vec<(String, Result<String, String>)> = self
+            .dev_sources
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        let Ok(mut chrome) = self.chrome.try_borrow_mut() else {
+            return;
+        };
+        for (url, text) in sources {
+            chrome.devtools.on_source(url, text);
+        }
+        let active = self.active_webview();
+        for r in results {
+            match r {
+                DevResult::Tree(s) => chrome.devtools.on_tree(&s),
+                DevResult::Details(s) => chrome.devtools.on_details(&s),
+                DevResult::Applied(s) => chrome.devtools.on_applied(&s),
+                DevResult::Run(s) if !s.is_empty() => {
+                    if let Some(w) = &active {
+                        let (level, message) = match s.split_at(1) {
+                            ("1", rest) => (devtools::Level::Error, rest.to_string()),
+                            (_, rest) => (devtools::Level::Output, rest.to_string()),
+                        };
+                        drop(chrome);
+                        self.dev_console(
+                            w,
+                            devtools::ConsoleEntry {
+                                level,
+                                message,
+                                source: None,
+                            },
+                        );
+                        chrome = match self.chrome.try_borrow_mut() {
+                            Ok(c) => c,
+                            Err(_) => return,
+                        };
+                    }
+                }
+                DevResult::Run(_) => {}
+                DevResult::Timing(key, s) => self.dev_merge_timing(key, &s),
+                DevResult::Storage(s) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                        let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                        chrome.devtools.on_storage(devtools::Storage {
+                            cookies: n("cookies"),
+                            local: n("local"),
+                            local_bytes: n("localBytes"),
+                            session: n("session"),
+                        });
+                    }
+                }
+            }
+        }
+        if !chrome.devtools.open {
+            return;
+        }
+        let (key, url) = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.get(self.active.get());
+            (
+                tab.map(|t| t.key),
+                active
+                    .as_ref()
+                    .and_then(|w| w.url())
+                    .map(|u| u.to_string())
+                    .unwrap_or_default(),
+            )
+        };
+        let host = devtools::host_of(&url);
+        let logs = self.dev_logs.borrow();
+        let log = key.and_then(|k| logs.get(&k));
+        let permissions = {
+            let s = self.settings.borrow();
+            s.site_permissions
+                .iter()
+                .filter(|(site, _, _)| *site == host)
+                .map(|(_, f, a)| (f.clone(), *a))
+                .collect()
+        };
+        let shields_on = self.settings.borrow().block_ads && !self.shields_off_for(&url);
+        chrome.devtools.set_data(devtools::DevData {
+            page_url: url,
+            host: host.trim_start_matches("www.").to_string(),
+            console: log.map(|l| l.console.clone()).unwrap_or_default(),
+            network: log.map(|l| l.network.clone()).unwrap_or_default(),
+            permissions,
+            shields_on,
+            page_timing: log.and_then(|l| l.timing),
+        });
+    }
+
+    /// Fold the page's Resource Timing records into the network log.
+    fn dev_merge_timing(&self, key: u64, json: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        let mut logs = self.dev_logs.borrow_mut();
+        let Some(log) = logs.get_mut(&key) else {
+            return;
+        };
+        if let Some(rows) = v.get("r").and_then(|r| r.as_array()) {
+            for row in rows {
+                let Some(row) = row.as_array() else { continue };
+                let name = row.first().and_then(|x| x.as_str()).unwrap_or("");
+                let initiator = row.get(1).and_then(|x| x.as_str()).unwrap_or("");
+                let start = row.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let duration = row.get(3).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let size = row.get(4).and_then(|x| x.as_u64()).unwrap_or(0);
+                let status = row.get(5).and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+                if let Some(e) = log
+                    .network
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.url == name && e.blocked.is_none())
+                {
+                    e.start_ms = start;
+                    e.duration_ms = Some(duration);
+                    if size > 0 {
+                        e.size = Some(size);
+                    }
+                    if status > 0 {
+                        e.status = Some(status);
+                    }
+                    if !initiator.is_empty() {
+                        if matches!(initiator, "fetch" | "xmlhttprequest" | "beacon") {
+                            e.kind = "fetch";
+                        }
+                        e.initiator = Some(initiator.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(n) = v.get("n").and_then(|n| n.as_array()) {
+            let f = |i: usize| n.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0);
+            log.timing = Some((f(0), f(1)));
+            if let Some(doc) = log
+                .network
+                .iter_mut()
+                .find(|e| e.kind == "doc" && e.start_ms == 0.0)
+            {
+                doc.duration_ms = Some(f(4));
+                if f(2) > 0.0 {
+                    doc.size = Some(f(2) as u64);
+                }
+                if f(3) > 0.0 {
+                    doc.status = Some(f(3) as u16);
+                }
+            }
+        }
+    }
+
     /// Settings that only take effect at startup: offer a restart (once per
     /// change), and take the offer back if the setting is put back.
     fn check_restart_needed(&self, settings: &Settings) {
@@ -1673,6 +2224,8 @@ impl Lumox {
             self.window.request_redraw();
         }
         self.tick_autoscroll();
+        self.dev_sync();
+        self.geo.poll();
 
         let tab_infos: Vec<TabInfo> = {
             let mut tabs = self.tabs.borrow_mut();
@@ -1844,6 +2397,7 @@ impl Lumox {
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
             Command::Restart => self.restart(),
+            Command::Dev(action) => self.dev_action(action),
             Command::ReloadAllTabs => {
                 for tab in self.tabs.borrow().iter() {
                     if let Some(webview) = &tab.webview {
@@ -2400,6 +2954,11 @@ impl Lumox {
                 NamedKey::F5 | NamedKey::BrowserRefresh if !repeat => self.run(Command::Reload),
                 NamedKey::F6 if !repeat => self.chrome.borrow_mut().focus_location(),
                 NamedKey::F11 if !repeat => self.toggle_fullscreen(),
+                NamedKey::F12 if !repeat => {
+                    let mut chrome = self.chrome.borrow_mut();
+                    let now = chrome.time();
+                    chrome.devtools.toggle(now);
+                }
                 NamedKey::BrowserBack => self.run(Command::Back),
                 NamedKey::BrowserForward => self.run(Command::Forward),
                 NamedKey::ArrowLeft if alt && !ctrl && !shift => self.run(Command::Back),
@@ -2428,6 +2987,16 @@ impl Lumox {
             '1'..='8' if !repeat => self.activate_nth(c as usize - '1' as usize),
             '9' if !repeat => self.activate_nth(usize::MAX),
             _ if repeat => return false,
+            'i' if shift => {
+                let mut chrome = self.chrome.borrow_mut();
+                let now = chrome.time();
+                chrome.devtools.toggle(now);
+            }
+            'c' if shift => {
+                let mut chrome = self.chrome.borrow_mut();
+                let now = chrome.time();
+                chrome.devtools.start_picking(now);
+            }
             't' if shift => self.run(Command::ReopenClosed),
             't' => self.run(Command::NewTab),
             'w' => self.run(Command::CloseTab(self.active.get())),
@@ -3035,6 +3604,36 @@ impl WebViewDelegate for Lumox {
         }
         self.set_page_fullscreen(is_fullscreen);
     }
+    /// Page console messages (console.log & co) for DevTools, plus Lumox's
+    /// own messages from page scripts (picked elements, uncaught errors,
+    /// camera / microphone requests).
+    fn show_console_message(
+        &self,
+        webview: WebView,
+        level: servo::ConsoleLogLevel,
+        message: String,
+    ) {
+        if let Some(rest) = message.strip_prefix("__lumox_dt__:") {
+            self.dev_signal(&webview, rest);
+            return;
+        }
+        let level = match level {
+            servo::ConsoleLogLevel::Warn => devtools::Level::Warn,
+            servo::ConsoleLogLevel::Error => devtools::Level::Error,
+            servo::ConsoleLogLevel::Info => devtools::Level::Info,
+            servo::ConsoleLogLevel::Debug | servo::ConsoleLogLevel::Trace => devtools::Level::Debug,
+            _ => devtools::Level::Log,
+        };
+        self.dev_console(
+            &webview,
+            devtools::ConsoleEntry {
+                level,
+                message,
+                source: None,
+            },
+        );
+    }
+
     /// Servo reports the link under the mouse as status text.
     fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
         if self.active_webview().as_ref() != Some(&webview)
@@ -3161,7 +3760,7 @@ impl WebViewDelegate for Lumox {
                     .borrow_mut()
                     .permissions
                     .push(page_controls::PermissionPrompt {
-                        request,
+                        answer: page_controls::PermissionAnswer::Servo(request),
                         site,
                         feature,
                     });
@@ -3234,6 +3833,7 @@ impl WebViewDelegate for Lumox {
             .hidpi_scale_factor(self.scale())
             .delegate(parent.delegate())
             .user_content_manager(self.content.clone())
+            .geolocation_delegate(self.geo.clone())
             .build();
         self.add_and_activate(webview);
     }
@@ -3368,6 +3968,7 @@ impl WebViewDelegate for Lumox {
         }
         if request.is_for_main_frame {
             info!("Navigate: {}", request.url.as_str());
+            self.dev_navigated(&webview, request.url.as_str());
             // Shields › tracking links: go to the clean address instead.
             if self.settings.borrow().clean_links {
                 if let Some(clean) = shields::clean_url(request.url.as_url()) {
@@ -3425,10 +4026,23 @@ impl WebViewDelegate for Lumox {
             info!("Stylesheet request: {url} (page {page})");
         }
 
-        if let Some(kind) = self
-            .shields
-            .check(&url, &page, &destination, block_ads, block_miners)
-        {
+        let shields_off = self.shields_off_for(&page);
+        let verdict = if shields_off {
+            None
+        } else {
+            self.shields
+                .check(&url, &page, &destination, block_ads, block_miners)
+        };
+        self.dev_request(
+            &webview,
+            &url,
+            net_kind(&destination, false),
+            verdict.as_ref().map(|k| match k {
+                Blocked::Ad => "ad",
+                Blocked::Miner => "miner",
+            }),
+        );
+        if let Some(kind) = verdict {
             {
                 let mut stats = self.stats.borrow_mut();
                 match kind {
@@ -3513,6 +4127,8 @@ impl ApplicationHandler<WakerEvent> for App {
         for pref in [
             "dom_async_clipboard_enabled",
             "dom_exec_command_enabled",
+            "dom_geolocation_enabled",
+            "dom_webrtc_enabled",
             "dom_fontface_enabled",
             "dom_indexeddb_enabled",
             "dom_intersection_observer_enabled",
@@ -3574,6 +4190,18 @@ impl ApplicationHandler<WakerEvent> for App {
             synced: RefCell::new(None),
             startup_settings,
             restart_offered: RefCell::new(String::new()),
+            dev_logs: RefCell::new(HashMap::new()),
+            dev_results: Rc::new(RefCell::new(Vec::new())),
+            dev_sources: Arc::new(Mutex::new(Vec::new())),
+            geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
+                let waker = Mutex::new(waker.clone());
+                move || {
+                    UI_WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(w) = waker.lock() {
+                        w.wake();
+                    }
+                }
+            }))),
             smooth: RefCell::new(smooth_scroll::SmoothScroll::default()),
             smooth_point: Cell::new(Point2D::zero()),
             lists_pending: Cell::new(false),

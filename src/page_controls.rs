@@ -59,9 +59,29 @@ pub enum PageControl {
 }
 
 pub struct PermissionPrompt {
-    pub request: PermissionRequest,
+    pub answer: PermissionAnswer,
     pub site: String,
     pub feature: PermissionFeature,
+}
+
+/// Who is waiting for a permission answer.
+pub enum PermissionAnswer {
+    /// Servo's own request (location, notifications, …).
+    Servo(PermissionRequest),
+    /// Lumox's camera / microphone gate in the page (`MEDIA_GATE`).
+    Page {
+        webview: servo::WebView,
+        id: u64,
+        features: Vec<String>,
+    },
+}
+
+/// Answer the page's camera / microphone request (see page_scripts::MEDIA_GATE).
+pub fn answer_page_permission(webview: &servo::WebView, id: u64, allow: bool) {
+    webview.evaluate_javascript(
+        format!("window.__lumoxPermAnswer&&window.__lumoxPermAnswer({id},{allow})"),
+        |_| {},
+    );
 }
 
 #[derive(Default)]
@@ -234,15 +254,33 @@ impl PageControls {
         if let Some(prompt) = self.permissions.first() {
             if let Some(allow) = permission_prompt(ctx, content, prompt) {
                 let prompt = self.permissions.remove(0);
-                decisions.push(PermissionDecision {
-                    site: prompt.site.clone(),
-                    feature: feature_name(prompt.feature).to_string(),
-                    allow,
-                });
-                if allow {
-                    prompt.request.allow();
-                } else {
-                    prompt.request.deny();
+                match prompt.answer {
+                    PermissionAnswer::Servo(request) => {
+                        decisions.push(PermissionDecision {
+                            site: prompt.site.clone(),
+                            feature: feature_name(prompt.feature).to_string(),
+                            allow,
+                        });
+                        if allow {
+                            request.allow();
+                        } else {
+                            request.deny();
+                        }
+                    }
+                    PermissionAnswer::Page {
+                        webview,
+                        id,
+                        features,
+                    } => {
+                        for f in features {
+                            decisions.push(PermissionDecision {
+                                site: prompt.site.clone(),
+                                feature: f,
+                                allow,
+                            });
+                        }
+                        answer_page_permission(&webview, id, allow);
+                    }
                 }
             }
         }

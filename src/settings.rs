@@ -111,6 +111,8 @@ pub struct Settings {
     /// Save Lumox's and Servo's error logs (lumox.log, servo.log) so testers
     /// can send them in. Takes effect the next time Lumox starts.
     pub error_log: bool,
+    /// Sites with Shields turned off (DevTools › Privacy & Security).
+    pub shields_off_sites: Vec<String>,
     /// Built-in: dark mode for every site, and sites it leaves alone.
     pub dark_mode: bool,
     pub dark_off_sites: String,
@@ -216,6 +218,7 @@ impl Default for Settings {
             battery_saver: true,
             memory_pressure: true,
             error_log: false,
+            shields_off_sites: Vec::new(),
             dark_mode: false,
             dark_off_sites: String::new(),
             block_cookie_banners: true,

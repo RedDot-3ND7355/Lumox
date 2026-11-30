@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -72,7 +72,7 @@ winresource = "0.1"
 servo = { version = "=0.8.0", features = ["no-wgl"] }
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
 # Windows Hello (UserConsentVerifier) before filling a saved card.
-windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation"] }
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation", "Devices_Geolocation"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
