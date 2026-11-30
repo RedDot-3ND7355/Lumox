@@ -26,6 +26,7 @@ mod filter_lists;
 mod geolocation;
 mod history;
 mod history_window;
+mod hls;
 mod keyutils;
 mod neon;
 mod newtab;
@@ -124,6 +125,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {
             std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &dir);
+        }
+        // GStreamer's HLS/DASH downloads (souphttpsrc) need GIO's TLS module.
+        // GIO loads every DLL in its module folder, so give it a folder of
+        // its own (in local app data; Program Files isn't writable).
+        let module = dir.join("gioopenssl.dll");
+        if module.exists() && std::env::var_os("GIO_MODULE_DIR").is_none() {
+            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+                let target = std::path::PathBuf::from(base)
+                    .join("Lumox")
+                    .join("gio-modules");
+                let copy = target.join("gioopenssl.dll");
+                let same = std::fs::metadata(&copy)
+                    .ok()
+                    .zip(std::fs::metadata(&module).ok())
+                    .is_some_and(|(a, b)| a.len() == b.len());
+                let ready = same
+                    || (std::fs::create_dir_all(&target).is_ok()
+                        && std::fs::copy(&module, &copy).is_ok());
+                if ready {
+                    std::env::set_var("GIO_MODULE_DIR", &target);
+                }
+            }
         }
     }
 
@@ -519,6 +542,11 @@ struct Lumox {
     shortcut_cmds: RefCell<Vec<Command>>,
     /// A page waiting for HTTP sign-in details (dropping it cancels).
     auth_pending: RefCell<Option<(WebView, servo::AuthenticationRequest)>>,
+    /// HLS playlists Lumox is fetching for media elements (see hls.rs):
+    /// the held loads by id, and finished fetches from worker threads.
+    hls_loads: RefCell<HashMap<u64, servo::InterceptedWebResourceLoad>>,
+    hls_done: Arc<Mutex<Vec<(u64, Result<Vec<u8>, String>)>>>,
+    hls_next: Cell<u64>,
     /// Real positions for navigator.geolocation (Windows Location).
     geo: Rc<geolocation::LumoxGeolocation>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
@@ -2329,6 +2357,30 @@ impl Lumox {
         }
     }
 
+    /// Complete HLS playlist loads whose fetch has finished.
+    fn hls_sync(&self) {
+        let done: Vec<(u64, Result<Vec<u8>, String>)> = self
+            .hls_done
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for (id, result) in done {
+            let Some(mut load) = self.hls_loads.borrow_mut().remove(&id) else {
+                continue;
+            };
+            match result {
+                Ok(body) => {
+                    load.send_body_data(body);
+                    load.finish();
+                }
+                Err(e) => {
+                    warn!("HLS playlist couldn't be loaded: {e}");
+                    load.cancel();
+                }
+            }
+        }
+    }
+
     /// Run shortcut actions and hand finished icon lookups to the pages.
     fn shortcut_sync(&self) {
         let commands: Vec<Command> = self.shortcut_cmds.borrow_mut().drain(..).collect();
@@ -2474,6 +2526,7 @@ impl Lumox {
         self.tick_autoscroll();
         self.dev_sync();
         self.shortcut_sync();
+        self.hls_sync();
         self.geo.poll();
 
         let split_key_now = self.split_key();
@@ -4413,6 +4466,39 @@ impl WebViewDelegate for Lumox {
             }
             return; // never block navigating to a page the user asked for
         }
+        // <video src="….m3u8">: hand GStreamer a playlist with full addresses.
+        if hls::is_media_playlist(
+            request.url.as_url(),
+            request.method.as_str(),
+            &format!("{:?}", request.destination),
+        ) {
+            let url = request.url.as_url().clone();
+            let headers: Vec<(String, String)> = request
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "host" | "content-length" | "accept-encoding" | "range"
+                    )
+                })
+                .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+                .collect();
+            let id = self.hls_next.get();
+            self.hls_next.set(id + 1);
+            let held = load.intercept(WebResourceResponse::new(url.clone()));
+            self.hls_loads.borrow_mut().insert(id, held);
+            let done = self.hls_done.clone();
+            let waker = self.window_waker();
+            std::thread::spawn(move || {
+                let result = hls::fetch(&url, &headers);
+                if let Ok(mut q) = done.lock() {
+                    q.push((id, result));
+                }
+                waker();
+            });
+            return;
+        }
         let (block_ads, block_miners) = {
             let s = self.settings.borrow();
             (s.block_ads, s.block_miners)
@@ -4605,6 +4691,9 @@ impl ApplicationHandler<WakerEvent> for App {
             shortcut_icon_cache: RefCell::new(HashMap::new()),
             shortcut_cmds: RefCell::new(Vec::new()),
             auth_pending: RefCell::new(None),
+            hls_loads: RefCell::new(HashMap::new()),
+            hls_done: Arc::new(Mutex::new(Vec::new())),
+            hls_next: Cell::new(0),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {

@@ -52,6 +52,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         crate::devtools::ERROR_REPORTER.to_string(),
         MEDIA_GATE.to_string(),
         ADOPTED_SHEETS.to_string(),
+        ICE_SERVERS.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -458,4 +459,46 @@ const ADOPTED_SHEETS: &str = r#"(function () {
   }
   define(Document.prototype);
   define(window.ShadowRoot && ShadowRoot.prototype);
+})();"#;
+
+/// Servo hands WebRTC's ICE servers to GStreamer as written, but GStreamer
+/// only accepts `stun://host:port` and `turn://user:pass@host:port`, so
+/// standard `stun:host:port` / `turn:host?transport=tcp` entries were
+/// dropped ("has no host") and calls only connected on the same network.
+const ICE_SERVERS: &str = r#"(function () {
+  var Native = window.RTCPeerConnection;
+  if (!Native || Native.__lumoxIce) return;
+  function fix(url, user, pass) {
+    var m = /^(stuns?|turns?):(\/\/)?(?:[^@\/]*@)?([^?\/]+?)(?::(\d+))?(\?.*)?$/i.exec(String(url).trim());
+    if (!m) return url;
+    var scheme = m[1].toLowerCase(), host = m[3], tls = /s$/.test(scheme);
+    var port = m[4] || (tls ? '5349' : '3478'), query = m[5] || '';
+    if (scheme.indexOf('turn') === 0) {
+      var auth = user ? encodeURIComponent(user) + ':' + encodeURIComponent(pass || '') + '@' : '';
+      return scheme + '://' + auth + host + ':' + port + query;
+    }
+    return scheme + '://' + host + ':' + port;
+  }
+  function config(c) {
+    if (!c || !c.iceServers) return c;
+    var out = {}; for (var k in c) out[k] = c[k];
+    out.iceServers = c.iceServers.map(function (s) {
+      var urls = s.urls !== undefined ? s.urls : s.url;
+      var list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean).map(function (u) { return fix(u, s.username, s.credential); });
+      var copy = {}; for (var k in s) copy[k] = s[k];
+      copy.urls = list; delete copy.url;
+      return copy;
+    });
+    return out;
+  }
+  function Wrapped(c, extra) { return extra === undefined ? new Native(config(c)) : new Native(config(c), extra); }
+  Wrapped.prototype = Native.prototype;
+  Object.setPrototypeOf(Wrapped, Native);
+  Wrapped.__lumoxIce = true;
+  if (Native.prototype.setConfiguration) {
+    var set = Native.prototype.setConfiguration;
+    Native.prototype.setConfiguration = function (c) { return set.call(this, config(c)); };
+  }
+  window.RTCPeerConnection = Wrapped;
+  if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
 })();"#;

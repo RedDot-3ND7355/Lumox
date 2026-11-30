@@ -145,11 +145,18 @@ jobs:
             if (-not $f) { throw "$angle wasn't built (mozangle)" }
             Copy-Item $f.FullName $out
           }
-          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264"
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264","gstsoup"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
             if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }
           }
+          # souphttpsrc (HLS/DASH segment downloads) opens libsoup at run time,
+          # and libsoup needs GIO's TLS module for https: copy them by hand so
+          # dumpbin below also gathers what they link to.
+          foreach ($dll in "libsoup-3.0-0.dll", "libsoup-2.4-1.dll") {
+            if (Test-Path "$root\bin\$dll") { Copy-Item "$root\bin\$dll" $out } else { Write-Warning "Missing $dll" }
+          }
+          if (Test-Path "$root\lib\gio\modules\gioopenssl.dll") { Copy-Item "$root\lib\gio\modules\gioopenssl.dll" $out } else { Write-Warning "Missing gioopenssl.dll" }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin not found" }
