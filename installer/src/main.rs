@@ -81,6 +81,12 @@ struct App {
     remove_data: bool,
     progress: install::Shared,
     finished: bool,
+    /// The percentage the liquid bar shows: it flows toward the real one at
+    /// a steady pace, so it always visibly fills up.
+    shown_pct: f32,
+    last_frame: f64,
+    /// When the bar reached 100 % (the success screen follows a moment later).
+    full_at: Option<f64>,
 }
 
 fn semibold() -> FontFamily {
@@ -167,6 +173,9 @@ impl App {
             remove_data: false,
             progress: Arc::new(Mutex::new(install::Progress::default())),
             finished: false,
+            shown_pct: 0.0,
+            last_frame: 0.0,
+            full_at: None,
         }
     }
 
@@ -186,6 +195,8 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         *self.progress.lock().unwrap() = install::Progress::default();
+        self.shown_pct = 0.0;
+        self.full_at = None;
         let p = self.progress.clone();
         let ctx2 = ctx.clone();
         if self.uninstall {
@@ -224,6 +235,87 @@ fn alpha(c: Color32, a: f32) -> Color32 {
 }
 
 /// A capsule filled left to right with `colors` (looping by `shift`).
+/// The progress bar as a liquid: a glass tube filling with the flowing neon
+/// gradient, a wavy front, a gloss line, a light that glides through it and
+/// small bubbles drifting along.
+fn liquid_bar(painter: &egui::Painter, track: Rect, pct: f32, t: f32) {
+    let r = track.height() / 2.0;
+    painter.rect_filled(
+        track,
+        CornerRadius::same(r as u8),
+        Color32::from_white_alpha(13),
+    );
+    painter.rect_stroke(
+        track,
+        CornerRadius::same(r as u8),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+        StrokeKind::Inside,
+    );
+    let frac = (pct / 100.0).clamp(0.0, 1.0);
+    if frac <= 0.0 {
+        return;
+    }
+    let w = (track.width() * frac).max(track.height());
+    let fill = Rect::from_min_size(track.min, vec2(w, track.height()));
+    glow(painter, fill, r, alpha(VIOLET, 0.55), 22);
+    glow(painter, fill, r, alpha(CYAN, 0.28), 40);
+    // Body: the moving gradient, a little short of the front.
+    let full = frac >= 0.999;
+    let body = if full {
+        fill
+    } else {
+        Rect::from_min_max(
+            fill.min,
+            pos2((fill.right() - 5.0).max(fill.left() + r), fill.bottom()),
+        )
+    };
+    gradient_capsule(painter, body, &[CYAN, VIOLET, PINK, CYAN], -t / 2.4, 1.0);
+    let clip = painter.with_clip_rect(fill.intersect(painter.clip_rect()));
+    // Wavy front: thin slices reaching a little further where the wave peaks.
+    if !full {
+        let front = lerp(PINK, CYAN, 0.5 + 0.5 * (t * 0.8).sin());
+        let slices = 9;
+        let sh = track.height() / slices as f32;
+        for k in 0..slices {
+            let yy = track.top() + k as f32 * sh;
+            let wave = 3.0 + 2.6 * (t * 5.5 + k as f32 * 0.85).sin();
+            let x1 = (body.right() + wave).min(track.right() - 1.0);
+            let rr = Rect::from_min_max(pos2(body.right() - 2.0, yy), pos2(x1, yy + sh + 0.5));
+            painter
+                .with_clip_rect(track)
+                .rect_filled(rr, CornerRadius::same(1), front);
+        }
+    }
+    // Gloss along the top of the liquid.
+    clip.rect_filled(
+        Rect::from_min_max(
+            pos2(fill.left() + r * 0.6, fill.top() + 2.5),
+            pos2(fill.right() - r * 0.6, fill.top() + 5.0),
+        ),
+        CornerRadius::same(2),
+        Color32::from_white_alpha(46),
+    );
+    // A light gliding through.
+    let span = fill.width() + 80.0;
+    let gx = fill.left() - 40.0 + (t * 140.0) % span;
+    for (dx, a) in [(0.0, 26u8), (10.0, 18), (-10.0, 18), (20.0, 9), (-20.0, 9)] {
+        clip.rect_filled(
+            Rect::from_center_size(pos2(gx + dx, fill.center().y), vec2(10.0, fill.height())),
+            CornerRadius::ZERO,
+            Color32::from_white_alpha(a),
+        );
+    }
+    // Bubbles drifting right and bobbing.
+    for k in 0..7 {
+        let seed = k as f32 * 0.6180339;
+        let speed = 26.0 + 14.0 * ((k * 7) % 5) as f32;
+        let x = fill.left() + ((seed * 997.0 + t * speed) % fill.width().max(1.0));
+        let y = fill.center().y + (t * (1.6 + seed) + k as f32).sin() * (track.height() * 0.22);
+        let radius = 1.2 + ((k * 3) % 4) as f32 * 0.45;
+        clip.circle_filled(pos2(x, y), radius, Color32::from_white_alpha(70));
+    }
+}
+
 fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Color32], shift: f32, a: f32) {
     if rect.width() < 1.0 {
         return;
@@ -400,8 +492,27 @@ impl eframe::App for App {
             let g = self.progress.lock().unwrap();
             (g.pct, g.step, g.done, g.error.clone(), g.note.clone())
         };
-        if self.stage == Stage::Working && done {
-            self.go(ctx, Stage::Done);
+        // The liquid flows toward the real progress: never faster than about a
+        // full bar in 1.6 s, easing in as it gets close. Once the work is done it
+        // fills to 100 %, rests there a moment, then the success screen shows.
+        let now = ctx.input(|i| i.time);
+        let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.1);
+        self.last_frame = now;
+        if self.stage == Stage::Working {
+            let target = if done { 100.0 } else { pct.min(99.0) };
+            let gap = target - self.shown_pct;
+            if gap > 0.0 {
+                let ease = gap * (1.0 - (-dt * 4.0).exp());
+                let step = ease.clamp((18.0 * dt).min(gap), 62.0 * dt);
+                self.shown_pct = (self.shown_pct + step).min(target);
+            }
+            if done && self.shown_pct >= 99.95 {
+                self.shown_pct = 100.0;
+                let at = *self.full_at.get_or_insert(now);
+                if now - at >= 0.6 {
+                    self.go(ctx, Stage::Done);
+                }
+            }
         }
         if self.stage == Stage::Working && error.is_some() {
             self.go(ctx, Stage::Failed);
@@ -578,7 +689,10 @@ impl eframe::App for App {
                     ui.set_opacity(a);
                     match self.stage {
                         Stage::Setup => self.setup(ui, panel, x0, body_top + dy, a),
-                        Stage::Working => self.working(ui, panel, body_top + dy, pct, step),
+                        Stage::Working => {
+                            let shown = self.shown_pct;
+                            self.working(ui, panel, body_top + dy, shown, step)
+                        }
                         Stage::Done => self.done(ui, ctx, panel, body_top + dy, a, note.as_deref()),
                         Stage::Failed => self.failed(
                             ui,
@@ -791,8 +905,8 @@ impl App {
                 "Registering with Windows",
             ]
         };
-        // The bar eases toward the real value.
-        let shown = ui.ctx().animate_value_with_time(Id::new("pct"), pct, 0.35);
+        // `pct` is already the smoothly flowing value (see `update`).
+        let shown = pct;
         let y = top + 120.0;
         painter.text(
             pos2(x0, y),
@@ -832,22 +946,9 @@ impl App {
             DIM,
         );
 
-        let track = Rect::from_min_size(pos2(x0, y + 74.0), vec2(right - x0, 14.0));
-        painter.rect_filled(track, CornerRadius::same(7), Color32::from_white_alpha(13));
-        painter.rect_stroke(
-            track,
-            CornerRadius::same(7),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
-            StrokeKind::Inside,
-        );
-        let fill = Rect::from_min_size(
-            track.min,
-            vec2((track.width() * shown / 100.0).max(14.0), 14.0),
-        );
+        let track = Rect::from_min_size(pos2(x0, y + 72.0), vec2(right - x0, 18.0));
         let t = ui.input(|i| i.time) as f32;
-        glow(&painter, fill, 7.0, alpha(VIOLET, 0.6), 22);
-        glow(&painter, fill, 7.0, alpha(CYAN, 0.3), 40);
-        gradient_capsule(&painter, fill, &[CYAN, VIOLET, PINK, CYAN], -t / 2.4, 1.0);
+        liquid_bar(&painter, track, shown, t);
 
         // Steps, 2 × 2.
         let gw = (right - x0 - 12.0) / 2.0;
