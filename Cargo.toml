@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -43,7 +43,7 @@ ureq = "3"
 
 # Native file dialogs (file inputs, "Save as", imports) and the system clipboard.
 rfd = "0.18"
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 # Print preview pages (JPEG) and the PDF viewer (hayro: a pure-Rust PDF renderer).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

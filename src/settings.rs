@@ -125,6 +125,16 @@ pub struct Settings {
     pub zapped: Vec<(String, String)>,
     /// The new-tab page's shortcut tiles (at most 12).
     pub shortcuts: Vec<Shortcut>,
+    /// Zoom remembered per site: (host, percent).
+    pub site_zoom: Vec<(String, u32)>,
+    /// Search engines added by the user, used by address-bar keywords.
+    pub custom_engines: Vec<SearchEngine>,
+    /// Look for a new Lumox release at startup.
+    pub check_updates: bool,
+    /// A release the user chose to skip ("v0.14.0").
+    pub skipped_version: String,
+    /// Link schemes (mailto, steam…) opened in their app without asking.
+    pub external_allowed: Vec<String>,
     /// Built-in: user scripts (Greasemonkey / Tampermonkey style).
     pub user_scripts_on: bool,
     pub user_scripts: Vec<UserScriptEntry>,
@@ -147,6 +157,16 @@ pub struct UserScriptEntry {
     pub enabled: bool,
     /// Run when the document is ready instead of at start.
     pub run_at_end: bool,
+}
+
+/// A search engine the user added: `w cats` in the address bar searches it.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SearchEngine {
+    pub name: String,
+    pub keyword: String,
+    /// Search address with `%s` where the words go.
+    pub url: String,
 }
 
 /// A new-tab shortcut tile.
@@ -264,6 +284,11 @@ impl Default for Settings {
             zapper: true,
             zapped: Vec::new(),
             shortcuts: Shortcut::defaults(),
+            site_zoom: Vec::new(),
+            custom_engines: Vec::new(),
+            check_updates: true,
+            skipped_version: String::new(),
+            external_allowed: vec!["mailto".into(), "tel".into(), "sms".into(), "callto".into()],
             user_scripts_on: true,
             user_scripts: Vec::new(),
             color_picker: true,

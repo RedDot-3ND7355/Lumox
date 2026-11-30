@@ -56,7 +56,7 @@ const ITEMS: [Item; 21] = [
     Item::Sep,
     Item::Row("Print…", "Ctrl P", true),
     Item::Row("Find and edit", "Ctrl F", true),
-    Item::Row("Cast, save and share", "", false),
+    Item::Row("Screenshot", "Ctrl ⇧ X", true),
     Item::Row("More tools", "›", true),
     Item::Sep,
     Item::Row("Settings", "", true),
@@ -109,7 +109,7 @@ impl AppMenu {
         let panel = self.panel_rect();
         Rect::from_min_size(
             pos2(panel.left() - 236.0, panel.top() + 511.0),
-            vec2(228.0, 4.0 * ROW + 16.0),
+            vec2(228.0, 7.0 * ROW + 16.0),
         )
     }
 
@@ -241,6 +241,7 @@ impl AppMenu {
                                     "Split view" => commands.push(Command::ToggleSplit),
                                     "Find and edit" => commands.push(Command::OpenFind),
                                     "Print…" => commands.push(Command::OpenPrint),
+                                    "Screenshot" => commands.push(Command::Screenshot(true)),
                                     "Help" => commands.push(Command::OpenUrl(
                                         "https://github.com/RedDot-3ND7355/Lumox".into(),
                                     )),
@@ -271,21 +272,29 @@ impl AppMenu {
                     } else {
                         "Keep sidebar open"
                     };
-                    let rows: [(&str, Option<SidePanel>); 4] = [
-                        ("Cleaner", Some(SidePanel::Cleaner)),
-                        ("Tab freezer", Some(SidePanel::Freezer)),
-                        ("Shields", Some(SidePanel::Shields)),
-                        (pin, None),
+                    let rows: [(&str, &str, Option<SidePanel>); 7] = [
+                        ("Reader mode", "F9", None),
+                        ("View page source", "Ctrl U", None),
+                        ("Capture visible page", "", None),
+                        ("Cleaner", "", Some(SidePanel::Cleaner)),
+                        ("Tab freezer", "", Some(SidePanel::Freezer)),
+                        ("Shields", "", Some(SidePanel::Shields)),
+                        (pin, "", None),
                     ];
-                    for (k, (label, panel)) in rows.into_iter().enumerate() {
+                    for (k, (label, key, panel)) in rows.into_iter().enumerate() {
                         let r = Rect::from_min_size(
                             pos2(tools.left() + 8.0, tools.top() + 8.0 + k as f32 * ROW),
                             vec2(tools.width() - 16.0, ROW),
                         );
-                        if row(ui, r, 100 + k, label, "", true, false) {
-                            match panel {
-                                Some(p) => out.panel = Some(p),
-                                None => out.toggle_pin = true,
+                        if row(ui, r, 100 + k, label, key, true, false) {
+                            match (label, panel) {
+                                ("Reader mode", _) => commands.push(Command::ToggleReader),
+                                ("View page source", _) => commands.push(Command::ViewSource),
+                                ("Capture visible page", _) => {
+                                    commands.push(Command::Screenshot(false))
+                                }
+                                (_, Some(p)) => out.panel = Some(p),
+                                (_, None) => out.toggle_pin = true,
                             }
                             close = true;
                         }

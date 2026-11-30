@@ -21,6 +21,7 @@ mod devtools;
 mod download_page;
 mod downloads;
 mod extensions_page;
+mod extra_pages;
 mod eyedropper;
 mod filter_lists;
 mod geolocation;
@@ -49,6 +50,7 @@ mod system;
 mod tabs;
 mod toast;
 mod ui;
+mod updates;
 mod vault;
 mod wallet;
 mod welcome;
@@ -544,9 +546,26 @@ struct Lumox {
     auth_pending: RefCell<Option<(WebView, servo::AuthenticationRequest)>>,
     /// HLS playlists Lumox is fetching for media elements (see hls.rs):
     /// the held loads by id, and finished fetches from worker threads.
-    hls_loads: RefCell<HashMap<u64, servo::InterceptedWebResourceLoad>>,
+    /// (Servo doesn't export the intercepted-load type by name, so each held
+    /// load waits inside the closure that completes it.)
+    hls_loads: RefCell<HashMap<u64, Box<dyn FnOnce(Result<Vec<u8>, String>)>>>,
     hls_done: Arc<Mutex<Vec<(u64, Result<Vec<u8>, String>)>>>,
     hls_next: Cell<u64>,
+    /// Update check result from its thread (true = the user asked), and the
+    /// release the toast is offering.
+    update_result: Arc<Mutex<Option<(bool, Result<Option<updates::Offer>, String>)>>>,
+    update_offer: RefCell<Option<updates::Offer>>,
+    /// An app link (steam:…) waiting for "Open app".
+    pending_app: RefCell<Option<String>>,
+    /// Toasts raised from callbacks, shown on the next frame.
+    toast_queue: Rc<RefCell<Vec<toast::Toast>>>,
+    last_screenshot: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// Tabs (by key) in reader mode, with the address it was turned on for.
+    reader_on: Rc<RefCell<HashMap<u64, String>>>,
+    /// Last site and zoom seen per tab, to remember zoom per site.
+    zoom_seen: RefCell<HashMap<u64, (String, f32)>>,
+    /// Page sources fetched for "View page source".
+    source_done: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
     /// Real positions for navigator.geolocation (Windows Location).
     geo: Rc<geolocation::LumoxGeolocation>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
@@ -1485,6 +1504,23 @@ impl Lumox {
 
     /// Messages Lumox's page scripts send through the console.
     fn dev_signal(&self, webview: &WebView, signal: &str) {
+        if let Some(json) = signal.strip_prefix("shot:") {
+            if let Ok(v) = serde_json::from_str::<Vec<f32>>(json) {
+                if v.len() == 5 {
+                    let dpr = v[4].max(0.1);
+                    let area = [v[0] * dpr, v[1] * dpr, v[2] * dpr, v[3] * dpr];
+                    self.capture(webview, Some(area));
+                }
+            }
+            return;
+        }
+        if signal == "reader:off" {
+            if let Some(key) = self.tab_key(webview) {
+                self.reader_on.borrow_mut().remove(&key);
+            }
+            self.window.request_redraw();
+            return;
+        }
         if let Some(id) = signal.strip_prefix("pick:") {
             if let Ok(id) = id.trim().parse::<u32>() {
                 if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
@@ -2365,18 +2401,9 @@ impl Lumox {
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
         for (id, result) in done {
-            let Some(mut load) = self.hls_loads.borrow_mut().remove(&id) else {
-                continue;
-            };
-            match result {
-                Ok(body) => {
-                    load.send_body_data(body);
-                    load.finish();
-                }
-                Err(e) => {
-                    warn!("HLS playlist couldn't be loaded: {e}");
-                    load.cancel();
-                }
+            let complete = self.hls_loads.borrow_mut().remove(&id);
+            if let Some(complete) = complete {
+                complete(result);
             }
         }
     }
@@ -2444,6 +2471,215 @@ impl Lumox {
         }
         if changed {
             newtab::set_shortcuts(&self.settings.borrow().shortcuts);
+        }
+    }
+
+    /// Capture the page (or an area of it, in device pixels): save a PNG in
+    /// Pictures\Lumox Screenshots and copy it to the clipboard.
+    fn capture(&self, webview: &WebView, area: Option<[f32; 4]>) {
+        let toasts = self.toast_queue.clone();
+        let last = self.last_screenshot.clone();
+        let waker = self.window_waker();
+        webview.take_screenshot(None, move |result| {
+            let image = match result {
+                Ok(image) => image,
+                Err(e) => {
+                    warn!("Screenshot failed: {e:?}");
+                    return;
+                }
+            };
+            let (w, h) = (image.width(), image.height());
+            let raw = image.into_raw();
+            let (x0, y0, cw, ch) = match area {
+                Some([x, y, aw, ah]) => {
+                    let x0 = (x.max(0.0) as u32).min(w.saturating_sub(1));
+                    let y0 = (y.max(0.0) as u32).min(h.saturating_sub(1));
+                    let cw = (aw.round() as u32).clamp(1, w - x0);
+                    let ch = (ah.round() as u32).clamp(1, h - y0);
+                    (x0, y0, cw, ch)
+                }
+                None => (0, 0, w, h),
+            };
+            let mut pixels = Vec::with_capacity((cw * ch * 4) as usize);
+            for row in y0..y0 + ch {
+                let start = ((row * w + x0) * 4) as usize;
+                pixels.extend_from_slice(&raw[start..start + (cw * 4) as usize]);
+            }
+            let saved = save_screenshot(&pixels, cw, ch);
+            let copied = arboard::Clipboard::new()
+                .and_then(|mut c| {
+                    c.set_image(arboard::ImageData {
+                        width: cw as usize,
+                        height: ch as usize,
+                        bytes: std::borrow::Cow::Borrowed(&pixels),
+                    })
+                })
+                .is_ok();
+            let (title, body, action) = match &saved {
+                Ok(path) => (
+                    "Screenshot saved",
+                    format!(
+                        "{}{} · {cw} × {ch}",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        if copied {
+                            " · copied to the clipboard"
+                        } else {
+                            ""
+                        }
+                    ),
+                    toast::ToastAction::ShowScreenshot,
+                ),
+                Err(e) => (
+                    "Screenshot couldn't be saved",
+                    if copied {
+                        format!("It's on the clipboard. ({e})")
+                    } else {
+                        e.clone()
+                    },
+                    toast::ToastAction::Info,
+                ),
+            };
+            if let Ok(path) = saved {
+                *last.borrow_mut() = Some(path);
+            }
+            toasts
+                .borrow_mut()
+                .push(toast::Toast::new(title, body, action));
+            waker();
+        });
+    }
+
+    /// Updates, page sources, queued toasts, reader mode and per-site zoom (each frame).
+    fn extras_sync(&self) {
+        // Update check.
+        let update = self.update_result.lock().ok().and_then(|mut s| s.take());
+        if let Some((manual, result)) = update {
+            let skipped = self.settings.borrow().skipped_version.clone();
+            match result {
+                Ok(Some((version, url))) if manual || version != skipped => {
+                    self.toast_queue.borrow_mut().push(toast::Toast::new(
+                        format!("Lumox {version} is available"),
+                        format!(
+                            "You have {}. Lumox closes while the installer runs.",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        toast::ToastAction::InstallUpdate,
+                    ));
+                    *self.update_offer.borrow_mut() = Some((version, url));
+                }
+                Ok(_) if manual => self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    "Lumox is up to date",
+                    format!(
+                        "You have the newest version, {}.",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    toast::ToastAction::Info,
+                )),
+                Err(e) if manual => self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    "Couldn't check for updates",
+                    e,
+                    toast::ToastAction::Info,
+                )),
+                Err(e) => info!("Update check failed: {e}"),
+                Ok(_) => {}
+            }
+        }
+        if UPDATE_EXIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.shortcut_cmds.borrow_mut().push(Command::Exit);
+        }
+        // Page sources.
+        let sources: Vec<(String, Result<String, String>)> = self
+            .source_done
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for (url, result) in sources {
+            match result {
+                Ok(text) => self.open_tab(extra_pages::source_page(&url, &text)),
+                Err(e) => self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    "Couldn't load the page source",
+                    e,
+                    toast::ToastAction::Info,
+                )),
+            }
+        }
+        // Toasts raised elsewhere.
+        let queued: Vec<toast::Toast> = self.toast_queue.borrow_mut().drain(..).collect();
+        if let Some(t) = queued.into_iter().last() {
+            if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                chrome.show_toast(t);
+            }
+        }
+        // Reader badge and per-site zoom for the active page.
+        let Some(webview) = self.focused_webview() else {
+            return;
+        };
+        let Some(key) = self.tab_key(&webview) else {
+            return;
+        };
+        let url = webview.url();
+        let reader = {
+            let mut readers = self.reader_on.borrow_mut();
+            let on = readers
+                .get(&key)
+                .is_some_and(|u| url.as_ref().is_some_and(|now| now.as_str() == u));
+            if !on {
+                readers.remove(&key);
+            }
+            on
+        };
+        let host = url
+            .as_ref()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_string())
+            });
+        let default = self.settings.borrow().default_zoom;
+        let mut badge = None;
+        if let Some(host) = host {
+            let zoom = webview.page_zoom();
+            let seen = self.zoom_seen.borrow().get(&key).cloned();
+            match seen {
+                Some((h, z)) if h == host => {
+                    if (z - zoom).abs() > 0.005 {
+                        // The user zoomed: remember it for the site.
+                        let pct = (zoom * 100.0).round() as u32;
+                        let mut s = self.settings.borrow_mut();
+                        s.site_zoom.retain(|(x, _)| *x != host);
+                        if pct != default {
+                            s.site_zoom.push((host.clone(), pct));
+                        }
+                        self.zoom_seen
+                            .borrow_mut()
+                            .insert(key, (host.clone(), zoom));
+                    }
+                }
+                _ => {
+                    // A new site in this tab: its remembered zoom (or the default).
+                    let pct = self
+                        .settings
+                        .borrow()
+                        .site_zoom
+                        .iter()
+                        .find(|(x, _)| *x == host)
+                        .map(|(_, p)| *p)
+                        .unwrap_or(default);
+                    let z = pct as f32 / 100.0;
+                    if (zoom - z).abs() > 0.005 {
+                        webview.set_page_zoom(z);
+                    }
+                    self.zoom_seen.borrow_mut().insert(key, (host.clone(), z));
+                }
+            }
+            let now = (webview.page_zoom() * 100.0).round() as u32;
+            if now != default {
+                badge = Some(now);
+            }
+        }
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.reader_active = reader;
+            chrome.zoom_badge = badge;
         }
     }
 
@@ -2527,6 +2763,7 @@ impl Lumox {
         self.dev_sync();
         self.shortcut_sync();
         self.hls_sync();
+        self.extras_sync();
         self.geo.poll();
 
         let split_key_now = self.split_key();
@@ -2593,6 +2830,7 @@ impl Lumox {
             ui::apply_theme(settings.palette, settings.glow, settings.effective_motion());
             newtab::set_motion(settings.effective_motion());
             newtab::set_engine(settings.search_engine);
+            newtab::set_custom_engines(&settings.custom_engines);
             ui::set_glass(settings.glass_blur);
             ui::set_glass_on(!settings.efficient());
             ui::set_theme(settings.theme);
@@ -2600,7 +2838,7 @@ impl Lumox {
             if let Some(webview) = &focused {
                 let location = match webview.url() {
                     Some(url) if newtab::is_new_tab(&url) => String::new(),
-                    Some(url) => url.to_string(),
+                    Some(url) => extra_pages::display_url(&url).unwrap_or_else(|| url.to_string()),
                     None => String::new(),
                 };
                 chrome.set_location(&location);
@@ -3239,6 +3477,167 @@ impl Lumox {
                 }
                 // Cancel: the request is dropped, and Servo shows the page's 401.
             }
+            Command::CheckUpdates(manual) => {
+                let out = self.update_result.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    let result = updates::check(env!("CARGO_PKG_VERSION"));
+                    if let Ok(mut slot) = out.lock() {
+                        *slot = Some((manual, result));
+                    }
+                    waker();
+                });
+            }
+            Command::InstallUpdate => {
+                let Some((version, url)) = self.update_offer.borrow_mut().take() else {
+                    return;
+                };
+                self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    format!("Downloading Lumox {version}…"),
+                    "The installer opens when it's ready, and Lumox closes so it can update.",
+                    toast::ToastAction::Info,
+                ));
+                let out = self.update_result.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    match updates::download(&url, &version) {
+                        Ok(path) => {
+                            if std::process::Command::new(&path).spawn().is_ok() {
+                                // Close Lumox so the installer can replace it.
+                                UPDATE_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut slot) = out.lock() {
+                                *slot = Some((true, Err(format!("Download failed: {e}"))));
+                            }
+                        }
+                    }
+                    waker();
+                });
+            }
+            Command::OpenPendingApp => {
+                if let Some(url) = self.pending_app.borrow_mut().take() {
+                    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+                    {
+                        let mut s = self.settings.borrow_mut();
+                        if !scheme.is_empty() && !s.external_allowed.contains(&scheme) {
+                            s.external_allowed.push(scheme);
+                        }
+                    }
+                    open_with_windows(&url);
+                }
+            }
+            Command::ToggleReader => {
+                let Some(webview) = self.focused_webview() else {
+                    return;
+                };
+                let key = self.tab_key(&webview);
+                let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
+                let readers = self.reader_on.clone();
+                let toasts = self.toast_queue.clone();
+                let waker = self.window_waker();
+                webview.evaluate_javascript(
+                    extra_pages::READER_JS,
+                    move |r: Result<servo::JSValue, servo::JavaScriptEvaluationError>| {
+                        let state = match r {
+                            Ok(servo::JSValue::String(s)) => s,
+                            _ => String::new(),
+                        };
+                        if let Some(key) = key {
+                            match state.as_str() {
+                                "on" => {
+                                    readers.borrow_mut().insert(key, url);
+                                }
+                                "none" => {
+                                    readers.borrow_mut().remove(&key);
+                                    toasts.borrow_mut().push(toast::Toast::new(
+                                        "No article on this page",
+                                        "Reader mode works on pages with a main article, like news stories and blog posts.",
+                                        toast::ToastAction::Info,
+                                    ));
+                                }
+                                _ => {
+                                    readers.borrow_mut().remove(&key);
+                                }
+                            }
+                        }
+                        waker();
+                    },
+                );
+            }
+            Command::ViewSource => {
+                let Some(url) = self.focused_webview().and_then(|w| w.url()) else {
+                    return;
+                };
+                let url = match extra_pages::crashed_url(&url) {
+                    Some(original) => original,
+                    None if matches!(url.scheme(), "http" | "https") => url.to_string(),
+                    None => return,
+                };
+                let out = self.source_done.clone();
+                let waker = self.window_waker();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<String, String> {
+                        let agent: ureq::Agent = ureq::Agent::config_builder()
+                            .timeout_global(Some(Duration::from_secs(20)))
+                            .build()
+                            .into();
+                        let bytes = agent
+                            .get(&url)
+                            .header(
+                                "User-Agent",
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.8",
+                            )
+                            .call()
+                            .map_err(|e| e.to_string())?
+                            .into_body()
+                            .with_config()
+                            .limit(8 * 1024 * 1024)
+                            .read_to_vec()
+                            .map_err(|e| e.to_string())?;
+                        Ok(String::from_utf8_lossy(&bytes).into_owned())
+                    })();
+                    if let Ok(mut q) = out.lock() {
+                        q.push((url, result));
+                    }
+                    waker();
+                });
+            }
+            Command::Screenshot(area) => {
+                let Some(webview) = self.focused_webview() else {
+                    return;
+                };
+                if area {
+                    webview.evaluate_javascript(extra_pages::SHOT_PICKER_JS, |_| {});
+                } else {
+                    self.capture(&webview, None);
+                }
+            }
+            Command::ShowScreenshot => {
+                if let Some(path) = self.last_screenshot.borrow().clone() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
+            }
+            Command::ResetZoom => {
+                if let Some(webview) = self.focused_webview() {
+                    let host = webview
+                        .url()
+                        .and_then(|u| {
+                            u.host_str()
+                                .map(|h| h.trim_start_matches("www.").to_string())
+                        })
+                        .unwrap_or_default();
+                    self.settings
+                        .borrow_mut()
+                        .site_zoom
+                        .retain(|(h, _)| *h != host);
+                    let zoom = self.settings.borrow().default_zoom as f32 / 100.0;
+                    webview.set_page_zoom(zoom);
+                }
+            }
             Command::FocusTabKey(key) => {
                 let index = self.tabs.borrow().iter().position(|t| t.key == key);
                 if let Some(index) = index {
@@ -3299,6 +3698,7 @@ impl Lumox {
             match named {
                 NamedKey::F5 | NamedKey::BrowserRefresh if !repeat => self.run(Command::Reload),
                 NamedKey::F6 if !repeat => self.chrome.borrow_mut().focus_location(),
+                NamedKey::F9 if !repeat => self.run(Command::ToggleReader),
                 NamedKey::F11 if !repeat => self.toggle_fullscreen(),
                 NamedKey::F12 if !repeat => {
                     let mut chrome = self.chrome.borrow_mut();
@@ -3358,6 +3758,8 @@ impl Lumox {
             'f' => self.run(Command::OpenFind),
             'k' => self.run(Command::OpenPalette),
             's' if shift => self.run(Command::ToggleSplit),
+            'x' if shift => self.run(Command::Screenshot(true)),
+            'u' if !shift => self.run(Command::ViewSource),
             _ => return false,
         }
         self.window.request_redraw();
@@ -4285,8 +4687,58 @@ impl WebViewDelegate for Lumox {
         }
     }
 
-    fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
+    /// A page crashed: show Lumox's crash page (Reload / Go back) in its tab.
+    fn notify_crashed(&self, webview: WebView, reason: String, _: Option<String>) {
         warn!("A tab crashed: {reason}");
+        let original = webview
+            .url()
+            .map(|u| extra_pages::crashed_url(&u).unwrap_or_else(|| u.to_string()))
+            .unwrap_or_default();
+        let on_page = Url::parse(&original)
+            .map(|u| matches!(u.scheme(), "http" | "https" | "file"))
+            .unwrap_or(false);
+        if !on_page {
+            return;
+        }
+        webview.load(extra_pages::crash_page(&original, &reason));
+        self.window.request_redraw();
+    }
+
+    /// Links for other apps (mailto:, steam:, zoommtg:…) go to Windows.
+    fn request_navigation(&self, _webview: WebView, request: servo::NavigationRequest) {
+        let scheme = request.url.scheme().to_ascii_lowercase();
+        let web = matches!(
+            scheme.as_str(),
+            "http" | "https" | "data" | "blob" | "about" | "file" | "javascript" | "ws" | "wss"
+        );
+        if web {
+            request.allow();
+            return;
+        }
+        let url = request.url.to_string();
+        request.deny();
+        // Never hand script-ish or local schemes to the shell.
+        if matches!(
+            scheme.as_str(),
+            "vbscript" | "ms-msdt" | "search-ms" | "ms-officecmd" | "shell"
+        ) || url.len() > 2048
+        {
+            warn!("Blocked a {scheme}: link");
+            return;
+        }
+        if self.settings.borrow().external_allowed.contains(&scheme) {
+            open_with_windows(&url);
+            return;
+        }
+        *self.pending_app.borrow_mut() = Some(url);
+        self.toast_queue.borrow_mut().push(toast::Toast::new(
+            format!("Open this {scheme}: link in its app?"),
+            format!(
+                "The page wants to open an app on your computer. Lumox will remember your answer for {scheme}: links (Settings › System)."
+            ),
+            toast::ToastAction::OpenApp,
+        ));
+        self.window.request_redraw();
     }
 
     /// Shields: every network request passes through here before it is made.
@@ -4486,8 +4938,19 @@ impl WebViewDelegate for Lumox {
                 .collect();
             let id = self.hls_next.get();
             self.hls_next.set(id + 1);
-            let held = load.intercept(WebResourceResponse::new(url.clone()));
-            self.hls_loads.borrow_mut().insert(id, held);
+            let mut held = load.intercept(WebResourceResponse::new(url.clone()));
+            let complete: Box<dyn FnOnce(Result<Vec<u8>, String>)> =
+                Box::new(move |result| match result {
+                    Ok(body) => {
+                        held.send_body_data(body);
+                        held.finish();
+                    }
+                    Err(e) => {
+                        warn!("HLS playlist couldn't be loaded: {e}");
+                        held.cancel();
+                    }
+                });
+            self.hls_loads.borrow_mut().insert(id, complete);
             let done = self.hls_done.clone();
             let waker = self.window_waker();
             std::thread::spawn(move || {
@@ -4694,6 +5157,14 @@ impl ApplicationHandler<WakerEvent> for App {
             hls_loads: RefCell::new(HashMap::new()),
             hls_done: Arc::new(Mutex::new(Vec::new())),
             hls_next: Cell::new(0),
+            update_result: Arc::new(Mutex::new(None)),
+            update_offer: RefCell::new(None),
+            pending_app: RefCell::new(None),
+            toast_queue: Rc::new(RefCell::new(Vec::new())),
+            last_screenshot: Rc::new(RefCell::new(None)),
+            reader_on: Rc::new(RefCell::new(HashMap::new())),
+            zoom_seen: RefCell::new(HashMap::new()),
+            source_done: Arc::new(Mutex::new(Vec::new())),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {
@@ -4771,6 +5242,9 @@ impl ApplicationHandler<WakerEvent> for App {
                 }
             }
             lumox.activate(0);
+        }
+        if lumox.settings.borrow().check_updates && storage::mode() == storage::Mode::Normal {
+            lumox.run(Command::CheckUpdates(false));
         }
 
         *self = App::Running(lumox);
@@ -4964,4 +5438,61 @@ fn shortcut_host(url: &str) -> String {
                 .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
         })
         .unwrap_or_default()
+}
+
+/// Set by the updater thread once the installer is running: close Lumox.
+static UPDATE_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hand a link for another app (mailto:, steam:…) to Windows.
+fn open_with_windows(url: &str) {
+    #[cfg(windows)]
+    {
+        // `explorer <url>` opens the registered app without a console window.
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = url;
+}
+
+/// Save RGBA pixels as a PNG in Pictures\Lumox Screenshots.
+fn save_screenshot(pixels: &[u8], width: u32, height: u32) -> Result<std::path::PathBuf, String> {
+    let base = std::env::var_os("USERPROFILE")
+        .map(|p| std::path::PathBuf::from(p).join("Pictures"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let folder = base.join("Lumox Screenshots");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = history::local_time(secs);
+    let mut path = folder.join(format!(
+        "Lumox {:04}-{:02}-{:02} {:02}.{:02}.{:02}.png",
+        t.year,
+        t.month,
+        t.day_of_month,
+        t.hour,
+        t.minute,
+        secs % 60
+    ));
+    let mut n = 2;
+    while path.exists() {
+        path.set_file_name(format!(
+            "Lumox {:04}-{:02}-{:02} {:02}.{:02}.{:02} ({n}).png",
+            t.year,
+            t.month,
+            t.day_of_month,
+            t.hour,
+            t.minute,
+            secs % 60
+        ));
+        n += 1;
+    }
+    let image = image::RgbaImage::from_raw(width, height, pixels.to_vec())
+        .ok_or_else(|| "The capture was empty".to_string())?;
+    image
+        .save_with_format(&path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(path)
 }

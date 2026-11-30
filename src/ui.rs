@@ -105,6 +105,22 @@ pub enum Command {
     AuthAnswer(crate::auth::AuthOutcome),
     /// Bring the tab with this key to the front (from a site notification).
     FocusTabKey(u64),
+    /// Look for a new release (true: the user asked, so say if there's none).
+    CheckUpdates(bool),
+    /// Download and run the release the update toast offered.
+    InstallUpdate,
+    /// Open the app-link (mailto:, steam:…) the toast asked about.
+    OpenPendingApp,
+    /// Reader mode on/off for the current page.
+    ToggleReader,
+    /// Open the current page's source in a new tab.
+    ViewSource,
+    /// Capture the page: false = what's visible, true = drag to choose an area.
+    Screenshot(bool),
+    /// Show the last screenshot in Explorer.
+    ShowScreenshot,
+    /// Back to the default zoom for this site.
+    ResetZoom,
     /// Forget a site's answer so it asks again.
     ForgetPermission(String, String),
     /// Download this address.
@@ -305,6 +321,10 @@ pub struct Chrome {
     toast_rect: Rect,
     /// The HTTP sign-in dialog, while a page waits for credentials.
     pub auth: Option<crate::auth::AuthPrompt>,
+    /// Address bar extras for the active page: reader mode on, and its zoom
+    /// when it differs from the default.
+    pub reader_active: bool,
+    pub zoom_badge: Option<u32>,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -403,6 +423,8 @@ impl Chrome {
             toast: None,
             toast_rect: Rect::NOTHING,
             auth: None,
+            reader_active: false,
+            zoom_badge: None,
             devtools: Default::default(),
         }
     }
@@ -918,6 +940,8 @@ impl Chrome {
             toast_rect,
             devtools,
             auth,
+            reader_active,
+            zoom_badge,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1105,7 +1129,15 @@ impl Chrome {
                             focus_location_next_frame,
                             loading,
                             bookmarked,
+                            *zoom_badge,
+                            *reader_active,
                         );
+                        if out.reader_clicked {
+                            commands.push(Command::ToggleReader);
+                        }
+                        if out.zoom_clicked {
+                            commands.push(Command::ResetZoom);
+                        }
                         let now_focused = ui.memory(|m| m.has_focus(Id::new("lumox_location")));
                         if *location != before && *location_dirty {
                             let time = ui.input(|i| i.time);
@@ -1329,6 +1361,9 @@ impl Chrome {
                             *welcome_open = true;
                         }
                         Some(SettingsAction::OpenPage(k)) => commands.push(Command::OpenPage(k)),
+                        Some(SettingsAction::CheckUpdates) => {
+                            commands.push(Command::CheckUpdates(true))
+                        }
                         Some(SettingsAction::OpenPasswords) => {
                             commands.push(Command::OpenPasswords)
                         }
@@ -2871,6 +2906,8 @@ fn address_bar(
     focus_next_frame: &mut bool,
     loading: bool,
     bookmarked: Option<bool>,
+    zoom_badge: Option<u32>,
+    reader_active: bool,
 ) -> AddressOut {
     let height = 42.0;
     // Leave room for shield, extensions, downloads, profile and menu.
@@ -2890,6 +2927,8 @@ fn address_bar(
         star_clicked: false,
         lock_anchor: pos2(lock_rect.left(), rect.bottom() + 10.0),
         star_anchor: pos2(star_rect.right(), rect.bottom() + 10.0),
+        reader_clicked: false,
+        zoom_clicked: false,
     };
     let painter = ui.painter_at(rect.expand(16.0));
     let radius = height / 2.0;
@@ -3028,8 +3067,101 @@ fn address_bar(
             Color32::from_rgb(82, 82, 91),
         );
     }
+    // Reader mode (book) and the zoom badge, left of the star, on web pages.
+    let mut right = 46.0;
+    let on_page = (location.starts_with("https://") || location.starts_with("http://"))
+        && !*location_dirty
+        && !focused;
+    if on_page {
+        let book = star_rect.translate(vec2(-32.0, 0.0));
+        let r = ui
+            .interact(book, Id::new("lumox_reader"), Sense::click())
+            .on_hover_text(if reader_active {
+                "Leave reader mode (F9)"
+            } else {
+                "Reader mode (F9)"
+            });
+        let cyan = Color32::from_rgb(103, 232, 249);
+        if r.hovered() || reader_active {
+            painter.rect_filled(
+                book,
+                CornerRadius::same(14),
+                if reader_active {
+                    with_alpha(cyan, 30)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                },
+            );
+        }
+        let ink = if reader_active {
+            cyan
+        } else if r.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(161, 161, 170)
+        };
+        // An open book: two pages meeting at the spine.
+        let c = book.center();
+        let st = Stroke::new(1.5_f32, ink);
+        painter.add(egui::Shape::line(
+            vec![
+                c + vec2(0.0, -4.5),
+                c + vec2(-3.0, -6.0),
+                c + vec2(-8.0, -6.0),
+                c + vec2(-8.0, 5.0),
+                c + vec2(-3.0, 5.0),
+                c + vec2(0.0, 6.5),
+            ],
+            st,
+        ));
+        painter.add(egui::Shape::line(
+            vec![
+                c + vec2(0.0, -4.5),
+                c + vec2(3.0, -6.0),
+                c + vec2(8.0, -6.0),
+                c + vec2(8.0, 5.0),
+                c + vec2(3.0, 5.0),
+                c + vec2(0.0, 6.5),
+            ],
+            st,
+        ));
+        painter.line_segment([c + vec2(0.0, -4.5), c + vec2(0.0, 6.5)], st);
+        out.reader_clicked = r.clicked();
+        right += 32.0;
+        if let Some(pct) = zoom_badge {
+            let label = format!("{pct}%");
+            let w = painter
+                .layout_no_wrap(label.clone(), FontId::monospace(11.5), Color32::WHITE)
+                .size()
+                .x
+                + 18.0;
+            let badge = Rect::from_center_size(
+                pos2(book.left() - 6.0 - w / 2.0, rect.center().y),
+                vec2(w, 24.0),
+            );
+            let z = ui
+                .interact(badge, Id::new("lumox_zoom_badge"), Sense::click())
+                .on_hover_text("Zoom for this site · click to reset");
+            let violet = Color32::from_rgb(167, 139, 250);
+            painter.rect(
+                badge,
+                CornerRadius::same(12),
+                with_alpha(violet, if z.hovered() { 46 } else { 26 }),
+                Stroke::new(1.0_f32, with_alpha(violet, 120)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(11.5),
+                Color32::from_rgb(221, 214, 254),
+            );
+            out.zoom_clicked = z.clicked();
+            right += w + 8.0;
+        }
+    }
     // The text field: exactly one line tall, centred, starting after the icon.
-    let right = 46.0;
     let inner = Rect::from_min_max(
         pos2(rect.left() + 40.0, rect.center().y - 10.0),
         pos2(rect.right() - right, rect.center().y + 10.0),
@@ -3104,6 +3236,8 @@ struct AddressOut {
     star_clicked: bool,
     lock_anchor: Pos2,
     star_anchor: Pos2,
+    reader_clicked: bool,
+    zoom_clicked: bool,
 }
 
 /// A five-pointed star, filled when `fill` is set.

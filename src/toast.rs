@@ -22,6 +22,12 @@ pub enum ToastAction {
     Open(u64),
     /// Just information: "Got it".
     Info,
+    /// A new release: "Update now".
+    InstallUpdate,
+    /// A link for another app (steam:, zoommtg:…): "Open app".
+    OpenApp,
+    /// A screenshot was saved: "Show in folder".
+    ShowScreenshot,
 }
 
 pub struct Toast {
@@ -183,7 +189,10 @@ pub fn show(
                 11.0,
                 Color32::from_rgba_unmultiplied(167, 139, 250, 120),
             );
-            if matches!(toast.action, ToastAction::Open(_) | ToastAction::Info) {
+            if !matches!(
+                toast.action,
+                ToastAction::Restart | ToastAction::ReloadTabs | ToastAction::InstallUpdate
+            ) {
                 // A bell (notifications) or an "i" (information).
                 let w = Stroke::new(2.0_f32, Color32::WHITE);
                 if matches!(toast.action, ToastAction::Open(_)) {
@@ -236,6 +245,9 @@ pub fn show(
                 ToastAction::ReloadTabs => "Reload tabs",
                 ToastAction::Open(_) => "Show",
                 ToastAction::Info => "Got it",
+                ToastAction::InstallUpdate => "Update now",
+                ToastAction::OpenApp => "Open app",
+                ToastAction::ShowScreenshot => "Show in folder",
             };
             let font = FontId::new(12.5, semibold());
             let lw = painter
@@ -340,6 +352,9 @@ pub fn show(
                         ToastAction::ReloadTabs => commands.push(Command::ReloadAllTabs),
                         ToastAction::Open(key) => commands.push(Command::FocusTabKey(key)),
                         ToastAction::Info => {}
+                        ToastAction::InstallUpdate => commands.push(Command::InstallUpdate),
+                        ToastAction::OpenApp => commands.push(Command::OpenPendingApp),
+                        ToastAction::ShowScreenshot => commands.push(Command::ShowScreenshot),
                     }
                     toast.leave(now);
                 } else if later_r.clicked() || close_r.clicked() {

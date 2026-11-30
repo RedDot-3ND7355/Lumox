@@ -47,13 +47,13 @@ const KEYWORDS: [&str; 17] = [
     "theme colour color rim glow motion glass blur tab layout",
     "ad block adblock tracker filter easylist easyprivacy fanboy acceptable custom pop-up popup smooth scroll neon controls miner crypto dark mode cookie banner tracking link cleaner zapper element colour color picker eyedropper",
     "user scripts greasemonkey tampermonkey userscript javascript",
-    "search engine duckduckgo google bing brave",
+    "search engine duckduckgo google bing brave keyword shortcut custom",
     "default browser",
     "startup start continue session page",
     "language spell translate",
     "download location folder",
-    "accessibility zoom motion focus",
-    "system cpu priority proxy hardware acceleration",
+    "accessibility zoom motion focus site zoom",
+    "system cpu priority proxy hardware acceleration update version app links mailto",
     "reset defaults restore",
     "extensions",
     "about version servo licence license credits welcome error log logging diagnostics bug report",
@@ -70,6 +70,9 @@ pub struct SettingsPage {
     /// The user script being edited.
     script_edit: Option<usize>,
     script_note: Option<String>,
+    /// New search engine being typed: name, keyword, address.
+    engine_draft: [String; 3],
+    engine_error: Option<String>,
 }
 
 pub enum SettingsAction {
@@ -77,6 +80,7 @@ pub enum SettingsAction {
     ShowWelcome,
     OpenPage(PageKind),
     OpenPasswords,
+    CheckUpdates,
 }
 
 impl SettingsPage {
@@ -957,6 +961,108 @@ impl SettingsPage {
                         true,
                     );
                 });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    let builtin: Vec<String> = ENGINES
+                        .iter()
+                        .zip(crate::newtab::ENGINE_KEYWORDS)
+                        .map(|(e, k)| format!("{k} → {}", e.0))
+                        .collect();
+                    row(
+                        ui,
+                        "Keywords",
+                        &format!(
+                            "Type a keyword, a space, then your search. Built in: {}",
+                            builtin.join(" · ")
+                        ),
+                        s.custom_engines.is_empty(),
+                        |_| {},
+                    );
+                    let mut remove = None;
+                    let count = s.custom_engines.len();
+                    for (k, e) in s.custom_engines.iter().enumerate() {
+                        row(
+                            ui,
+                            &format!("{}  ·  {}", e.keyword, e.name),
+                            &e.url,
+                            k + 1 == count,
+                            |ui| {
+                                if pill(ui, "Remove", true) {
+                                    remove = Some(k);
+                                }
+                            },
+                        );
+                    }
+                    if let Some(k) = remove {
+                        s.custom_engines.remove(k);
+                    }
+                });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    ui.add_space(15.0);
+                    ui.label(
+                        RichText::new("Add a search engine")
+                            .size(14.0)
+                            .color(Color32::from_rgb(244, 244, 245)),
+                    );
+                    ui.add_space(10.0);
+                    let [name, keyword, address] = &mut self.engine_draft;
+                    ui.horizontal(|ui| {
+                        text_field(ui, "lumox_engine_name", name, "Name (Wikipedia)", 180.0);
+                        ui.add_space(8.0);
+                        text_field(ui, "lumox_engine_key", keyword, "Keyword (w)", 110.0);
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let wide = (ui.available_width() - 90.0).max(240.0);
+                        text_field(
+                            ui,
+                            "lumox_engine_url",
+                            address,
+                            "https://en.wikipedia.org/w/index.php?search=%s",
+                            wide,
+                        );
+                        ui.add_space(8.0);
+                        if pill(ui, "Add", true) {
+                            let key = keyword.trim().to_lowercase();
+                            let url = address.trim().to_string();
+                            self.engine_error = if name.trim().is_empty() {
+                                Some("Give it a name.".into())
+                            } else if key.is_empty() || key.contains(' ') {
+                                Some("The keyword must be one word.".into())
+                            } else if crate::newtab::ENGINE_KEYWORDS.contains(&key.as_str())
+                                || s.custom_engines.iter().any(|e| e.keyword == key)
+                            {
+                                Some(format!("\"{key}\" is already used."))
+                            } else if !(url.starts_with("https://") || url.starts_with("http://"))
+                                || !url.contains("%s")
+                            {
+                                Some("The address must start with https:// and contain %s where the search goes.".into())
+                            } else {
+                                None
+                            };
+                            if self.engine_error.is_none() {
+                                s.custom_engines.push(crate::settings::SearchEngine {
+                                    name: name.trim().to_string(),
+                                    keyword: key,
+                                    url,
+                                });
+                                name.clear();
+                                keyword.clear();
+                                address.clear();
+                            }
+                        }
+                    });
+                    if let Some(e) = &self.engine_error {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(e)
+                                .size(12.5)
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                    ui.add_space(15.0);
+                });
             }
             "Default browser" => {
                 card(ui, |ui| {
@@ -1100,6 +1206,34 @@ impl SettingsPage {
                     );
                     row(ui, "Highlight the focused object", "", true, soon);
                 });
+                if !s.site_zoom.is_empty() {
+                    ui.add_space(14.0);
+                    card(ui, |ui| {
+                        row(
+                            ui,
+                            "Zoom per site",
+                            "Ctrl + / Ctrl − on a site is remembered for that site",
+                            false,
+                            |ui| {
+                                if pill(ui, "Reset all", true) {
+                                    s.site_zoom.clear();
+                                }
+                            },
+                        );
+                        let mut remove = None;
+                        let count = s.site_zoom.len();
+                        for (k, (site, pct)) in s.site_zoom.iter().enumerate() {
+                            row(ui, site, &format!("{pct}%"), k + 1 == count, |ui| {
+                                if pill(ui, "Reset", true) {
+                                    remove = Some(k);
+                                }
+                            });
+                        }
+                        if let Some(k) = remove {
+                            s.site_zoom.remove(k);
+                        }
+                    });
+                }
             }
             "System" => {
                 card(ui, |ui| {
@@ -1135,6 +1269,50 @@ impl SettingsPage {
                             }
                         },
                     );
+                });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    toggle_row(
+                        ui,
+                        "Check for updates",
+                        "Look for a new Lumox release when it starts",
+                        "lumox_set_updates",
+                        &mut s.check_updates,
+                        false,
+                    );
+                    row(
+                        ui,
+                        &format!("Lumox {}", env!("CARGO_PKG_VERSION")),
+                        "Servo 0.8",
+                        true,
+                        |ui| {
+                            if pill(ui, "Check now", true) {
+                                action = Some(SettingsAction::CheckUpdates);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Apps that open links",
+                        "Links like mailto: or steam: open their app without asking",
+                        s.external_allowed.is_empty(),
+                        |_| {},
+                    );
+                    let mut remove = None;
+                    let count = s.external_allowed.len();
+                    for (k, scheme) in s.external_allowed.iter().enumerate() {
+                        row(ui, &format!("{scheme}:"), "", k + 1 == count, |ui| {
+                            if pill(ui, "Ask first", true) {
+                                remove = Some(k);
+                            }
+                        });
+                    }
+                    if let Some(k) = remove {
+                        s.external_allowed.remove(k);
+                    }
                 });
             }
             "Reset settings" => {

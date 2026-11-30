@@ -605,7 +605,11 @@ fn context_menu(
         extras.push(("Print…".into(), Command::OpenPrint));
         extras.push(("Hide an element…".into(), Command::Zap));
         extras.push(("Pick a colour…".into(), Command::PickColor));
-        let _ = url;
+        if url.starts_with("http") {
+            extras.push(("Reader mode".into(), Command::ToggleReader));
+            extras.push(("Screenshot…".into(), Command::Screenshot(true)));
+            extras.push(("View page source".into(), Command::ViewSource));
+        }
     }
     // DevTools on the element under the menu (Ctrl+Shift+C picks one instead).
     extras.push((

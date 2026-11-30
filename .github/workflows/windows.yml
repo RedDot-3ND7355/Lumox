@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Publishing releases (for Lumox's update check) needs write access.
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -208,3 +212,22 @@ jobs:
         with:
           name: lumox-setup
           path: installer/target/release/LumoxSetup.exe
+
+      # Lumox checks GitHub releases for updates: publish each version's
+      # installer as a pre-release (re-uploaded when the same version builds again).
+      - name: Publish release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/lumox-step2'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $tag = "v$version"
+          $setup = "installer/target/release/LumoxSetup.exe"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $setup --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "Lumox $version" --notes "Lumox $version (built from $env:GITHUB_SHA)."
+          } else {
+            gh release upload $tag $setup --repo $env:GITHUB_REPOSITORY --clobber
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing $tag failed" }

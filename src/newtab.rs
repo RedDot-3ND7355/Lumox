@@ -110,6 +110,44 @@ pub fn set_engine(index: u8) {
     );
 }
 
+/// Address-bar keywords for the built-in engines ("g cats" searches Google).
+pub const ENGINE_KEYWORDS: [&str; 4] = ["d", "g", "b", "br"];
+
+/// User-added engines: (keyword, search address with %s).
+static CUSTOM_ENGINES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_custom_engines(list: &[crate::settings::SearchEngine]) {
+    if let Ok(mut c) = CUSTOM_ENGINES.lock() {
+        *c = list
+            .iter()
+            .filter(|e| !e.keyword.trim().is_empty() && e.url.contains("%s"))
+            .map(|e| (e.keyword.trim().to_lowercase(), e.url.trim().to_string()))
+            .collect();
+    }
+}
+
+/// "keyword words…" → a search on that engine.
+fn keyword_search(text: &str) -> Option<Url> {
+    let (key, rest) = text.split_once(' ')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let key = key.to_lowercase();
+    if let Some(url) = CUSTOM_ENGINES
+        .lock()
+        .ok()
+        .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, u)| u.clone()))
+    {
+        return Url::parse(&url.replace("%s", &percent_encode(rest))).ok();
+    }
+    let i = ENGINE_KEYWORDS.iter().position(|k| *k == key)?;
+    let (_, base, param) = ENGINES[i];
+    let mut search = Url::parse(base).ok()?;
+    search.query_pairs_mut().append_pair(param, rest);
+    Some(search)
+}
+
 fn engine() -> (&'static str, &'static str, &'static str) {
     ENGINES[ENGINE.load(std::sync::atomic::Ordering::Relaxed) as usize]
 }
@@ -312,6 +350,9 @@ pub fn resolve_input(input: &str) -> Url {
         if matches!(url.scheme(), "http" | "https" | "data" | "file" | "about") {
             return url;
         }
+    }
+    if let Some(url) = keyword_search(text) {
+        return url;
     }
     let looks_like_host =
         !text.contains(' ') && (text.contains('.') || text.starts_with("localhost"));
