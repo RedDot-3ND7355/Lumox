@@ -23,6 +23,29 @@ pub fn signature(s: &Settings) -> String {
 }
 
 /// The scripts for the current settings.
+/// A built-in extension (or a user script) was turned off or changed: pages
+/// already open keep running the old script until they reload. Turning one
+/// on needs no reload (Lumox runs it in open pages right away).
+pub fn needs_reload(old: &Settings, new: &Settings) -> bool {
+    let script_gone = |o: &crate::settings::UserScriptEntry| {
+        o.enabled
+            && !new.user_scripts.iter().any(|n| {
+                n.enabled
+                    && n.code == o.code
+                    && n.matches == o.matches
+                    && n.run_at_end == o.run_at_end
+            })
+    };
+    (old.block_popups && (!new.block_popups || old.popup_level != new.popup_level))
+        || (old.neon_controls && !new.neon_controls)
+        || (old.offer_passwords && !new.offer_passwords)
+        || (old.dark_mode && (!new.dark_mode || old.dark_off_sites != new.dark_off_sites))
+        || (old.block_cookie_banners && !new.block_cookie_banners)
+        || (old.zapper && (!new.zapper || old.zapped.iter().any(|z| !new.zapped.contains(z))))
+        || (old.user_scripts_on
+            && (!new.user_scripts_on || old.user_scripts.iter().any(script_gone)))
+}
+
 pub fn scripts(s: &Settings) -> Vec<String> {
     let mut out = Vec::new();
     if s.block_popups {

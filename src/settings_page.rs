@@ -1208,7 +1208,7 @@ impl SettingsPage {
                     toggle_row(
                         ui,
                         "Error logging",
-                        "Saves lumox.log, servo.log and gst.log (media) for bug reports (the sites you visit are in them; private windows never log). Applies after restarting Lumox",
+                        "Saves lumox.log, servo.log and gst.log (media) for bug reports (the sites you visit are in them; private windows never log). Lumox offers to restart when you change it",
                         "lumox_set_error_log",
                         &mut s.error_log,
                         false,

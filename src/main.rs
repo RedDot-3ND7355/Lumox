@@ -43,6 +43,7 @@ mod storage;
 mod suggest;
 mod system;
 mod tabs;
+mod toast;
 mod ui;
 mod vault;
 mod wallet;
@@ -96,6 +97,8 @@ const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
 /// An address was given on the command line (skip restoring the last session).
 static EXPLICIT_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Started by "Restart Lumox": bring the last session's tabs back.
+static RESTORE_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> Result<(), Box<dyn Error>> {
     crash_log::install();
@@ -137,6 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--private" => mode = storage::Mode::Private,
             "--guest" => mode = storage::Mode::Guest,
             "--profile" => profile = args.next(),
+            "--restore" => RESTORE_SESSION.store(true, std::sync::atomic::Ordering::Relaxed),
             _ if address.is_none() => address = Some(arg),
             _ => {}
         }
@@ -452,6 +456,10 @@ struct Lumox {
     user_scripts: RefCell<Vec<Rc<servo::UserScript>>>,
     /// The settings the built-in extensions were last set up for.
     synced: RefCell<Option<Settings>>,
+    /// The settings Lumox started with (for "restart to apply").
+    startup_settings: Settings,
+    /// Which restart-only settings the last toast was about ("" = none).
+    restart_offered: RefCell<String>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
     /// Where the last smoothed wheel turn happened (device px in the page).
     smooth_point: Cell<Point2D<f32, DevicePixel>>,
@@ -1364,6 +1372,60 @@ impl Lumox {
     /// Set up the built-in extensions for the current settings: user scripts
     /// (pop-up blocker, neon controls) and the ad-block lists. `force`
     /// re-checks filter lists that may have finished downloading.
+    /// Settings that only take effect at startup: offer a restart (once per
+    /// change), and take the offer back if the setting is put back.
+    fn check_restart_needed(&self, settings: &Settings) {
+        let pending: Vec<&str> = [(
+            "Error logging",
+            settings.error_log != self.startup_settings.error_log,
+        )]
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| name)
+        .collect();
+        let key = pending.join(", ");
+        if *self.restart_offered.borrow() == key {
+            return;
+        }
+        *self.restart_offered.borrow_mut() = key.clone();
+        let Ok(mut chrome) = self.chrome.try_borrow_mut() else {
+            return;
+        };
+        if pending.is_empty() {
+            chrome.dismiss_toast(toast::ToastAction::Restart);
+        } else {
+            chrome.show_toast(toast::Toast::new(
+                "Restart to apply",
+                format!(
+                    "{key} changes the next time Lumox opens. Your tabs come back after the restart."
+                ),
+                toast::ToastAction::Restart,
+            ));
+        }
+    }
+
+    /// Restart Lumox in the same mode and profile, bringing the tabs back.
+    fn restart(&self) {
+        crash_log::note("Restart chosen (settings toast)");
+        self.shutdown();
+        if let Ok(exe) = std::env::current_exe() {
+            let mut args: Vec<String> = Vec::new();
+            match storage::mode() {
+                storage::Mode::Private => args.push("--private".into()),
+                storage::Mode::Guest => args.push("--guest".into()),
+                storage::Mode::Normal => args.push("--restore".into()),
+            }
+            if let Some(name) = storage::profile() {
+                args.push("--profile".into());
+                args.push(name);
+            }
+            if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
+                warn!("Couldn't restart Lumox: {e}");
+            }
+        }
+        std::process::exit(0);
+    }
+
     fn sync_extensions(&self, force: bool) {
         let settings = self.settings.borrow().clone();
         let previous = self.synced.borrow().clone();
@@ -1379,12 +1441,51 @@ impl Lumox {
             for script in current.drain(..) {
                 self.content.remove_script(script);
             }
-            for source in page_scripts::scripts(&settings) {
-                let script = Rc::new(servo::UserScript::new(source, None));
+            let sources = page_scripts::scripts(&settings);
+            for source in &sources {
+                let script = Rc::new(servo::UserScript::new(source.clone(), None));
                 self.content.add_script(script.clone());
                 current.push(script);
             }
+            drop(current);
+            if let Some(prev) = previous.as_ref() {
+                // Live: scripts just turned on run in the pages already open
+                // (each guards against running twice).
+                let before = page_scripts::scripts(prev);
+                let added: Vec<&String> = sources.iter().filter(|s| !before.contains(s)).collect();
+                if !added.is_empty() {
+                    for tab in self.tabs.borrow().iter() {
+                        if let Some(webview) = &tab.webview {
+                            for source in &added {
+                                webview.evaluate_javascript(source.as_str(), |_| {});
+                            }
+                        }
+                    }
+                }
+                // Turned off: open pages keep the old script until they reload.
+                if page_scripts::needs_reload(prev, &settings) {
+                    if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                        chrome.show_toast(toast::Toast::new(
+                            "Reload pages to finish",
+                            "New pages already use the change. Pages that are open keep the old behaviour until they reload.",
+                            toast::ToastAction::ReloadTabs,
+                        ));
+                    }
+                }
+            }
         }
+        // Default zoom applies to open pages too.
+        if let Some(prev) = previous.as_ref() {
+            if prev.default_zoom != settings.default_zoom {
+                let zoom = settings.default_zoom.clamp(25, 500) as f32 / 100.0;
+                for tab in self.tabs.borrow().iter() {
+                    if let Some(webview) = &tab.webview {
+                        webview.set_page_zoom(zoom);
+                    }
+                }
+            }
+        }
+        self.check_restart_needed(&settings);
         // Ad-block lists.
         use filter_lists::{Status, ACCEPTABLE_ADS, ANNOYANCES};
         let pending = Cell::new(false);
@@ -1742,6 +1843,14 @@ impl Lumox {
             Command::FreezeTab(index) => self.freeze(index),
             Command::OpenPasswords => self.chrome.borrow_mut().open_passwords(),
             Command::OpenHistory => self.chrome.borrow_mut().open_history(),
+            Command::Restart => self.restart(),
+            Command::ReloadAllTabs => {
+                for tab in self.tabs.borrow().iter() {
+                    if let Some(webview) = &tab.webview {
+                        webview.reload();
+                    }
+                }
+            }
             Command::Exit => {
                 crash_log::note("Exit chosen (close button or menu)");
                 self.shutdown();
@@ -3427,6 +3536,7 @@ impl ApplicationHandler<WakerEvent> for App {
         servo.setup_logging();
 
         let settings = Settings::load();
+        let startup_settings = settings.clone();
         let content = Rc::new(servo::UserContentManager::new(&servo));
         let lumox = Rc::new(Lumox {
             window,
@@ -3462,6 +3572,8 @@ impl ApplicationHandler<WakerEvent> for App {
             content,
             user_scripts: RefCell::new(Vec::new()),
             synced: RefCell::new(None),
+            startup_settings,
+            restart_offered: RefCell::new(String::new()),
             smooth: RefCell::new(smooth_scroll::SmoothScroll::default()),
             smooth_point: Cell::new(Point2D::zero()),
             lists_pending: Cell::new(false),
@@ -3495,8 +3607,9 @@ impl ApplicationHandler<WakerEvent> for App {
         };
         // Lumox didn't close cleanly last time: bring the tabs back.
         let marker = storage::data_dir().map(|d| d.join("running"));
-        let crashed =
-            storage::mode() == storage::Mode::Normal && marker.as_ref().is_some_and(|m| m.exists());
+        let crashed = storage::mode() == storage::Mode::Normal
+            && (marker.as_ref().is_some_and(|m| m.exists())
+                || RESTORE_SESSION.load(std::sync::atomic::Ordering::Relaxed));
         if let (Some(m), storage::Mode::Normal) = (&marker, storage::mode()) {
             let _ = std::fs::write(m, b"1");
         }

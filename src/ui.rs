@@ -164,6 +164,10 @@ pub enum Command {
     TabUsage(u64),
     /// Split view: send keys and toolbar actions to the right (true) or left pane.
     FocusPane(bool),
+    /// Restart Lumox (a setting that applies from the next start), tabs and all.
+    Restart,
+    /// Reload every open page (a built-in extension was turned off).
+    ReloadAllTabs,
 }
 
 /// Snapshot of one tab for drawing.
@@ -286,6 +290,9 @@ pub struct Chrome {
     page_fullscreen: bool,
     /// Middle-click autoscroll: where it started (logical px), while it's on.
     autoscroll: Option<Pos2>,
+    /// The floating neon toast (restart / reload notices), and where it is.
+    toast: Option<crate::toast::Toast>,
+    toast_rect: Rect,
 }
 
 /// The second pane of split view, for drawing.
@@ -379,6 +386,8 @@ impl Chrome {
             active_space: 0,
             page_fullscreen: false,
             autoscroll: None,
+            toast: None,
+            toast_rect: Rect::NOTHING,
         }
     }
 
@@ -391,6 +400,19 @@ impl Chrome {
         let ctx = &self.egui.egui_ctx;
         let now = ctx.input(|i| i.time);
         ctx.data_mut(|d| d.insert_temp(Id::new("lumox_reload_kick"), now));
+    }
+
+    /// Float a toast up (replacing one that's showing).
+    pub fn show_toast(&mut self, toast: crate::toast::Toast) {
+        self.toast = Some(toast);
+    }
+
+    /// Slide away a toast offering this action (its reason went away).
+    pub fn dismiss_toast(&mut self, action: crate::toast::ToastAction) {
+        let now = self.time();
+        if let Some(t) = self.toast.as_mut().filter(|t| t.action == action) {
+            t.leave(now);
+        }
     }
 
     /// Middle-click autoscroll started (at this point) or ended.
@@ -443,7 +465,8 @@ impl Chrome {
             return false;
         }
         let p = pos2(x, y);
-        self.passwords.is_open()
+        self.toast_rect.contains(p)
+            || self.passwords.is_open()
             || self.print.is_some()
             || self.pdf.is_some()
             || self.page_control_open
@@ -875,6 +898,8 @@ impl Chrome {
             eyedropper,
             active_space,
             autoscroll,
+            toast,
+            toast_rect,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1457,6 +1482,10 @@ impl Chrome {
                 *location_dirty = false;
                 commands.push(Command::Go(target));
             }
+            // Restart / reload notices float over the page's bottom-right corner.
+            *toast_rect = crate::toast::show(ctx, toast, content_rect, &mut commands)
+                .unwrap_or(Rect::NOTHING);
+
             // Popovers hang over everything except the welcome.
             popovers.show(ctx, bookmarks, downloads, &mut commands);
             let menu_out = app_menu.show(
