@@ -2007,13 +2007,17 @@ fn window_button(ui: &mut egui::Ui, kind: u8, label: &str) -> egui::Response {
     let st = Stroke::new(1.6_f32, ink);
     let c = rect.center();
     match kind {
-        0 => painter.line_segment([c + vec2(-5.0, 0.5), c + vec2(5.0, 0.5)], st),
-        1 => painter.rect_stroke(
-            Rect::from_center_size(c, vec2(10.0, 10.0)),
-            CornerRadius::same(2),
-            st,
-            StrokeKind::Middle,
-        ),
+        0 => {
+            painter.line_segment([c + vec2(-5.0, 0.5), c + vec2(5.0, 0.5)], st);
+        }
+        1 => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(10.0, 10.0)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+        }
         2 => {
             painter.rect_stroke(
                 Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(8.0, 8.0)),
@@ -2030,11 +2034,6 @@ fn window_button(ui: &mut egui::Ui, kind: u8, label: &str) -> egui::Response {
         }
     }
     response
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)) as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
