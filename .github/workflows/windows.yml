@@ -85,7 +85,8 @@ jobs:
           $hit = $null
           foreach ($p in $pkgs) {
             $dir = Split-Path $p.manifest_path
-            $file = Get-ChildItem -Recurse "$dir\src" -Filter *.rs |
+            # Published crates may keep their sources at the root (servo-net: connector.rs).
+            $file = Get-ChildItem -Recurse $dir -Filter *.rs |
               Select-String -List -Pattern 'http1_title_case_headers|http2_max_header_list_size' |
               Select-Object -First 1
             if ($file) { $hit = @{ pkg = $p; dir = $dir; file = $file.Path }; break }
@@ -144,7 +145,7 @@ jobs:
             if (-not $f) { throw "$angle wasn't built (mozangle)" }
             Copy-Item $f.FullName $out
           }
-          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstwinks","gstvideorate"
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstwinks","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
             if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }

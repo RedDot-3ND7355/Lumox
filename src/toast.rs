@@ -18,6 +18,10 @@ pub enum ToastAction {
     Restart,
     /// "Reload tabs": open pages keep the old behaviour until they reload.
     ReloadTabs,
+    /// A site's notification: "Show" brings its tab (by key) forward.
+    Open(u64),
+    /// Just information: "Got it".
+    Info,
 }
 
 pub struct Toast {
@@ -179,23 +183,44 @@ pub fn show(
                 11.0,
                 Color32::from_rgba_unmultiplied(167, 139, 250, 120),
             );
-            let arc: Vec<egui::Pos2> = (0..=20)
-                .map(|i| {
-                    let a = (-40.0_f32 + i as f32 * 14.5).to_radians();
-                    icon_c + vec2(a.cos(), a.sin()) * 7.5
-                })
-                .collect();
-            let tip = *arc.first().unwrap_or(&icon_c);
-            painter.add(egui::Shape::line(arc, Stroke::new(2.2_f32, Color32::WHITE)));
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    tip + vec2(-1.0, -5.0),
-                    tip + vec2(4.5, 1.5),
-                    tip + vec2(-4.0, 2.5),
-                ],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
+            if matches!(toast.action, ToastAction::Open(_) | ToastAction::Info) {
+                // A bell (notifications) or an "i" (information).
+                let w = Stroke::new(2.0_f32, Color32::WHITE);
+                if matches!(toast.action, ToastAction::Open(_)) {
+                    let pts: Vec<egui::Pos2> = (0..=16)
+                        .map(|k| {
+                            let a = std::f32::consts::PI * (1.0 + k as f32 / 16.0);
+                            icon_c + vec2(a.cos() * 6.0, a.sin() * 7.0 - 0.5)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, w));
+                    painter.line_segment([icon_c + vec2(-6.0, -0.5), icon_c + vec2(-7.5, 5.0)], w);
+                    painter.line_segment([icon_c + vec2(6.0, -0.5), icon_c + vec2(7.5, 5.0)], w);
+                    painter.line_segment([icon_c + vec2(-8.5, 5.0), icon_c + vec2(8.5, 5.0)], w);
+                    painter.circle_filled(icon_c + vec2(0.0, 8.0), 1.8, Color32::WHITE);
+                } else {
+                    painter.circle_filled(icon_c + vec2(0.0, -6.0), 1.6, Color32::WHITE);
+                    painter.line_segment([icon_c + vec2(0.0, -2.0), icon_c + vec2(0.0, 7.0)], w);
+                }
+            } else {
+                let arc: Vec<egui::Pos2> = (0..=20)
+                    .map(|i| {
+                        let a = (-40.0_f32 + i as f32 * 14.5).to_radians();
+                        icon_c + vec2(a.cos(), a.sin()) * 7.5
+                    })
+                    .collect();
+                let tip = *arc.first().unwrap_or(&icon_c);
+                painter.add(egui::Shape::line(arc, Stroke::new(2.2_f32, Color32::WHITE)));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip + vec2(-1.0, -5.0),
+                        tip + vec2(4.5, 1.5),
+                        tip + vec2(-4.0, 2.5),
+                    ],
+                    Color32::WHITE,
+                    Stroke::NONE,
+                ));
+            }
 
             // Title and message.
             let tx = icon_c.x + 19.0 + 14.0;
@@ -209,6 +234,8 @@ pub fn show(
             let label = match toast.action {
                 ToastAction::Restart => "Restart Lumox",
                 ToastAction::ReloadTabs => "Reload tabs",
+                ToastAction::Open(_) => "Show",
+                ToastAction::Info => "Got it",
             };
             let font = FontId::new(12.5, semibold());
             let lw = painter
@@ -308,10 +335,12 @@ pub fn show(
 
             if toast.leaving_at.is_none() {
                 if act_r.clicked() {
-                    commands.push(match toast.action {
-                        ToastAction::Restart => Command::Restart,
-                        ToastAction::ReloadTabs => Command::ReloadAllTabs,
-                    });
+                    match toast.action {
+                        ToastAction::Restart => commands.push(Command::Restart),
+                        ToastAction::ReloadTabs => commands.push(Command::ReloadAllTabs),
+                        ToastAction::Open(key) => commands.push(Command::FocusTabKey(key)),
+                        ToastAction::Info => {}
+                    }
                     toast.leave(now);
                 } else if later_r.clicked() || close_r.clicked() {
                     toast.leave(now);

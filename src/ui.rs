@@ -101,6 +101,10 @@ pub enum Command {
     CloseOverlays,
     /// Remember a permission answer: site, feature, allowed.
     RememberPermission(String, String, bool),
+    /// Answer to the HTTP sign-in dialog.
+    AuthAnswer(crate::auth::AuthOutcome),
+    /// Bring the tab with this key to the front (from a site notification).
+    FocusTabKey(u64),
     /// Forget a site's answer so it asks again.
     ForgetPermission(String, String),
     /// Download this address.
@@ -299,6 +303,8 @@ pub struct Chrome {
     /// The floating neon toast (restart / reload notices), and where it is.
     toast: Option<crate::toast::Toast>,
     toast_rect: Rect,
+    /// The HTTP sign-in dialog, while a page waits for credentials.
+    pub auth: Option<crate::auth::AuthPrompt>,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -396,6 +402,7 @@ impl Chrome {
             autoscroll: None,
             toast: None,
             toast_rect: Rect::NOTHING,
+            auth: None,
             devtools: Default::default(),
         }
     }
@@ -910,6 +917,7 @@ impl Chrome {
             toast,
             toast_rect,
             devtools,
+            auth,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1353,7 +1361,14 @@ impl Chrome {
             for d in controls.show(ctx, content_rect, &mut commands) {
                 commands.push(Command::RememberPermission(d.site, d.feature, d.allow));
             }
-            *page_control_open = controls.blocks_page() || !controls.permissions.is_empty();
+            if let Some(prompt) = auth.as_mut() {
+                if let Some(outcome) = crate::auth::show(ctx, content_rect, prompt) {
+                    commands.push(Command::AuthAnswer(outcome));
+                    *auth = None;
+                }
+            }
+            *page_control_open =
+                controls.blocks_page() || !controls.permissions.is_empty() || auth.is_some();
             // Private and guest windows wear a soft coloured rim, like the Private mockup.
             let rim = match crate::storage::mode() {
                 crate::storage::Mode::Private => Some(Color32::from_rgb(168, 85, 247)),

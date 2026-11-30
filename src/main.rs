@@ -13,6 +13,7 @@
 //!     cargo run --release -- https://example.com
 
 mod app_menu;
+mod auth;
 mod bookmarks;
 mod bookmarks_page;
 mod crash_log;
@@ -516,6 +517,8 @@ struct Lumox {
     shortcut_pages: RefCell<Vec<(WebView, String)>>,
     shortcut_icon_cache: RefCell<HashMap<String, String>>,
     shortcut_cmds: RefCell<Vec<Command>>,
+    /// A page waiting for HTTP sign-in details (dropping it cancels).
+    auth_pending: RefCell<Option<(WebView, servo::AuthenticationRequest)>>,
     /// Real positions for navigator.geolocation (Windows Location).
     geo: Rc<geolocation::LumoxGeolocation>,
     smooth: RefCell<smooth_scroll::SmoothScroll>,
@@ -3157,6 +3160,38 @@ impl Lumox {
                     }
                 });
             }
+            Command::AuthAnswer(outcome) => {
+                let pending = self.auth_pending.borrow_mut().take();
+                if let (
+                    Some((_webview, request)),
+                    auth::AuthOutcome::SignIn(user, pass, remember),
+                ) = (pending, outcome)
+                {
+                    if remember && storage::mode() != storage::Mode::Guest {
+                        let site = request
+                            .url()
+                            .host_str()
+                            .unwrap_or("")
+                            .trim_start_matches("www.")
+                            .to_string();
+                        if !site.is_empty() {
+                            self.vault.borrow_mut().add(vault::Login {
+                                site,
+                                username: user.clone(),
+                                password: pass.clone(),
+                            });
+                        }
+                    }
+                    request.authenticate(user, pass);
+                }
+                // Cancel: the request is dropped, and Servo shows the page's 401.
+            }
+            Command::FocusTabKey(key) => {
+                let index = self.tabs.borrow().iter().position(|t| t.key == key);
+                if let Some(index) = index {
+                    self.activate(index);
+                }
+            }
             Command::ForgetPermission(site, feature) => {
                 self.settings
                     .borrow_mut()
@@ -4110,6 +4145,93 @@ impl WebViewDelegate for Lumox {
             .build();
         self.add_and_activate(webview);
     }
+    /// A page behind HTTP authentication: ask for a username and password.
+    fn request_authentication(&self, webview: WebView, request: servo::AuthenticationRequest) {
+        let url = request.url().clone();
+        let host = url.host_str().unwrap_or("this site").to_string();
+        let bare = host.trim_start_matches("www.").to_string();
+        let saved: Vec<(String, String)> = if storage::mode() == storage::Mode::Guest {
+            Vec::new()
+        } else {
+            self.vault
+                .borrow()
+                .logins()
+                .iter()
+                .filter(|l| bare == l.site || bare.ends_with(&format!(".{}", l.site)))
+                .map(|l| (l.username.clone(), l.password.clone()))
+                .collect()
+        };
+        let prompt = auth::AuthPrompt::new(
+            if request.for_proxy() {
+                format!("Proxy for {host}")
+            } else {
+                host
+            },
+            request.for_proxy(),
+            url.scheme() == "https",
+            saved,
+        );
+        // A newer request replaces an older one (which is then cancelled).
+        *self.auth_pending.borrow_mut() = Some((webview, request));
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.auth = Some(prompt);
+        }
+        self.window.request_redraw();
+    }
+
+    /// The Notification API: show the site's message as a neon toast.
+    fn show_notification(&self, webview: WebView, notification: servo::Notification) {
+        let site = webview
+            .url()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_string())
+            })
+            .unwrap_or_default();
+        let title = if notification.title.trim().is_empty() {
+            site.clone()
+        } else {
+            notification.title.clone()
+        };
+        let mut body = notification.body.trim().to_string();
+        if body.chars().count() > 160 {
+            body = body.chars().take(157).collect::<String>() + "…";
+        }
+        let body = if body.is_empty() {
+            site
+        } else {
+            format!("{site} · {body}")
+        };
+        let action = match self.tab_key(&webview) {
+            Some(key) => toast::ToastAction::Open(key),
+            None => toast::ToastAction::Info,
+        };
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            chrome.show_toast(toast::Toast::new(title, body, action));
+        }
+        if !self.window.has_focus() {
+            self.window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        self.window.request_redraw();
+    }
+
+    /// window.close() from the page: close its tab (on the next frame).
+    fn notify_closed(&self, webview: WebView) {
+        let key = self.tab_key(&webview);
+        let index = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|t| key.is_some() && Some(t.key) == key);
+        if let Some(index) = index {
+            self.shortcut_cmds
+                .borrow_mut()
+                .push(Command::CloseTab(index));
+            self.window.request_redraw();
+        }
+    }
+
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
         warn!("A tab crashed: {reason}");
     }
@@ -4482,6 +4604,7 @@ impl ApplicationHandler<WakerEvent> for App {
             shortcut_pages: RefCell::new(Vec::new()),
             shortcut_icon_cache: RefCell::new(HashMap::new()),
             shortcut_cmds: RefCell::new(Vec::new()),
+            auth_pending: RefCell::new(None),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {
