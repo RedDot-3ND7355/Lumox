@@ -979,6 +979,16 @@ impl App {
             self.finished = true;
             install::finish(&self.options());
         }
+        // Lumox was started for the user: setup's job is done, so close after
+        // a moment on the success screen (stay open if there's a warning).
+        if self.launch && note.is_none() {
+            let shown = ctx.input(|i| i.time) - self.stage_at;
+            if shown >= 1.5 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.5 - shown));
+            }
+        }
     }
 
     fn failed(
