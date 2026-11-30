@@ -1938,19 +1938,20 @@ fn lumox_logo(ui: &mut egui::Ui) {
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         t
     });
-    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+    // As tall as the tabs (38 px), the logo filling most of it.
+    let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
     let painter = ui.painter();
     let c = rect.center();
     for k in 0..4 {
         painter.circle_filled(
             c,
-            11.0 + 3.0 * k as f32,
-            Color32::from_rgba_unmultiplied(139, 92, 246, (26 - 6 * k) as u8),
+            14.0 + 2.5 * k as f32,
+            Color32::from_rgba_unmultiplied(139, 92, 246, (24 - 5 * k) as u8),
         );
     }
     painter.image(
         tex.id(),
-        Rect::from_center_size(c, vec2(22.0, 22.0)),
+        Rect::from_center_size(c, vec2(32.0, 32.0)),
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );

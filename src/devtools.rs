@@ -214,6 +214,9 @@ pub struct DevTools {
     editing: Option<String>,
     edit_error: Option<String>,
     needs_snapshot: bool,
+    /// Scroll the tree to the selected element (and unfold its parents)
+    /// once the next tree arrives (picked on the page, right-click › Inspect).
+    reveal: bool,
     // Console
     console_filter: ConsoleFilter,
     console_input: String,
@@ -255,6 +258,7 @@ impl Default for DevTools {
             editing: None,
             edit_error: None,
             needs_snapshot: true,
+            reveal: false,
             console_filter: ConsoleFilter::All,
             console_input: String::new(),
             console_history: Vec::new(),
@@ -359,6 +363,17 @@ impl DevTools {
         if let Some(head) = self.nodes.iter().find(|n| n.tag == "head") {
             self.collapsed.insert(head.id);
         }
+        if self.reveal {
+            if let Some(sel) = self.selected {
+                let parents: std::collections::HashMap<u32, i64> =
+                    self.nodes.iter().map(|n| (n.id, n.parent)).collect();
+                let mut at = parents.get(&sel).copied().unwrap_or(-1);
+                while at >= 0 {
+                    self.collapsed.remove(&(at as u32));
+                    at = parents.get(&(at as u32)).copied().unwrap_or(-1);
+                }
+            }
+        }
         if self.selected.is_none() {
             self.selected = self.nodes.iter().find(|n| n.tag == "body").map(|n| n.id);
             if let Some(id) = self.selected {
@@ -418,6 +433,7 @@ impl DevTools {
         self.tab = Tab::Elements;
         self.selected = Some(id);
         self.editing = None;
+        self.reveal = true;
         self.actions.push(DevAction::Snapshot);
         self.actions.push(DevAction::Inspect(id));
     }
@@ -846,106 +862,114 @@ impl DevTools {
                     return;
                 }
                 let rows: Vec<Node> = self.visible_nodes().into_iter().cloned().collect();
-                egui::ScrollArea::both()
+                let mut tree_area = egui::ScrollArea::both()
                     .id_salt("lumox_dt_tree")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, rows.len(), |ui, range| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for n in &rows[range] {
-                            let (r, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width().max(tree_r.width()), 24.0),
-                                Sense::click(),
+                    .auto_shrink([false, false]);
+                // Picked on the page: bring its line into view.
+                if self.reveal {
+                    if let Some(i) = rows.iter().position(|n| Some(n.id) == self.selected) {
+                        let y = (i as f32 * 24.0 - tree_r.height() * 0.35).max(0.0);
+                        tree_area = tree_area.vertical_scroll_offset(y);
+                        self.reveal = false;
+                    }
+                }
+                tree_area.show_rows(ui, 24.0, rows.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for n in &rows[range] {
+                        let (r, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(tree_r.width()), 24.0),
+                            Sense::click(),
+                        );
+                        let p = ui.painter();
+                        let sel = self.selected == Some(n.id);
+                        if sel {
+                            p.rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                a(Color32::from_rgb(139, 92, 246), 51),
                             );
-                            let p = ui.painter();
-                            let sel = self.selected == Some(n.id);
-                            if sel {
-                                p.rect_filled(
-                                    r,
-                                    CornerRadius::ZERO,
-                                    a(Color32::from_rgb(139, 92, 246), 51),
-                                );
-                                p.line_segment(
-                                    [r.left_top(), r.left_bottom()],
-                                    Stroke::new(2.0_f32, VIOLET),
-                                );
-                            } else if resp.hovered() {
-                                p.rect_filled(
-                                    r,
-                                    CornerRadius::ZERO,
-                                    a(Color32::from_rgb(139, 92, 246), 31),
-                                );
-                            }
-                            if resp.hovered() {
-                                self.hovered = Some(n.id);
-                            }
-                            let x0 = r.left() + 16.0 + n.depth as f32 * 16.0;
-                            if n.children > 0 {
-                                let folded = self.collapsed.contains(&n.id);
-                                let ar = Rect::from_center_size(
-                                    pos2(x0 + 5.0, r.center().y),
-                                    vec2(14.0, 20.0),
-                                );
-                                p.text(
-                                    ar.center(),
-                                    Align2::CENTER_CENTER,
-                                    if folded { "▸" } else { "▾" },
-                                    mono(11.0),
-                                    MUTED,
-                                );
-                                if resp.clicked() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        if ar.expand(3.0).contains(pos) {
-                                            if folded {
-                                                self.collapsed.remove(&n.id);
-                                            } else {
-                                                self.collapsed.insert(n.id);
-                                            }
-                                            continue;
+                            p.line_segment(
+                                [r.left_top(), r.left_bottom()],
+                                Stroke::new(2.0_f32, VIOLET),
+                            );
+                        } else if resp.hovered() {
+                            p.rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                a(Color32::from_rgb(139, 92, 246), 31),
+                            );
+                        }
+                        if resp.hovered() {
+                            self.hovered = Some(n.id);
+                        }
+                        let x0 = r.left() + 16.0 + n.depth as f32 * 16.0;
+                        if n.children > 0 {
+                            let folded = self.collapsed.contains(&n.id);
+                            let ar = Rect::from_center_size(
+                                pos2(x0 + 5.0, r.center().y),
+                                vec2(14.0, 20.0),
+                            );
+                            p.text(
+                                ar.center(),
+                                Align2::CENTER_CENTER,
+                                if folded { "▸" } else { "▾" },
+                                mono(11.0),
+                                MUTED,
+                            );
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    if ar.expand(3.0).contains(pos) {
+                                        if folded {
+                                            self.collapsed.remove(&n.id);
+                                        } else {
+                                            self.collapsed.insert(n.id);
                                         }
+                                        continue;
                                     }
                                 }
                             }
-                            let mut job = LayoutJob::default();
-                            let fmt = |c: Color32| TextFormat {
-                                font_id: mono(12.5),
-                                color: c,
-                                ..Default::default()
-                            };
-                            job.append("<", 0.0, fmt(TEXT_DIM));
-                            job.append(&n.tag, 0.0, fmt(VIOLET_SOFT));
-                            if !n.id_attr.is_empty() {
-                                job.append(" id=\"", 0.0, fmt(TEXT_DIM));
-                                job.append(&n.id_attr, 0.0, fmt(AMBER_SOFT));
-                                job.append("\"", 0.0, fmt(TEXT_DIM));
-                            }
-                            if !n.class.is_empty() {
-                                job.append(" class=\"", 0.0, fmt(TEXT_DIM));
-                                job.append(&n.class, 0.0, fmt(CYAN));
-                                job.append("\"", 0.0, fmt(TEXT_DIM));
-                            }
-                            job.append(">", 0.0, fmt(TEXT_DIM));
-                            if !n.text.is_empty() {
-                                job.append("  ", 0.0, fmt(TEXT));
-                                job.append(&n.text, 0.0, fmt(Color32::from_rgb(212, 212, 216)));
-                            }
-                            let galley = ui.painter().layout_job(job);
-                            ui.painter().galley(
-                                pos2(x0 + 14.0, r.center().y - galley.size().y / 2.0),
-                                galley,
-                                TEXT,
-                            );
-                            if resp.double_clicked() {
-                                self.selected = Some(n.id);
-                                self.actions.push(DevAction::Inspect(n.id));
-                                self.editing = Some(String::new());
-                            } else if resp.clicked() && self.selected != Some(n.id) {
-                                self.selected = Some(n.id);
-                                self.editing = None;
-                                self.edit_error = None;
-                                self.actions.push(DevAction::Inspect(n.id));
-                            }
                         }
-                    });
+                        let mut job = LayoutJob::default();
+                        let fmt = |c: Color32| TextFormat {
+                            font_id: mono(12.5),
+                            color: c,
+                            ..Default::default()
+                        };
+                        job.append("<", 0.0, fmt(TEXT_DIM));
+                        job.append(&n.tag, 0.0, fmt(VIOLET_SOFT));
+                        if !n.id_attr.is_empty() {
+                            job.append(" id=\"", 0.0, fmt(TEXT_DIM));
+                            job.append(&n.id_attr, 0.0, fmt(AMBER_SOFT));
+                            job.append("\"", 0.0, fmt(TEXT_DIM));
+                        }
+                        if !n.class.is_empty() {
+                            job.append(" class=\"", 0.0, fmt(TEXT_DIM));
+                            job.append(&n.class, 0.0, fmt(CYAN));
+                            job.append("\"", 0.0, fmt(TEXT_DIM));
+                        }
+                        job.append(">", 0.0, fmt(TEXT_DIM));
+                        if !n.text.is_empty() {
+                            job.append("  ", 0.0, fmt(TEXT));
+                            job.append(&n.text, 0.0, fmt(Color32::from_rgb(212, 212, 216)));
+                        }
+                        let galley = ui.painter().layout_job(job);
+                        ui.painter().galley(
+                            pos2(x0 + 14.0, r.center().y - galley.size().y / 2.0),
+                            galley,
+                            TEXT,
+                        );
+                        if resp.double_clicked() {
+                            self.selected = Some(n.id);
+                            self.actions.push(DevAction::Inspect(n.id));
+                            self.editing = Some(String::new());
+                        } else if resp.clicked() && self.selected != Some(n.id) {
+                            self.selected = Some(n.id);
+                            self.editing = None;
+                            self.edit_error = None;
+                            self.actions.push(DevAction::Inspect(n.id));
+                        }
+                    }
+                });
             },
         );
 
@@ -1025,7 +1049,7 @@ impl DevTools {
                                         egui::TextEdit::multiline(&mut draft)
                                             .id(Id::new("lumox_dt_html"))
                                             .code_editor()
-                                            .frame(false)
+                                            .frame(egui::Frame::NONE)
                                             .font(mono(12.5))
                                             .desired_rows(6)
                                             .desired_width(f32::INFINITY),
@@ -2649,7 +2673,7 @@ fn neon_input(
             ui.add(
                 egui::TextEdit::singleline(text)
                     .id(id)
-                    .frame(false)
+                    .frame(egui::Frame::NONE)
                     .font(font)
                     .text_color(TEXT)
                     .hint_text(egui::RichText::new(hint).color(MUTED))
@@ -3189,7 +3213,7 @@ if(!h){{h=document.createElement('div');h.id='__lumox_dt_hl';h.style.cssText='po
 var l=document.createElement('div');l.style.cssText='position:absolute;left:0;top:100%;margin-top:6px;padding:4px 9px;border-radius:7px;background:#18131fee;border:1px solid #8b5cf6;box-shadow:0 0 12px #8b5cf688;font:11.5px JetBrains Mono,Consolas,monospace;color:#c4b5fd;white-space:nowrap';h.appendChild(l);(document.body||document.documentElement).appendChild(h);}}\
 var r=e.getBoundingClientRect();h.style.left=r.left+'px';h.style.top=r.top+'px';h.style.width=r.width+'px';h.style.height=r.height+'px';\
 var l=h.firstChild;var c=(typeof e.className==='string'&&e.className.trim())?'.'+e.className.trim().split(/\\s+/).join('.'):'';\
-l.textContent=e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+c+'  '+Math.round(r.width)+' × '+Math.round(r.height);\
+function LBL(l,e,r){{l.textContent='';l.style.display='flex';l.style.gap='8px';function sp(t,c){{var s=document.createElement('span');s.textContent=t;s.style.color=c;l.appendChild(s);}}sp(e.tagName.toLowerCase()+(e.id?'#'+e.id:''),'#c4b5fd');var c=(typeof e.className==='string'&&e.className.trim())?'.'+e.className.trim().split(/\\s+/).join('.'):'';if(c)sp(c,'#67e8f9');sp(Math.round(r.width)+' \\u00d7 '+Math.round(r.height),'#a1a1aa');}}LBL(l,e,r);\
 if(r.bottom+30>innerHeight){{l.style.top='auto';l.style.bottom='100%';l.style.marginBottom='6px';}}else{{l.style.top='100%';l.style.bottom='auto';}}return '';}})()"
     )
 }
@@ -3278,4 +3302,4 @@ addEventListener('unhandledrejection',function(e){var r=e&&e.reason;try{console.
 window.__lumoxDTHl=function(id){var W=window.__lumoxDT;if(!W)return;var e=W.els[id];var h=document.getElementById('__lumox_dt_hl');\
 if(!h){h=document.createElement('div');h.id='__lumox_dt_hl';h.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;background:#8b5cf62e;outline:1.5px solid #8b5cf6;box-shadow:0 0 18px #8b5cf688;border-radius:2px;transition:all .12s ease';var l=document.createElement('div');l.style.cssText='position:absolute;left:0;top:100%;margin-top:6px;padding:4px 9px;border-radius:7px;background:#18131fee;border:1px solid #8b5cf6;box-shadow:0 0 12px #8b5cf688;font:11.5px JetBrains Mono,Consolas,monospace;color:#c4b5fd;white-space:nowrap';h.appendChild(l);(document.body||document.documentElement).appendChild(h);}\
 if(!e){h.remove();return;}var r=e.getBoundingClientRect();h.style.left=r.left+'px';h.style.top=r.top+'px';h.style.width=r.width+'px';h.style.height=r.height+'px';\
-var c=(typeof e.className==='string'&&e.className.trim())?'.'+e.className.trim().split(/\\s+/).join('.'):'';h.firstChild.textContent=e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+c+'  '+Math.round(r.width)+' \\u00d7 '+Math.round(r.height);};})();";
+var c=(typeof e.className==='string'&&e.className.trim())?'.'+e.className.trim().split(/\\s+/).join('.'):'';function LBL(l,e,r){l.textContent='';l.style.display='flex';l.style.gap='8px';function sp(t,c){var s=document.createElement('span');s.textContent=t;s.style.color=c;l.appendChild(s);}sp(e.tagName.toLowerCase()+(e.id?'#'+e.id:''),'#c4b5fd');var c=(typeof e.className==='string'&&e.className.trim())?'.'+e.className.trim().split(/\\s+/).join('.'):'';if(c)sp(c,'#67e8f9');sp(Math.round(r.width)+' \\u00d7 '+Math.round(r.height),'#a1a1aa');}LBL(h.firstChild,e,r);};})();";
