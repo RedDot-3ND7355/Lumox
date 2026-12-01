@@ -944,6 +944,9 @@ impl DevTools {
                         self.reveal = false;
                     }
                 }
+                // show_rows spaces rows by the item spacing of this ui: zero it
+                // here, not only inside, or it under-counts the rows that fit.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 tree_area.show_rows(ui, 24.0, rows.len(), |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for n in &rows[range] {
@@ -1786,6 +1789,7 @@ impl DevTools {
                             area = area.vertical_scroll_offset(y);
                             self.source_line = None;
                         }
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         area.show_rows(ui, 21.0, lines.len(), |ui, range| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for i in range {
@@ -1976,6 +1980,7 @@ impl DevTools {
         }
         let list = Rect::from_min_max(pos2(table.left(), head.bottom()), table.max);
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt("lumox_dt_net")
                 .auto_shrink([false, false])
