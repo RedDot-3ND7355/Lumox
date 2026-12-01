@@ -230,8 +230,11 @@ pub const READER_JS: &str = r##"(function () {
   var words = (best.el.textContent || '').trim().split(/\s+/).length;
   var wrap = document.createElement('div');
   wrap.id = '__lumox_reader';
-  var size = parseInt(localStorage.getItem('__lumoxReaderSize') || '19', 10) || 19;
-  var theme = localStorage.getItem('__lumoxReaderTheme') || 'night';
+  var size = 19, theme = 'night';
+  try {
+    size = parseInt(localStorage.getItem('__lumoxReaderSize') || '19', 10) || 19;
+    theme = localStorage.getItem('__lumoxReaderTheme') || 'night';
+  } catch (e) {}
   var THEMES = { night: ['#09080d', '#e4e4e7', '#a1a1aa', '#c4b5fd'], sepia: ['#f4ecd8', '#3b2f22', '#7a6a55', '#8b5cf6'], day: ['#fbfbfd', '#18181b', '#71717a', '#7c3aed'] };
   wrap.innerHTML = '<style>#__lumox_reader{position:fixed;inset:0;z-index:2147483646;overflow:auto;font-family:Charter,Georgia,"Iowan Old Style",serif}' +
     '#__lumox_reader .bar{position:sticky;top:0;display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:12px 18px;font:13px Inter,"Segoe UI",sans-serif}' +

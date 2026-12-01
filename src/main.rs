@@ -2502,6 +2502,9 @@ impl Lumox {
                 }
             };
             let (w, h) = (image.width(), image.height());
+            if w == 0 || h == 0 {
+                return;
+            }
             let raw = image.into_raw();
             let (x0, y0, cw, ch) = match area {
                 Some([x, y, aw, ah]) => {
@@ -3651,9 +3654,16 @@ impl Lumox {
             }
             Command::ShowScreenshot => {
                 if let Some(path) = self.last_screenshot.borrow().clone() {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(format!("/select,{}", path.display()))
-                        .spawn();
+                    let mut explorer = std::process::Command::new("explorer");
+                    // Explorer wants `/select,"C:\path with spaces"` exactly as written.
+                    #[cfg(windows)]
+                    std::os::windows::process::CommandExt::raw_arg(
+                        &mut explorer,
+                        format!("/select,\"{}\"", path.display()),
+                    );
+                    #[cfg(not(windows))]
+                    explorer.arg(&path);
+                    let _ = explorer.spawn();
                 }
             }
             Command::ResetZoom => {
@@ -4744,7 +4754,18 @@ impl WebViewDelegate for Lumox {
         let scheme = request.url.scheme().to_ascii_lowercase();
         let web = matches!(
             scheme.as_str(),
-            "http" | "https" | "data" | "blob" | "about" | "file" | "javascript" | "ws" | "wss"
+            "http"
+                | "https"
+                | "data"
+                | "blob"
+                | "about"
+                | "file"
+                | "javascript"
+                | "ws"
+                | "wss"
+                | "servo"
+                | "resource"
+                | "chrome"
         );
         if web {
             request.allow();

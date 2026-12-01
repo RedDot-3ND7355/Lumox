@@ -1010,7 +1010,7 @@ impl SettingsPage {
                     ui.horizontal(|ui| {
                         text_field(ui, "lumox_engine_name", name, "Name (Wikipedia)", 180.0);
                         ui.add_space(8.0);
-                        text_field(ui, "lumox_engine_key", keyword, "Keyword (w)", 110.0);
+                        text_field(ui, "lumox_engine_key", keyword, "Keyword (@w)", 110.0);
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {

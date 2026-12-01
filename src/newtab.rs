@@ -110,8 +110,9 @@ pub fn set_engine(index: u8) {
     );
 }
 
-/// Address-bar keywords for the built-in engines ("g cats" searches Google).
-pub const ENGINE_KEYWORDS: [&str; 4] = ["d", "g", "b", "br"];
+/// Address-bar keywords for the built-in engines ("@g cats" searches Google).
+/// They start with @ so everyday searches like "d day" aren't taken as keywords.
+pub const ENGINE_KEYWORDS: [&str; 4] = ["@ddg", "@g", "@bing", "@brave"];
 
 /// User-added engines: (keyword, search address with %s).
 static CUSTOM_ENGINES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
