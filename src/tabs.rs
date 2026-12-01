@@ -45,6 +45,8 @@ fn ease(t: f32) -> f32 {
 
 /// Width of a pinned tab (icon only).
 const PIN_W: f32 = 44.0;
+/// The narrowest a tab gets (its icon) before the strip starts scrolling.
+const MIN_W: f32 = 48.0;
 
 /// A stable neon colour for a site (tab groups).
 pub fn site_color(host: &str) -> Color32 {
@@ -69,12 +71,19 @@ pub fn horizontal(
     let time = ui.input(|i| i.time) as f32;
     let pinned_n = tabs.iter().filter(|t| t.visible && t.pinned).count();
     let normal_n = tabs.iter().filter(|t| t.visible).count() - pinned_n;
-    // Leave room for "+", the drag area and the window buttons.
-    let avail = (ui.available_width() - 300.0).max(200.0);
+    // Leave room for "+", a bit of drag area, the Private/Guest badge and the
+    // window buttons, which must never be pushed out of the window.
+    let badge = if crate::storage::mode() != crate::storage::Mode::Normal {
+        120.0
+    } else {
+        0.0
+    };
+    let avail = (ui.available_width() - 230.0 - badge).max(120.0);
+    // Tabs shrink down to their icon; past that the strip scrolls.
     let normal_w = if normal_n == 0 {
         TAB_W
     } else {
-        ((avail - pinned_n as f32 * (PIN_W + GAP)) / normal_n as f32 - GAP).clamp(72.0, TAB_W)
+        ((avail - pinned_n as f32 * (PIN_W + GAP)) / normal_n as f32 - GAP).clamp(MIN_W, TAB_W)
     };
     // Tabs of other spaces fold away to nothing.
     let target_w = |t: &TabInfo| {
@@ -113,7 +122,11 @@ pub fn horizontal(
     let mut order: Vec<usize> = (0..tabs.len()).collect();
     let mut drop_slot = None;
     if let (Some(di), Some((_, grab)), Some(px)) = (dragged_index, drag, pointer_x) {
-        let centre = px - grab + widths[di] / 2.0;
+        // In strip coordinates (the strip may be scrolled).
+        let prev_scroll: f32 = ctx
+            .data(|d| d.get_temp(Id::new("lumox_tab_scroll")))
+            .unwrap_or(0.0);
+        let centre = px - grab + widths[di] / 2.0 + prev_scroll;
         let rest: Vec<usize> = order.iter().copied().filter(|&i| i != di).collect();
         let mut x = start.x;
         let mut slot = 0;
@@ -151,8 +164,55 @@ pub fn horizontal(
         slot_left[i] = x;
         x += gap_after(widths[i]);
     }
-    let strip_w = (x - start.x - GAP).max(0.0);
+    let content_w = (x - start.x - GAP).max(0.0);
+    let strip_w = content_w.min(avail);
     let (strip, _) = ui.allocate_exact_size(vec2(strip_w, TAB_H), Sense::hover());
+    // Too many tabs even at their smallest: scroll the strip (mouse wheel),
+    // keeping the active tab in view when it changes.
+    // Measured at the tabs' final widths (they spring in), so a just-opened
+    // tab at the end can be scrolled fully into view.
+    let target_content_w =
+        (tabs.iter().map(|t| gap_after(target_w(t))).sum::<f32>() - GAP).max(0.0);
+    let max_scroll = (content_w.max(target_content_w) - strip_w).max(0.0);
+    let scroll_id = Id::new("lumox_tab_scroll");
+    let mut scroll: f32 = ctx.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
+    let hovering = pointer_x.is_some()
+        && ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| strip.contains(p));
+    if hovering && max_scroll > 0.0 {
+        let delta = ctx.input(|i| i.smooth_scroll_delta);
+        scroll -= delta.x + delta.y;
+    }
+    let active_key = tabs.get(active).map(|t| t.key);
+    let seen_id = Id::new("lumox_tab_scroll_active");
+    let seen: Option<(Option<u64>, f32)> = ctx.data(|d| d.get_temp(seen_id));
+    let changed_at = match seen {
+        Some((k, t)) if k == active_key => t,
+        _ => {
+            ctx.data_mut(|d| d.insert_temp(seen_id, (active_key, time)));
+            time
+        }
+    };
+    // For a moment after the active tab changes (while new tabs grow in),
+    // keep it in view.
+    if time - changed_at < 0.8 && dragged_index.is_none() {
+        if tabs.get(active).is_some_and(|t| t.visible) {
+            let left = slot_left[active] - start.x;
+            let right = left + target_w(&tabs[active]);
+            if left < scroll {
+                scroll = left;
+            } else if right > scroll + strip_w {
+                scroll = right - strip_w;
+            }
+        }
+        ctx.request_repaint();
+    }
+    let scroll = scroll.clamp(0.0, max_scroll);
+    ctx.data_mut(|d| d.insert_temp(scroll_id, scroll));
+    // Nothing of the strip draws or reacts outside its own area.
+    let old_clip = ui.clip_rect();
+    ui.set_clip_rect(strip.intersect(old_clip));
     let lefts: Vec<f32> = tabs
         .iter()
         .enumerate()
@@ -171,6 +231,17 @@ pub fn horizontal(
                     0.45,
                     slot_left[i],
                 )
+            }
+        })
+        .collect();
+    let lefts: Vec<f32> = lefts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if Some(i) == dragged_index {
+                *l
+            } else {
+                l - scroll
             }
         })
         .collect();
@@ -338,6 +409,7 @@ pub fn horizontal(
             crate::ui::mark_popup(ui);
         });
     }
+    ui.set_clip_rect(old_clip);
 }
 
 /// A liquid-glass tooltip with the tab's full title and site, under (or beside)
