@@ -110,7 +110,18 @@ pub fn load_json<T: DeserializeOwned>(name: &str) -> Option<T> {
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(error) => {
-            warn!("Ignoring unreadable {}: {error}", path.display());
+            // Keep the unreadable file aside so starting fresh can't destroy it.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = path.with_file_name(format!("{name}.corrupt-{secs}"));
+            let _ = std::fs::rename(&path, &backup);
+            warn!(
+                "Ignoring unreadable {} (kept as {}): {error}",
+                path.display(),
+                backup.display()
+            );
             None
         }
     }
@@ -124,7 +135,8 @@ pub fn save_json<T: Serialize>(name: &str, value: &T) {
         .and_then(|_| serde_json::to_vec_pretty(value).map_err(std::io::Error::other))
         .and_then(|bytes| {
             let path = dir.join(name);
-            let tmp = dir.join(format!("{name}.tmp"));
+            // Unique per process: two Lumox windows may save at once.
+            let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
             std::fs::write(&tmp, bytes)?;
             std::fs::rename(&tmp, &path)
         });

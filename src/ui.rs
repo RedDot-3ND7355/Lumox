@@ -105,6 +105,8 @@ pub enum Command {
     AuthAnswer(crate::auth::AuthOutcome),
     /// Bring the tab with this key to the front (from a site notification).
     FocusTabKey(u64),
+    /// Close the tab with this key (the page called window.close()).
+    CloseTabKey(u64),
     /// Look for a new release (true: the user asked, so say if there's none).
     CheckUpdates(bool),
     /// Download and run the release the update toast offered.
@@ -1633,7 +1635,9 @@ impl Chrome {
                     // The panes sit close together, a thin seam between them.
                     let gap = 4.0;
                     let w = content_rect.width() - gap;
-                    let split_x = content_rect.left() + (w * sv.ratio).clamp(160.0, w - 160.0);
+                    // Narrow windows: never let the minimum exceed half the width.
+                    let lo = 160f32.min(w / 2.0).max(0.0);
+                    let split_x = content_rect.left() + (w * sv.ratio).clamp(lo, (w - lo).max(lo));
                     (
                         Rect::from_min_max(content_rect.min, pos2(split_x, content_rect.bottom())),
                         Some(Rect::from_min_max(
@@ -3204,9 +3208,8 @@ fn address_bar(
         if field.changed() {
             *location_dirty = true;
         }
-        let shortcut = ui.input(|i| {
-            i.clone().consume_key(Modifiers::COMMAND, Key::L)
-                || i.clone().consume_key(Modifiers::ALT, Key::D)
+        let shortcut = ui.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::L) || i.consume_key(Modifiers::ALT, Key::D)
         });
         if shortcut || *focus_next_frame {
             *focus_next_frame = false;
@@ -3225,7 +3228,14 @@ fn address_bar(
             *location_dirty = false;
             command = Some(Command::Go(location.clone()));
         }
-        match crate::page_controls::text_menu(&field, id, location, true, false) {
+        let before_menu = location.clone();
+        let choice = crate::page_controls::text_menu(&field, id, location, true, false);
+        // Paste / Cut / Delete from the menu are edits too (or the next frame
+        // would put the page address back).
+        if *location != before_menu {
+            *location_dirty = true;
+        }
+        match choice {
             crate::page_controls::TextMenuChoice::PasteAndGo => {
                 *location_dirty = false;
                 command = Some(Command::Go(location.clone()));

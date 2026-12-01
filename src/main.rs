@@ -565,7 +565,9 @@ struct Lumox {
     /// Tabs (by key) showing the certificate-error page, with its address.
     cert_errors: RefCell<HashMap<u64, String>>,
     /// Last site and zoom seen per tab, to remember zoom per site.
-    zoom_seen: RefCell<HashMap<u64, (String, f32)>>,
+    zoom_seen: RefCell<HashMap<u64, (String, f32, String)>>,
+    /// The screenshot area picker is open (only then may a page say "shot:").
+    shot_armed: Cell<bool>,
     /// Page sources fetched for "View page source".
     source_done: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
     /// Real positions for navigator.geolocation (Windows Location).
@@ -680,8 +682,13 @@ impl Lumox {
         // Switching to the tab that's in split view's right pane ends split view.
         // The tab in split view's other pane: focus that pane (split stays).
         if self.split_key() == Some(self.tabs.borrow()[index].key) {
-            self.run(Command::FocusPane(true));
-            return;
+            // Only while the left pane's tab still exists; otherwise (it was
+            // just closed or moved away) end split view and show this tab.
+            if previous < len && previous != index {
+                self.run(Command::FocusPane(true));
+                return;
+            }
+            self.close_split();
         }
 
         // Wake a frozen tab by loading its saved address again.
@@ -728,11 +735,23 @@ impl Lumox {
         self.window.request_redraw();
     }
 
+    /// Drop everything kept per tab once it's closed.
+    fn forget_tab(&self, key: u64) {
+        self.dev_logs.borrow_mut().remove(&key);
+        self.zoom_seen.borrow_mut().remove(&key);
+        self.tab_usage.borrow_mut().remove(&key);
+        self.scroll_memory.borrow_mut().remove(&key);
+        self.restore_scroll.borrow_mut().remove(&key);
+        self.reader_on.borrow_mut().remove(&key);
+        self.cert_errors.borrow_mut().remove(&key);
+    }
+
     fn close_tab(&self, index: usize) {
         let now_empty = {
             let mut tabs = self.tabs.borrow_mut();
             if index < tabs.len() {
                 let tab = tabs.remove(index); // dropping the last handle closes the WebView
+                self.forget_tab(tab.key);
                 let url = tab
                     .webview
                     .as_ref()
@@ -1417,7 +1436,7 @@ impl Lumox {
                     let tabs = self.tabs.borrow();
                     tabs.iter()
                         .enumerate()
-                        .filter(|(i, t)| *i != self.active.get() && !t.is_frozen())
+                        .filter(|(i, t)| *i != self.active.get() && !t.is_frozen() && !awake(t))
                         .min_by_key(|(_, t)| t.last_active)
                         .map(|(i, _)| i)
                 };
@@ -1507,6 +1526,10 @@ impl Lumox {
     /// Messages Lumox's page scripts send through the console.
     fn dev_signal(&self, webview: &WebView, signal: &str) {
         if let Some(json) = signal.strip_prefix("shot:") {
+            // Only the area picker Lumox opened may take a screenshot.
+            if !self.shot_armed.replace(false) {
+                return;
+            }
             if let Ok(v) = serde_json::from_str::<Vec<f32>>(json) {
                 if v.len() == 5 {
                     let dpr = v[4].max(0.1);
@@ -2671,9 +2694,12 @@ impl Lumox {
         let mut badge = None;
         if let Some(host) = host {
             let zoom = webview.page_zoom();
+            // A woken or re-split tab gets a new WebView at the default zoom:
+            // treat that like a new site, not as the user zooming.
+            let view = format!("{:?}", webview.id());
             let seen = self.zoom_seen.borrow().get(&key).cloned();
             match seen {
-                Some((h, z)) if h == host => {
+                Some((h, z, v)) if h == host && v == view => {
                     if (z - zoom).abs() > 0.005 {
                         // The user zoomed: remember it for the site.
                         let pct = (zoom * 100.0).round() as u32;
@@ -2684,7 +2710,7 @@ impl Lumox {
                         }
                         self.zoom_seen
                             .borrow_mut()
-                            .insert(key, (host.clone(), zoom));
+                            .insert(key, (host.clone(), zoom, view.clone()));
                     }
                 }
                 _ => {
@@ -2701,7 +2727,9 @@ impl Lumox {
                     if (zoom - z).abs() > 0.005 {
                         webview.set_page_zoom(z);
                     }
-                    self.zoom_seen.borrow_mut().insert(key, (host.clone(), z));
+                    self.zoom_seen
+                        .borrow_mut()
+                        .insert(key, (host.clone(), z, view.clone()));
                 }
             }
             let now = (webview.page_zoom() * 100.0).round() as u32;
@@ -3434,25 +3462,64 @@ impl Lumox {
                     self.activate(at);
                 }
             }
-            Command::CloseOthers(index) => {
-                let keep = self.tabs.borrow().get(index).map(|t| t.key);
-                if let Some(keep) = keep {
-                    self.close_split();
-                    self.tabs.borrow_mut().retain(|t| t.key == keep);
-                    self.active.set(usize::MAX);
-                    self.activate(0);
-                }
-            }
-            Command::CloseRight(index) => {
+            // Both only touch tabs in the current space (the ones the strip
+            // shows), and closed tabs can come back with Ctrl+Shift+T.
+            Command::CloseOthers(index) | Command::CloseRight(index) => {
+                let right_only = matches!(command, Command::CloseRight(_));
+                let space = active_space();
+                let (keep, active_key) = {
+                    let tabs = self.tabs.borrow();
+                    (
+                        tabs.get(index).map(|t| t.key),
+                        tabs.get(self.active.get()).map(|t| t.key),
+                    )
+                };
+                let Some(keep) = keep else { return };
                 self.close_split();
-                let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
-                self.tabs.borrow_mut().truncate(index + 1);
-                let still = self
+                let doomed: Vec<u64> = self
                     .tabs
                     .borrow()
                     .iter()
-                    .position(|t| Some(t.key) == active_key)
-                    .unwrap_or(index);
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        t.space == space
+                            && t.key != keep
+                            && !t.pinned
+                            && (!right_only || *i > index)
+                    })
+                    .map(|(_, t)| t.key)
+                    .collect();
+                if doomed.is_empty() {
+                    return;
+                }
+                {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let mut closed = self.closed.borrow_mut();
+                    for t in tabs.iter().filter(|t| doomed.contains(&t.key)) {
+                        let url = t
+                            .webview
+                            .as_ref()
+                            .and_then(|w| w.url())
+                            .or_else(|| t.url.clone())
+                            .filter(|u| !newtab::is_new_tab(u));
+                        if let Some(url) = url {
+                            closed.push(url);
+                        }
+                    }
+                    let excess = closed.len().saturating_sub(25);
+                    closed.drain(..excess);
+                    tabs.retain(|t| !doomed.contains(&t.key));
+                }
+                for key in &doomed {
+                    self.forget_tab(*key);
+                }
+                let still = {
+                    let tabs = self.tabs.borrow();
+                    active_key
+                        .and_then(|k| tabs.iter().position(|t| t.key == k))
+                        .or_else(|| tabs.iter().position(|t| t.key == keep))
+                        .unwrap_or(0)
+                };
                 self.active.set(usize::MAX);
                 self.activate(still);
             }
@@ -3647,6 +3714,7 @@ impl Lumox {
                     return;
                 };
                 if area {
+                    self.shot_armed.set(true);
                     webview.evaluate_javascript(extra_pages::SHOT_PICKER_JS, |_| {});
                 } else {
                     self.capture(&webview, None);
@@ -3681,6 +3749,12 @@ impl Lumox {
                         .retain(|(h, _)| *h != host);
                     let zoom = self.settings.borrow().default_zoom as f32 / 100.0;
                     webview.set_page_zoom(zoom);
+                }
+            }
+            Command::CloseTabKey(key) => {
+                let index = self.tabs.borrow().iter().position(|t| t.key == key);
+                if let Some(index) = index {
+                    self.close_tab(index);
                 }
             }
             Command::FocusTabKey(key) => {
@@ -4718,16 +4792,11 @@ impl WebViewDelegate for Lumox {
 
     /// window.close() from the page: close its tab (on the next frame).
     fn notify_closed(&self, webview: WebView) {
-        let key = self.tab_key(&webview);
-        let index = self
-            .tabs
-            .borrow()
-            .iter()
-            .position(|t| key.is_some() && Some(t.key) == key);
-        if let Some(index) = index {
+        // By key: the index may change before the next frame runs it.
+        if let Some(key) = self.tab_key(&webview) {
             self.shortcut_cmds
                 .borrow_mut()
-                .push(Command::CloseTab(index));
+                .push(Command::CloseTabKey(key));
             self.window.request_redraw();
         }
     }
@@ -5222,6 +5291,7 @@ impl ApplicationHandler<WakerEvent> for App {
             zoom_seen: RefCell::new(HashMap::new()),
             cert_errors: RefCell::new(HashMap::new()),
             source_done: Arc::new(Mutex::new(Vec::new())),
+            shot_armed: Cell::new(false),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {

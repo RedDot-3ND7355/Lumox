@@ -22,6 +22,7 @@ pub fn is_media_playlist(url: &Url, method: &str, destination: &str) -> bool {
 
 /// Fetch a playlist (sending the page's request headers) and make its links absolute.
 pub fn fetch(url: &Url, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
+    use ureq::ResponseExt;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -30,20 +31,22 @@ pub fn fetch(url: &Url, headers: &[(String, String)]) -> Result<Vec<u8>, String>
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let bytes = request
-        .call()
-        .map_err(|e| e.to_string())?
+    let response = request.call().map_err(|e| e.to_string())?;
+    // Relative links resolve against where the playlist ended up after redirects.
+    let base = Url::parse(&response.get_uri().to_string()).unwrap_or_else(|_| url.clone());
+    let bytes = response
         .into_body()
         .with_config()
         .limit(4 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = text.trim_start_matches('\u{feff}');
     if !text.trim_start().starts_with("#EXTM3U") {
         // Not a playlist after all: pass it through untouched.
         return Ok(bytes);
     }
-    Ok(absolutize(&text, url).into_bytes())
+    Ok(absolutize(text, &base).into_bytes())
 }
 
 /// Rewrite link lines and `URI="…"` attributes against `base`.

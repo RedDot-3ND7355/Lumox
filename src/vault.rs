@@ -117,6 +117,8 @@ pub struct Vault {
     pin: Option<String>,
     /// Why the vault couldn't be loaded or saved, shown in the manager.
     pub problem: Option<String>,
+    /// The file exists but couldn't be read or opened: never write over it.
+    load_failed: bool,
 }
 
 impl Vault {
@@ -126,6 +128,7 @@ impl Vault {
             cards: Vec::new(),
             pin: None,
             problem: None,
+            load_failed: false,
         };
         let Some(path) = vault_path() else {
             vault.problem = Some("Passwords are kept for this session only on this system.".into());
@@ -145,10 +148,17 @@ impl Vault {
                     warn!("Could not open the password vault: {error}");
                     vault.problem =
                         Some("The saved vault couldn't be opened, so it wasn't changed.".into());
+                    vault.load_failed = true;
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => vault.problem = Some(format!("Couldn't read the vault: {error}")),
+            Err(error) => {
+                // Locked by another program, permissions…: keep the file as it is.
+                vault.problem = Some(format!(
+                    "Couldn't read the vault ({error}), so it wasn't changed. Restart Lumox to try again."
+                ));
+                vault.load_failed = true;
+            }
         }
         vault
     }
@@ -304,12 +314,8 @@ impl Vault {
 
     fn save(&mut self) {
         let Some(path) = vault_path() else { return };
-        // Never overwrite a vault we failed to open.
-        if self
-            .problem
-            .as_deref()
-            .is_some_and(|p| p.contains("couldn't be opened"))
-        {
+        // Never overwrite a vault we failed to read or open.
+        if self.load_failed {
             return;
         }
         let file = VaultFile {
@@ -326,7 +332,8 @@ impl Vault {
                     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 }
                 // Write to a temp file first so a crash can't leave a half-written vault.
-                let tmp = path.with_extension("vault.tmp");
+                // (Unique per process: two Lumox windows may save at once.)
+                let tmp = path.with_extension(format!("vault.{}.tmp", std::process::id()));
                 std::fs::write(&tmp, encrypted).map_err(|e| e.to_string())?;
                 std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
             });

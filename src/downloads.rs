@@ -531,6 +531,15 @@ fn disposition_name(header: &str) -> Option<String> {
 
 /// The worker: fetch `url` into `path` (resuming from `from` bytes).
 fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, String> {
+    // Resume from what's really on disk: the saved count can be older than
+    // the part file (or the part file may be gone).
+    let from = if from > 0 {
+        std::fs::metadata(partial_path(path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -548,7 +557,17 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         Err(ureq::Error::StatusCode(code)) => return Err(format!("Server error {code}")),
         Err(e) => return Err(format!("Network error: {e}")),
     };
-    let resumed = from > 0 && response.status().as_u16() == 206;
+    // Only append when the server resumes exactly where the part file ends.
+    let resumed = from > 0
+        && response.status().as_u16() == 206
+        && response
+            .headers()
+            .get("Content-Range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            == Some(from);
     let header = |name: &str| {
         response
             .headers()
@@ -611,7 +630,28 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
     file.flush().ok();
     drop(file);
     std::fs::rename(&part, &path).map_err(|e| format!("Can't finish file: {e}"))?;
+    mark_of_the_web(&path, url);
     Ok(path)
+}
+
+/// Tag a download as coming from the internet (the Zone.Identifier stream),
+/// so SmartScreen and Office Protected View still check it.
+fn mark_of_the_web(path: &Path, url: &str) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let host = url::Url::parse(url)
+            .ok()
+            .map(|u| format!("{}://{}/", u.scheme(), u.host_str().unwrap_or("")))
+            .unwrap_or_default();
+        let _ = std::fs::write(
+            std::path::PathBuf::from(stream),
+            format!("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl={host}\r\nHostUrl={host}\r\n"),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (path, url);
 }
 
 /// Open a finished file with its default app.

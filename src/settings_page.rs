@@ -888,7 +888,7 @@ impl SettingsPage {
                             let script = &mut s.user_scripts[k];
                             let title = if script.name.is_empty() { "Untitled script".to_string() } else { script.name.clone() };
                             let sub = format!("Runs on: {}", if script.matches.trim().is_empty() { "every site".into() } else { script.matches.replace('\n', ", ") });
-                            toggle_row(ui, &title, &sub, "lumox_us_on", &mut script.enabled, !editing);
+                            toggle_row(ui, &title, &sub, &format!("lumox_us_on_{k}"), &mut script.enabled, !editing);
                             if editing {
                                 row(ui, "Name", "", false, |ui| {
                                     text_field(ui, "lumox_us_name", &mut script.name, "Script name", 320.0);

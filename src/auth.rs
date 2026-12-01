@@ -49,7 +49,7 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
     // Dim the page behind.
     let veil = ctx.layer_painter(egui::LayerId::new(
         Order::Foreground,
-        Id::new("lumox_auth_veil"),
+        Id::new("lumox_auth"), // the card's layer, drawn first: the veil sits under the card,
     ));
     veil.rect_filled(area, CornerRadius::ZERO, Color32::from_black_alpha(150));
 

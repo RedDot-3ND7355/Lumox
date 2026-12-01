@@ -534,7 +534,7 @@ impl Palette {
                 let list_top = bar.bottom() + 8.0;
                 // Springing highlight under the selected row.
                 if shown > 0 {
-                    let y = list_top + (self.selected - first) as f32 * ROW;
+                    let y = list_top + self.selected.saturating_sub(first) as f32 * ROW;
                     let sy =
                         crate::tabs::spring_value(ctx, Id::new("lumox_palette_hl"), y, 0.45, y);
                     let hl =

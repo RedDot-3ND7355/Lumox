@@ -388,7 +388,10 @@ impl DevTools {
                 let parents: std::collections::HashMap<u32, i64> =
                     self.nodes.iter().map(|n| (n.id, n.parent)).collect();
                 let mut at = parents.get(&sel).copied().unwrap_or(-1);
-                while at >= 0 {
+                // The tree comes from the page: never trust it to end.
+                let mut steps = 0;
+                while at >= 0 && steps <= parents.len() {
+                    steps += 1;
                     self.collapsed.remove(&(at as u32));
                     at = parents.get(&(at as u32)).copied().unwrap_or(-1);
                 }
@@ -448,6 +451,11 @@ impl DevTools {
 
     /// The user picked an element on the page.
     pub fn on_picked(&mut self, id: u32) {
+        // Only when Lumox asked (pick mode, or Inspect on the open panel):
+        // a page can't pop DevTools open by faking the message.
+        if !self.picking && !self.open {
+            return;
+        }
         self.picking = false;
         self.open = true;
         self.tab = Tab::Elements;

@@ -364,17 +364,17 @@ fn sanitize(name: &str) -> String {
 pub fn print_file(path: &Path) {
     #[cfg(windows)]
     {
+        // One -Command string with the path single-quoted, so spaces, $ or ;
+        // in the path stay part of the name.
+        let quoted = format!("'{}'", path.to_string_lossy().replace('\'', "''"));
         let _ = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Start-Process",
-                "-FilePath",
+                &format!("Start-Process -FilePath {quoted} -Verb Print"),
             ])
-            .arg(path)
-            .args(["-Verb", "Print"])
             .spawn();
     }
     #[cfg(not(windows))]

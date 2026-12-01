@@ -434,14 +434,16 @@ pub fn uninstall(dir: PathBuf, remove_data: bool, p: Shared) {
 /// folder) a moment after it closes.
 pub fn remove_self(dir: &Path) {
     let me = std::env::current_exe().unwrap_or_default();
-    let _ = quiet("cmd")
-        .args([
-            "/C",
-            &format!(
-                "ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir /q \"{}\"",
-                me.to_string_lossy(),
-                dir.to_string_lossy()
-            ),
-        ])
-        .spawn();
+    let mut cmd = quiet("cmd");
+    // Raw: cmd doesn't understand the \" escaping Rust adds around quotes.
+    let line = format!(
+        "/C ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir /q \"{}\"",
+        me.to_string_lossy(),
+        dir.to_string_lossy()
+    );
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut cmd, line);
+    #[cfg(not(windows))]
+    cmd.arg(line);
+    let _ = cmd.spawn();
 }

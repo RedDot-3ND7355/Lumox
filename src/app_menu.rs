@@ -20,6 +20,9 @@ pub struct AppMenu {
     /// Top-right corner the menu hangs from.
     anchor: Pos2,
     opened_at: f64,
+    /// When a click outside closed it: the same click on the ⋮ button
+    /// mustn't open it again.
+    closed_at: f64,
     more_tools: bool,
 }
 
@@ -70,6 +73,9 @@ impl AppMenu {
     }
 
     pub fn toggle(&mut self, anchor: Pos2, time: f64) {
+        if !self.open && time - self.closed_at < 0.3 {
+            return;
+        }
         self.open = !self.open;
         self.anchor = anchor;
         self.opened_at = time;
@@ -315,6 +321,7 @@ impl AppMenu {
         }
         if close {
             self.open = false;
+            self.closed_at = time;
         }
         out
     }

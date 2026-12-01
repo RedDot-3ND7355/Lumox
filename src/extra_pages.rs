@@ -46,9 +46,10 @@ fn html_escape(s: &str) -> String {
 
 /// JSON for a `<script>` block (no `</script>` break-out).
 fn script_json(s: &str) -> String {
+    // Every < escaped: "</script>" and "<!--<script" can't end or confuse the block.
     serde_json::to_string(s)
         .unwrap_or_else(|_| "\"\"".into())
-        .replace("</", "<\\/")
+        .replace('<', "\\u003c")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }

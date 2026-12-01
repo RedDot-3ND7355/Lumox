@@ -42,7 +42,7 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
 <main>
   <div class="hello"><h1 id="hi">Hello</h1><div class="sub">Rendered by Servo · built in Rust</div></div>
   <div class="wrap">
-    <div class="rim" id="rim"><form action="https://duckduckgo.com/" method="get"><div class="in">
+    <div class="rim" id="rim"><form action="__ENGINE__" method="get"><div class="in">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <input name="q" id="q" autocomplete="off" aria-label="Search the web"><span class="ph">Search the web</span>
       <button aria-label="Search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
@@ -195,7 +195,7 @@ const PRIVATE_HTML: &str = r##"<!doctype html>
 <main>
   <div class="icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="__A__" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">__ICON__</svg></div>
   <div><h1>__TITLE__</h1><div class="lead">__LEAD__</div></div>
-  <form action="https://duckduckgo.com/" method="get"><div class="search"><input name="q" autocomplete="off" placeholder="__PLACEHOLDER__"></div></form>
+  <form action="__ENGINE__" method="get"><div class="search"><input name="q" autocomplete="off" placeholder="__PLACEHOLDER__"></div></form>
   <div class="cards">
     <div class="card"><div class="t">Not saved</div><div class="l">__NOT__</div></div>
     <div class="card"><div class="t">Still visible to</div><div class="l">Websites you visit<br>Your employer or school<br>Your internet provider</div></div>
@@ -257,8 +257,9 @@ fn shortcuts_json() -> String {
         .unwrap_or_else(|| {
             serde_json::to_string(&crate::settings::Shortcut::defaults()).unwrap_or_default()
         });
-    // Safe inside <script>.
-    json.replace("</", "<\\/")
+    // Safe inside <script>: every < escaped (a site's data: icon could hold
+    // "<!--<script", which would swallow the rest of the page).
+    json.replace('<', "\\u003c")
 }
 
 pub fn new_tab_url() -> Url {
@@ -285,7 +286,7 @@ pub fn new_tab_url() -> Url {
     };
     let html = base
         .replace("__FRAME_MS__", frame_ms)
-        .replace("https://duckduckgo.com/", engine().1)
+        .replace("__ENGINE__", engine().1)
         .replace("</body></html>", &format!("{SUGGEST_JS}</body></html>"));
     Url::parse(&format!(
         "data:text/html;charset=utf-8,{}",
@@ -740,10 +741,25 @@ fn icon_links(html: &str) -> Vec<String> {
     let mut at = 0;
     while let Some(i) = lower[at..].find("<link") {
         let start = at + i;
-        let end = lower[start..]
-            .find('>')
-            .map(|e| start + e)
-            .unwrap_or(lower.len());
+        // The tag ends at the first > outside quotes (emoji favicons put
+        // whole <svg> markup inside href="data:…").
+        let end = {
+            let mut quote: Option<u8> = None;
+            let mut end = lower.len();
+            for (i, b) in lower.bytes().enumerate().skip(start) {
+                match (quote, b) {
+                    (Some(q), _) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(b),
+                    (None, b'>') => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            end
+        };
         let tag = &html[start..end];
         let tag_l = &lower[start..end];
         at = end;

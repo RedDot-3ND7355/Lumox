@@ -112,12 +112,19 @@ fn user_script(u: &crate::settings::UserScriptEntry) -> String {
         .filter(|p| !p.is_empty())
         .collect();
     let name = serde_json::to_string(&u.name).unwrap_or("\"\"".into());
+    // Run-once guard per script (name + code), so two scripts that share a
+    // name ("My script") both run.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in u.name.bytes().chain(u.code.bytes()) {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let guard = format!("\"__lumoxUS{hash:x}\"");
     format!(
-        r#"(function(){{var P={pats},N={name};
+        r#"(function(){{var P={pats},N={name},G={guard};
 function rx(p){{if(p==='*'||p==='<all_urls>')return /.*/;if(!/[\/*]/.test(p))p='*://*.'+p.replace(/^\*\./,'')+'/*';
 return new RegExp('^'+p.replace(/[.+?^${{}}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$');}}
 var u=location.href,ok=P.length===0||P.some(function(p){{try{{var r=rx(p);return r.test(u)||r.test(u.replace('://','://www.'));}}catch(e){{return false;}}}});
-if(!ok||window['__lumoxUS'+N])return;window['__lumoxUS'+N]=1;
+if(!ok||window[G])return;window[G]=1;
 var GM_info={{script:{{name:N}},scriptHandler:'Lumox'}};
 function GM_addStyle(css){{var s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);return s;}}
 function GM_setValue(k,v){{try{{localStorage.setItem('__lumoxgm_'+N+k,JSON.stringify(v));}}catch(e){{}}}}
@@ -384,28 +391,42 @@ const NEON_CONTROLS: &str = r#"(function () {
 /// wraps getUserMedia to ask first (once per site, remembered like other
 /// permissions). The answer comes back through `window.__lumoxPermAnswer`.
 const MEDIA_GATE: &str = r#"(function () {
-  if (window.__lumoxMediaGate || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-  window.__lumoxMediaGate = true;
-  var md = navigator.mediaDevices, original = md.getUserMedia.bind(md), next = 0, waiting = {};
-  window.__lumoxPermAnswer = function (id, allowed) {
-    var w = waiting[id];
-    if (!w) return;
-    delete waiting[id];
-    w(allowed);
-  };
-  md.getUserMedia = function (c) {
+  var MD = window.MediaDevices;
+  if (window.__lumoxMediaGate || !MD || !MD.prototype.getUserMedia) return;
+  Object.defineProperty(window, '__lumoxMediaGate', { value: true });
+  // Captured before any page script runs, so a page can't read the request
+  // ids (they're random) or answer its own prompt.
+  var debug = console.debug.bind(console), original = MD.prototype.getUserMedia, waiting = Object.create(null);
+  var callOriginal = Function.prototype.call.bind(original);
+  function newId() {
+    var a = new Uint32Array(2);
+    crypto.getRandomValues(a);
+    return (a[0] & 0x1fffff) * 4294967296 + a[1];
+  }
+  Object.defineProperty(window, '__lumoxPermAnswer', {
+    value: function (id, allowed) {
+      var w = waiting[id];
+      if (typeof w !== 'function') return;
+      delete waiting[id];
+      w(allowed);
+    }
+  });
+  // Patched on the prototype so MediaDevices.prototype.getUserMedia.call(...)
+  // can't skip the prompt.
+  MD.prototype.getUserMedia = function (c) {
+    var self = this;
     c = c || {};
     var wants = [];
     if (c.video) wants.push('camera');
     if (c.audio) wants.push('microphone');
-    if (!wants.length) return original(c);
-    var id = ++next;
+    if (!wants.length) return callOriginal(self, c);
+    var id = newId();
     return new Promise(function (resolve, reject) {
       waiting[id] = function (allowed) {
-        if (allowed) original(c).then(resolve, reject);
+        if (allowed) callOriginal(self, c).then(resolve, reject);
         else reject(new DOMException('Permission denied', 'NotAllowedError'));
       };
-      console.debug('__lumox_dt__:perm:' + id + ':' + wants.join(','));
+      debug('__lumox_dt__:perm:' + id + ':' + wants.join(','));
     });
   };
 })();"#;
@@ -492,7 +513,11 @@ const ICE_SERVERS: &str = r#"(function () {
     });
     return out;
   }
-  function Wrapped(c, extra) { return extra === undefined ? new Native(config(c)) : new Native(config(c), extra); }
+  // Reflect.construct keeps subclasses (class X extends RTCPeerConnection) working.
+  function Wrapped(c, extra) {
+    var args = extra === undefined ? [config(c)] : [config(c), extra];
+    return Reflect.construct(Native, args, new.target || Native);
+  }
   Wrapped.prototype = Native.prototype;
   Object.setPrototypeOf(Wrapped, Native);
   Wrapped.__lumoxIce = true;
@@ -514,7 +539,11 @@ const CERT_PAGE: &str = r##"(function () {
     var allow = buttons.filter(function (b) { return /allow certificate/i.test(b.textContent); })[0];
     var back = buttons.filter(function (b) { return /go back/i.test(b.textContent); })[0];
     var pre = document.querySelector('pre');
-    if (!allow || !back || document.getElementById('__lumox_cert')) return false;
+    // Only Servo's own page: exactly its two buttons and a <pre> holding a
+    // base64 certificate, so ordinary pages with similar buttons are left alone.
+    var isServoPage = buttons.length === 2 && pre && document.querySelectorAll('pre').length === 1 &&
+      /^[A-Za-z0-9+\/=\s]{200,}$/.test(pre.textContent.trim());
+    if (!allow || !back || !isServoPage || document.getElementById('__lumox_cert')) return false;
     try { console.debug('__lumox_dt__:certerror'); } catch (e) {}
     var reason = '';
     var p = document.querySelector('p');
