@@ -341,6 +341,8 @@ pub struct Chrome {
     /// Right after a tab switch: don't paint the new tab yet, keep showing
     /// the last frame until the new one is ready (avoids a white flash).
     pub hold_page_frame: bool,
+    /// The tab-switch veil (fade, or fade with the spinning logo).
+    tab_transition: Option<crate::transition::TabTransition>,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -444,6 +446,7 @@ impl Chrome {
             cert_error: false,
             tab_search: crate::tabs::TabSearch::default(),
             hold_page_frame: false,
+            tab_transition: None,
             devtools: Default::default(),
         }
     }
@@ -511,6 +514,12 @@ impl Chrome {
                 m.surrender_focus(id);
             }
         });
+    }
+
+    /// A tab switch started: fade the page into the veil (see transition.rs).
+    pub fn begin_tab_transition(&mut self) {
+        let now = self.time();
+        self.tab_transition = Some(crate::transition::TabTransition::new(now));
     }
 
     pub fn focus_location(&mut self) {
@@ -972,6 +981,7 @@ impl Chrome {
             cert_error,
             tab_search,
             hold_page_frame,
+            tab_transition,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1433,6 +1443,18 @@ impl Chrome {
                 }
             }
 
+            // The tab-switch veil over the page while the new tab gets ready.
+            let logo = ctx
+                .data(|d| d.get_temp::<egui::TextureHandle>(Id::new("lumox_logo_tex")))
+                .map(|t| t.id());
+            crate::transition::show(
+                ctx,
+                content_rect,
+                tab_transition,
+                *hold_page_frame,
+                settings.tab_transition,
+                logo,
+            );
             // The tab dropdown (▾ +N pill, Ctrl+Shift+A). Drawn before the page's
             // dialogs and the find bar so it takes Enter/Escape first (the
             // Foreground area keeps it on top).

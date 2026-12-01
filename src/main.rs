@@ -49,6 +49,7 @@ mod suggest;
 mod system;
 mod tabs;
 mod toast;
+mod transition;
 mod ui;
 mod updates;
 mod vault;
@@ -723,6 +724,12 @@ impl Lumox {
         );
         if index != previous {
             self.switch_hold.set(Some((tabs[index].key, now, woke)));
+            // A real switch (not the first tab at startup): the veil.
+            if previous < tabs.len() || previous == usize::MAX {
+                if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+                    chrome.begin_tab_transition();
+                }
+            }
         }
         self.active.set(index);
         for (i, tab) in tabs.iter().enumerate() {

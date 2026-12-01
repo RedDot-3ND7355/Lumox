@@ -135,6 +135,8 @@ pub struct Settings {
     pub skipped_version: String,
     /// Link schemes (mailto, steam…) opened in their app without asking.
     pub external_allowed: Vec<String>,
+    /// Tab switch animation: 0 Off, 1 Fade, 2 Fade with the logo.
+    pub tab_transition: u8,
     /// Built-in: user scripts (Greasemonkey / Tampermonkey style).
     pub user_scripts_on: bool,
     pub user_scripts: Vec<UserScriptEntry>,
@@ -288,6 +290,7 @@ impl Default for Settings {
             custom_engines: Vec::new(),
             check_updates: true,
             skipped_version: String::new(),
+            tab_transition: 2,
             external_allowed: vec!["mailto".into(), "tel".into(), "sms".into(), "callto".into()],
             user_scripts_on: true,
             user_scripts: Vec::new(),

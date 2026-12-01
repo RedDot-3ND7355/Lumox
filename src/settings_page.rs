@@ -44,7 +44,7 @@ const KEYWORDS: [&str; 17] = [
     "password autofill vault generator payment address",
     "privacy cookies clear browsing data cleaner shields site data close",
     "performance memory freeze tab ram cpu saver limit",
-    "theme colour color rim glow motion glass blur tab layout",
+    "theme colour color rim glow motion glass blur tab layout tab switch transition animation",
     "ad block adblock tracker filter easylist easyprivacy fanboy acceptable custom pop-up popup smooth scroll neon controls miner crypto dark mode cookie banner tracking link cleaner zapper element colour color picker eyedropper",
     "user scripts greasemonkey tampermonkey userscript javascript",
     "search engine duckduckgo google bing brave keyword shortcut custom",
@@ -607,6 +607,26 @@ impl SettingsPage {
                                 &[true, true],
                             ) {
                                 s.vertical_tabs = i == 1;
+                            }
+                        },
+                    );
+                });
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    row(
+                        ui,
+                        "Tab switch",
+                        "How the page changes when you switch tabs (follows Reduce motion)",
+                        true,
+                        |ui| {
+                            if let Some(i) = pages::segmented(
+                                ui,
+                                "lumox_set_tab_transition",
+                                &["Off", "Fade", "Logo"],
+                                s.tab_transition.min(2) as usize,
+                                &[true, true, true],
+                            ) {
+                                s.tab_transition = i as u8;
                             }
                         },
                     );
