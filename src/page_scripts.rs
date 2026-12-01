@@ -538,22 +538,28 @@ pub const CERT_PAGE: &str = r##"(function () {
     var buttons = Array.prototype.slice.call(document.querySelectorAll('button'));
     var allow = buttons.filter(function (b) { return /allow certificate/i.test(b.textContent); })[0];
     var back = buttons.filter(function (b) { return /go back/i.test(b.textContent); })[0];
-    var pre = document.querySelector('pre');
+    // The certificate: Servo prints it as one long base64 run, in a <pre>
+    // or straight in the page's text.
+    var certText = '';
+    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
+    var node;
+    while ((node = walker.nextNode())) {
+      var m = node.nodeValue.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '').match(/[A-Za-z0-9+\/=]{200,}/);
+      if (m) { certText = m[0]; break; }
+    }
     // Only Servo's own page: a tiny page with its "Go back" and "Allow
-    // certificate" buttons and a <pre> holding the certificate (base64,
-    // maybe with PEM header lines), so ordinary pages are left alone.
-    var certText = pre ? pre.textContent.replace(/-----[A-Z ]+-----/g, '').trim() : '';
+    // certificate" buttons, titled "Certificate error" or holding a
+    // certificate, so ordinary pages are left alone.
     var small = document.body && document.body.querySelectorAll('*').length < 40;
-    var isServoPage = buttons.length <= 3 && pre && small &&
-      document.querySelectorAll('pre').length === 1 &&
-      /^[A-Za-z0-9+\/=\s]{200,}$/.test(certText);
+    var isServoPage = buttons.length <= 3 && small &&
+      (document.title.trim() === 'Certificate error' || certText.length >= 200);
     if (!allow || !back || !isServoPage || document.getElementById('__lumox_cert')) return false;
     try { console.debug('__lumox_dt__:certerror'); } catch (e) {}
     var reason = '';
     var p = document.querySelector('p');
     if (p) reason = p.textContent.trim();
     var host = location.hostname || 'this site';
-    var cert = certText;
+    var cert = certText.replace(/(.{64})/g, '$1\n').trim();
     document.title = 'Certificate error';
     var root = document.createElement('div');
     root.id = '__lumox_cert';
@@ -594,7 +600,15 @@ pub const CERT_PAGE: &str = r##"(function () {
     allow.textContent = 'Continue to ' + host + ' (unsafe)';
     root.querySelector('.slot-back').appendChild(back);
     root.querySelector('.slot-allow').appendChild(allow);
-    (document.body || document.documentElement).appendChild(root);
+    // Keep Servo's own nodes (its buttons' code may look them up) but out of
+    // sight, bare text included.
+    var body = document.body || document.documentElement;
+    var keep = document.createElement('div');
+    keep.hidden = true;
+    keep.id = '__lumox_cert_orig';
+    while (body.firstChild) keep.appendChild(body.firstChild);
+    body.appendChild(keep);
+    body.appendChild(root);
     return true;
   }
   if (!run()) document.addEventListener('DOMContentLoaded', run);

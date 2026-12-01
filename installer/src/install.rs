@@ -161,6 +161,11 @@ pub fn install(opts: Options, p: Shared) {
     }
 }
 
+/// Files older Lumox versions installed that are no longer shipped.
+/// gstwinks.dll: the deprecated ksvideosrc camera source (cameras use
+/// Media Foundation now).
+const OBSOLETE: &[&str] = &["gstwinks.dll"];
+
 fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
     // Files in use can't be replaced: ask open Lumox windows to close (they
     // save on the way out), then make sure they're gone.
@@ -229,6 +234,12 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
             {
                 let _ = std::fs::remove_file(opts.dir.join(name));
             }
+        }
+    }
+    // Left by versions from before files.txt tracked them.
+    for name in OBSOLETE {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            let _ = std::fs::remove_file(opts.dir.join(name));
         }
     }
     // What uninstall removes.

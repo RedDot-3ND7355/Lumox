@@ -119,10 +119,10 @@ jobs:
           Write-Host "Patched $name $($hit.pkg.version): $target"
           Select-String -Path $target -Pattern 'http2_max_header_list_size' -Context 3,1
 
-      # servo-media sets vp8enc's "error-resilient" from a string, but in this
-      # GStreamer it's a flags property, so glib panics and the page's script
-      # thread dies (the page freezes when a camera is picked for WebRTC).
-      # Set it from its string form instead, which flags accept.
+      # servo-media sets enum/flags properties (vp8enc "error-resilient",
+      # rtpvp8pay "picture-id-mode") from plain strings, so glib panics and the
+      # page's script thread dies (the page freezes when a camera is picked
+      # for WebRTC). Set them through the _from_str setters instead.
       - name: Patch servo-media's VP8 encoder setup
         shell: pwsh
         run: |
@@ -142,14 +142,17 @@ jobs:
           $done = $false
           foreach ($f in Get-ChildItem -Recurse $dest -Filter *.rs) {
             $code = Get-Content -Raw $f.FullName
-            if ($code -notmatch '"error-resilient"') { continue }
-            $new = [regex]::Replace($code, '\.set_property\(\s*"error-resilient"\s*,[^;]*?\)\s*;', '.set_property_from_str("error-resilient", "default");')
-            $new = [regex]::Replace($new, '\.property\(\s*"error-resilient"\s*,[^)]*\)', '.property_from_str("error-resilient", "default")')
+            # Every property set from a string literal: enum and flags
+            # properties (vp8enc error-resilient, rtpvp8pay picture-id-mode)
+            # only take strings through the _from_str setters, which also
+            # work for plain string properties.
+            $new = [regex]::Replace($code, '\.set_property\(\s*("[^"]+")\s*,\s*("[^"]*")\s*\)', '.set_property_from_str($1, $2)')
+            $new = [regex]::Replace($new, '\.property\(\s*("[^"]+")\s*,\s*("[^"]*")\s*\)', '.property_from_str($1, $2)')
             if ($new -ne $code) {
               [System.IO.File]::WriteAllText($f.FullName, $new)
               Write-Host "Patched $($f.FullName)"
-              Select-String -Path $f.FullName -Pattern 'error-resilient' -Context 2,1
-              $done = $true
+              Select-String -Path $f.FullName -Pattern '_from_str\(' -Context 1,0
+              if ($new -match '"error-resilient"') { $done = $true }
             }
           }
           if (-not $done) { throw "Couldn't find vp8enc's error-resilient setting in $name $($pkg.version)" }

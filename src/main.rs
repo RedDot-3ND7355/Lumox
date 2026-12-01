@@ -140,7 +140,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // ksvideosrc is deprecated; if an older install left it behind, keep
         // GStreamer's auto-picking from choosing it.
         if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
-            std::env::set_var("GST_PLUGIN_FEATURE_RANK", "ksvideosrc:NONE");
+            std::env::set_var(
+                "GST_PLUGIN_FEATURE_RANK",
+                "ksvideosrc:NONE,ksdeviceprovider:NONE",
+            );
         }
         // GStreamer's HLS/DASH downloads (souphttpsrc) need GIO's TLS module.
         // GIO loads every DLL in its module folder, so give it a folder of
@@ -4828,7 +4831,12 @@ impl WebViewDelegate for Lumox {
     fn notify_url_changed(&self, _: WebView, _: Url) {
         self.window.request_redraw();
     }
-    fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        // Servo's certificate-error page: restyle it (the script checks the
+        // page is really Servo's before touching it).
+        if title.as_deref().map(str::trim) == Some("Certificate error") {
+            webview.evaluate_javascript(page_scripts::CERT_PAGE.to_string(), |_| {});
+        }
         self.window.request_redraw();
     }
     /// Dropdowns, pickers, alert/confirm/prompt and the page's right-click menu.
