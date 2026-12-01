@@ -279,7 +279,7 @@ impl Popovers {
                                     (vec2(4.0, -4.0), vec2(-4.0, 4.0)),
                                 ] {
                                     painter
-                                        .line_segment([c + a, c + b], egui::Stroke::new(1.4, x_c));
+                                        .line_segment([c + a, c + b], egui::Stroke::new(1.4_f32, x_c));
                                 }
                                 if r.on_hover_text("Ask again next time").clicked() {
                                     commands.push(Command::ForgetPermission(
@@ -305,7 +305,7 @@ impl Popovers {
                                     pill,
                                     CornerRadius::same(13),
                                     crate::ui::with_alpha(tone, if p.hovered() { 44 } else { 26 }),
-                                    egui::Stroke::new(1.0, crate::ui::with_alpha(tone, 110)),
+                                    egui::Stroke::new(1.0_f32, crate::ui::with_alpha(tone, 110)),
                                     egui::StrokeKind::Inside,
                                 );
                                 painter.text(

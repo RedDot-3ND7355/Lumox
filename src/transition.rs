@@ -120,12 +120,18 @@ pub fn show(
         // Fades in along the arc towards the bright head.
         let strength = 0.25 + 0.75 * f0;
         let col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a(255.0 * strength));
-        painter.add(Shape::line_segment([p(f0), p(f1)], Stroke::new(3.0, col)));
+        painter.add(Shape::line_segment(
+            [p(f0), p(f1)],
+            Stroke::new(3.0_f32, col),
+        ));
         // Glow under the bright part.
         if f0 > 0.6 {
             let glow =
                 Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a(40.0 * strength));
-            painter.add(Shape::line_segment([p(f0), p(f1)], Stroke::new(9.0, glow)));
+            painter.add(Shape::line_segment(
+                [p(f0), p(f1)],
+                Stroke::new(9.0_f32, glow),
+            ));
         }
     }
     // The head: a bright dot.

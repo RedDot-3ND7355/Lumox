@@ -92,14 +92,14 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                 crate::ui::with_alpha(violet, 34),
             );
             let c = badge.center();
-            painter.circle_stroke(c + vec2(-4.0, 0.0), 5.0, Stroke::new(1.8, violet));
+            painter.circle_stroke(c + vec2(-4.0, 0.0), 5.0, Stroke::new(1.8_f32, violet));
             painter.line_segment(
                 [c + vec2(1.0, 0.0), c + vec2(10.0, 0.0)],
-                Stroke::new(1.8, violet),
+                Stroke::new(1.8_f32, violet),
             );
             painter.line_segment(
                 [c + vec2(7.0, 0.0), c + vec2(7.0, 4.0)],
-                Stroke::new(1.8, violet),
+                Stroke::new(1.8_f32, violet),
             );
             painter.text(
                 pos2(badge.right() + 12.0, badge.top() + 1.0),
@@ -149,7 +149,7 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                         CornerRadius::same(15),
                         crate::ui::with_alpha(violet, if on || r.hovered() { 46 } else { 22 }),
                         Stroke::new(
-                            1.0,
+                            1.0_f32,
                             crate::ui::with_alpha(violet, if on { 160 } else { 70 }),
                         ),
                         egui::StrokeKind::Inside,
@@ -190,7 +190,7 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                     r,
                     CornerRadius::same(12),
                     Color32::from_rgb(7, 6, 11),
-                    Stroke::new(1.0, Color32::from_white_alpha(32)),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
                     egui::StrokeKind::Inside,
                 );
                 ui.scope_builder(
@@ -248,7 +248,7 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                     Color32::TRANSPARENT
                 },
                 Stroke::new(
-                    1.2,
+                    1.2_f32,
                     if prompt.remember {
                         violet
                     } else {
@@ -261,11 +261,11 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                 let c = check.center();
                 painter.line_segment(
                     [c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.5)],
-                    Stroke::new(2.0, Color32::BLACK),
+                    Stroke::new(2.0_f32, Color32::BLACK),
                 );
                 painter.line_segment(
                     [c + vec2(-1.0, 3.5), c + vec2(4.5, -3.5)],
-                    Stroke::new(2.0, Color32::BLACK),
+                    Stroke::new(2.0_f32, Color32::BLACK),
                 );
             }
             painter.text(
@@ -318,7 +318,7 @@ pub fn show(ctx: &egui::Context, area: Rect, prompt: &mut AuthPrompt) -> Option<
                 } else {
                     Color32::TRANSPARENT
                 },
-                Stroke::new(1.0, Color32::from_white_alpha(40)),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
                 egui::StrokeKind::Inside,
             );
             painter.text(

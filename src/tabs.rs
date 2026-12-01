@@ -992,7 +992,6 @@ fn gap_after(width: f32) -> f32 {
 
 /// The tab dropdown: tabs that don't fit in the bar, every tab of this space,
 /// recently closed ones, and a search box (Ctrl+Shift+A).
-#[derive(Default)]
 pub struct TabSearch {
     pub open: bool,
     pub query: String,
@@ -1008,6 +1007,24 @@ pub struct TabSearch {
     opened_at: f64,
     selected: usize,
     focus: bool,
+}
+
+// egui's Rect has no Default: start both rects empty.
+impl Default for TabSearch {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            hidden: Vec::new(),
+            closed: Vec::new(),
+            anchor: None,
+            pill: Rect::NOTHING,
+            rect: Rect::NOTHING,
+            opened_at: 0.0,
+            selected: 0,
+            focus: false,
+        }
+    }
 }
 
 impl TabSearch {
