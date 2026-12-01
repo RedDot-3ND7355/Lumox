@@ -568,6 +568,10 @@ struct Lumox {
     zoom_seen: RefCell<HashMap<u64, (String, f32, String)>>,
     /// The screenshot area picker is open (only then may a page say "shot:").
     shot_armed: Cell<bool>,
+    /// Just switched to this tab (key, when): keep showing the previous
+    /// frame until its first new frame is ready, so there's no white flash.
+    /// (A woken frozen tab waits for its page to load, up to 1.5 s.)
+    switch_hold: Cell<Option<(u64, Instant, bool)>>,
     /// Page sources fetched for "View page source".
     source_done: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
     /// Real positions for navigator.geolocation (Windows Location).
@@ -698,6 +702,7 @@ impl Lumox {
             tab.is_frozen()
                 .then(|| tab.url.clone().unwrap_or_else(newtab::new_tab_url))
         };
+        let woke = wake_url.is_some();
         if let Some(url) = wake_url {
             let webview = self.new_webview(url);
             self.tabs.borrow_mut()[index].webview = Some(webview);
@@ -716,6 +721,9 @@ impl Lumox {
             "Switch tab {previous} -> {index}: {}",
             tabs[index].url.as_ref().map(|u| u.as_str()).unwrap_or("")
         );
+        if index != previous {
+            self.switch_hold.set(Some((tabs[index].key, now, woke)));
+        }
         self.active.set(index);
         for (i, tab) in tabs.iter().enumerate() {
             let Some(webview) = &tab.webview else {
@@ -2960,6 +2968,29 @@ impl Lumox {
                 chrome.open_eyedropper(w, h, rgba);
             }
             chrome.set_active_space(active_space());
+            // Hold the old frame briefly after a tab switch (no white flash);
+            // never longer than 350 ms, in case no new frame comes.
+            let loaded = active
+                .as_ref()
+                .is_some_and(|w| matches!(w.load_status(), LoadStatus::Complete));
+            if let Some((_, _, true)) = self.switch_hold.get() {
+                if loaded {
+                    self.switch_hold.set(None);
+                }
+            }
+            chrome.hold_page_frame = match self.switch_hold.get() {
+                Some((_, at, woke))
+                    if at.elapsed() < Duration::from_millis(if woke { 1500 } else { 350 }) =>
+                {
+                    self.window.request_redraw();
+                    true
+                }
+                Some(_) => {
+                    self.switch_hold.set(None);
+                    false
+                }
+                None => false,
+            };
             let commands = chrome.update(
                 &self.window,
                 &tab_infos,
@@ -4596,7 +4627,16 @@ impl WebViewDelegate for Lumox {
         }
         *self.hovered_link.borrow_mut() = status.and_then(|s| Url::parse(s.trim()).ok());
     }
-    fn notify_new_frame_ready(&self, _: WebView) {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        // The tab we just switched to has its first frame: show it.
+        if let (Some((key, _, woke)), Some(this)) = (self.switch_hold.get(), self.tab_key(&webview))
+        {
+            // A woken tab's first frames are a blank page: wait for the load.
+            let ready = !woke || matches!(webview.load_status(), LoadStatus::Complete);
+            if key == this && ready {
+                self.switch_hold.set(None);
+            }
+        }
         self.window.request_redraw();
     }
     fn notify_url_changed(&self, _: WebView, _: Url) {
@@ -5363,6 +5403,7 @@ impl ApplicationHandler<WakerEvent> for App {
             cert_errors: RefCell::new(HashMap::new()),
             source_done: Arc::new(Mutex::new(Vec::new())),
             shot_armed: Cell::new(false),
+            switch_hold: Cell::new(None),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {

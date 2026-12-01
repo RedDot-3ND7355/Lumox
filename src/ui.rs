@@ -338,6 +338,9 @@ pub struct Chrome {
     pub cert_error: bool,
     /// The tab dropdown (tabs that don't fit, search, recently closed).
     pub tab_search: crate::tabs::TabSearch,
+    /// Right after a tab switch: don't paint the new tab yet, keep showing
+    /// the last frame until the new one is ready (avoids a white flash).
+    pub hold_page_frame: bool,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -440,6 +443,7 @@ impl Chrome {
             zoom_badge: None,
             cert_error: false,
             tab_search: crate::tabs::TabSearch::default(),
+            hold_page_frame: false,
             devtools: Default::default(),
         }
     }
@@ -837,6 +841,7 @@ impl Chrome {
 
     /// Page fullscreen: the active page over the whole window, nothing else.
     fn update_fullscreen(&mut self, window: &Window, active_webview: Option<&WebView>) {
+        let hold = self.hold_page_frame;
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
         let full = Rect::from_min_size(
@@ -860,7 +865,9 @@ impl Chrome {
                         h.max(1.0) as u32,
                     ));
                 }
-                webview.paint();
+                if !hold {
+                    webview.paint();
+                }
             }
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
                 ctx.layer_painter(LayerId::background()).add(PaintCallback {
@@ -964,6 +971,7 @@ impl Chrome {
             zoom_badge,
             cert_error,
             tab_search,
+            hold_page_frame,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1679,7 +1687,8 @@ impl Chrome {
                 None => (content_rect, None),
             };
             *split_rects = right_rect.map(|r| (left_rect, r));
-            let fit = |webview: &WebView, r: Rect| {
+            let hold = *hold_page_frame;
+            let fit = |webview: &WebView, r: Rect, hold: bool| {
                 let wanted_width: f32 = r.width() * scale;
                 let wanted_height: f32 = r.height() * scale;
                 let current = webview.size();
@@ -1691,10 +1700,12 @@ impl Chrome {
                         wanted_height.max(1.0) as u32,
                     ));
                 }
-                webview.paint();
+                if !hold {
+                    webview.paint();
+                }
             };
             if let Some(webview) = active_webview {
-                fit(webview, left_rect);
+                fit(webview, left_rect, hold);
             }
             let blit = |context: &Rc<OffscreenRenderingContext>, r: Rect| {
                 if let Some(render_to_parent) = context.render_to_parent_callback() {
@@ -1713,7 +1724,7 @@ impl Chrome {
             };
             blit(rendering_context, left_rect);
             if let (Some(sv), Some(right)) = (&split, right_rect) {
-                fit(&sv.webview, right);
+                fit(&sv.webview, right, false);
                 blit(&sv.context, right);
                 // Pane rims and the handle, above the pages.
                 let painter = ctx.layer_painter(LayerId::new(
