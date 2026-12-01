@@ -14,7 +14,9 @@ pub const OFF: u8 = 0;
 pub const FADE: u8 = 1;
 
 pub struct TabTransition {
-    start: f64,
+    /// When the veil started fading in. Set on its first frame: the time
+    /// egui reports before then can be from long ago (an idle page).
+    start: Option<f64>,
     /// When the new tab was ready and the veil started fading out.
     released: Option<f64>,
     /// How opaque the veil was last frame.
@@ -22,9 +24,9 @@ pub struct TabTransition {
 }
 
 impl TabTransition {
-    pub fn new(now: f64) -> Self {
+    pub fn new(_now: f64) -> Self {
         Self {
-            start: now,
+            start: None,
             released: None,
             alpha: 0.0,
         }
@@ -56,7 +58,7 @@ pub fn begin(slot: &mut Option<TabTransition>, now: f64) {
     let a = tr.alpha.clamp(0.0, 1.0);
     let t = 1.0 - (1.0 - a).cbrt(); // inverse of ease_out
     *tr = TabTransition {
-        start: now - (t * fade_in) as f64,
+        start: Some(now - (t * fade_in) as f64),
         released: None,
         alpha: a,
     };
@@ -69,6 +71,8 @@ fn ease_out(t: f32) -> f32 {
 
 /// Draw the veil over `area` (the page). `waiting`: the new tab isn't ready.
 /// `style`: OFF, FADE, or anything else for the logo. Clears `slot` when done.
+/// Returns true while the old page must stay on screen: until the veil has
+/// fully faded in, so the swap underneath never shows through.
 pub fn show(
     ctx: &egui::Context,
     area: Rect,
@@ -76,16 +80,19 @@ pub fn show(
     waiting: bool,
     style: u8,
     logo: Option<egui::TextureId>,
-) {
-    let Some(tr) = slot.as_mut() else { return };
+) -> bool {
+    let Some(tr) = slot.as_mut() else {
+        return false;
+    };
     let motion = crate::ui::motion_scale();
     if style == OFF || motion <= 0.0 || area.width() < 2.0 {
         *slot = None;
-        return;
+        return false;
     }
     let (fade_in, fade_out) = fade_times();
     let now = ctx.input(|i| i.time);
-    let t = (now - tr.start) as f32;
+    let start = *tr.start.get_or_insert(now);
+    let t = (now - start) as f32;
     // Fully faded in before fading out, so the swap is hidden.
     if tr.released.is_none() && !waiting && t >= fade_in {
         tr.released = Some(now);
@@ -97,8 +104,9 @@ pub fn show(
     };
     if a_out >= 1.0 {
         *slot = None;
-        return;
+        return false;
     }
+    let covering = tr.released.is_none();
     let alpha = a_in * (1.0 - a_out);
     tr.alpha = alpha;
     ctx.request_repaint();
@@ -112,7 +120,7 @@ pub fn show(
         Color32::from_rgba_unmultiplied(5, 5, 7, a(235.0)),
     );
     if style == FADE || motion < 1.0 {
-        return;
+        return covering;
     }
 
     // Soft violet glow behind the logo.
@@ -186,4 +194,5 @@ pub fn show(
             Color32::from_white_alpha(a(255.0)),
         );
     }
+    covering
 }

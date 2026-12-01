@@ -1470,7 +1470,7 @@ impl Chrome {
             let logo = ctx
                 .data(|d| d.get_temp::<egui::TextureHandle>(Id::new("lumox_logo_tex")))
                 .map(|t| t.id());
-            crate::transition::show(
+            let veil_covering = crate::transition::show(
                 ctx,
                 content_rect,
                 tab_transition,
@@ -1744,7 +1744,9 @@ impl Chrome {
                 None => (content_rect, None),
             };
             *split_rects = right_rect.map(|r| (left_rect, r));
-            let hold = *hold_page_frame;
+            // Keep the old page while the new tab gets its frame, and while the
+            // switch veil is still fading in over it.
+            let hold = *hold_page_frame || veil_covering;
             let fit = |webview: &WebView, r: Rect, hold: bool| {
                 let wanted_width: f32 = r.width() * scale;
                 let wanted_height: f32 = r.height() * scale;
