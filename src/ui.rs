@@ -325,6 +325,8 @@ pub struct Chrome {
     /// when it differs from the default.
     pub reader_active: bool,
     pub zoom_badge: Option<u32>,
+    /// The active page is the certificate-error page: red, open padlock.
+    pub cert_error: bool,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -425,6 +427,7 @@ impl Chrome {
             auth: None,
             reader_active: false,
             zoom_badge: None,
+            cert_error: false,
             devtools: Default::default(),
         }
     }
@@ -942,6 +945,7 @@ impl Chrome {
             auth,
             reader_active,
             zoom_badge,
+            cert_error,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -1131,6 +1135,7 @@ impl Chrome {
                             bookmarked,
                             *zoom_badge,
                             *reader_active,
+                            *cert_error,
                         );
                         if out.reader_clicked {
                             commands.push(Command::ToggleReader);
@@ -2908,6 +2913,7 @@ fn address_bar(
     bookmarked: Option<bool>,
     zoom_badge: Option<u32>,
     reader_active: bool,
+    cert_error: bool,
 ) -> AddressOut {
     let height = 42.0;
     // Leave room for shield, extensions, downloads, profile and menu.
@@ -2975,8 +2981,10 @@ fn address_bar(
             );
         }
         out.lock_clicked = r.clicked();
-        let secure = location.starts_with("https://");
-        let color = if secure {
+        let secure = location.starts_with("https://") && !cert_error;
+        let color = if cert_error {
+            Color32::from_rgb(248, 113, 113)
+        } else if secure {
             Color32::from_rgb(52, 211, 153)
         } else {
             Color32::from_rgb(245, 158, 11)

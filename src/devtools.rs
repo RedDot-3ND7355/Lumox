@@ -83,6 +83,8 @@ pub struct NetEntry {
 #[derive(Clone, Default)]
 pub struct DevData {
     pub page_url: String,
+    /// The page is Servo's certificate-error page (the certificate wasn't valid).
+    pub cert_error: bool,
     pub host: String,
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetEntry>,
@@ -2242,7 +2244,7 @@ impl DevTools {
             .iter()
             .filter(|e| e.url.starts_with("http://") || e.url.starts_with("ws://"))
             .count();
-        let page_secure = self.data.page_url.starts_with("https://");
+        let page_secure = self.data.page_url.starts_with("https://") && !self.data.cert_error;
         let own = self.data.host.clone();
         // host -> (requests, blocked)
         let mut hosts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -2389,6 +2391,8 @@ impl DevTools {
                 "Secure (HTTPS)"
             } else if secure {
                 "Secure page, some insecure content"
+            } else if self.data.cert_error {
+                "Not secure (certificate isn't valid)"
             } else {
                 "Not secure (HTTP)"
             })
@@ -2399,6 +2403,8 @@ impl DevTools {
             egui::Label::new(
                 egui::RichText::new(if ok {
                     format!("Everything on this page came over an encrypted connection to {host}. No mixed content.")
+                } else if self.data.cert_error {
+                    format!("{host} sent a certificate Lumox couldn't verify (expired, revoked, self-signed or for another address), so this connection can't be trusted.")
                 } else {
                     "Some of what this page loads isn't encrypted, so it can be read or changed on the way.".to_string()
                 })

@@ -562,6 +562,8 @@ struct Lumox {
     last_screenshot: Rc<RefCell<Option<std::path::PathBuf>>>,
     /// Tabs (by key) in reader mode, with the address it was turned on for.
     reader_on: Rc<RefCell<HashMap<u64, String>>>,
+    /// Tabs (by key) showing the certificate-error page, with its address.
+    cert_errors: RefCell<HashMap<u64, String>>,
     /// Last site and zoom seen per tab, to remember zoom per site.
     zoom_seen: RefCell<HashMap<u64, (String, f32)>>,
     /// Page sources fetched for "View page source".
@@ -1514,6 +1516,13 @@ impl Lumox {
             }
             return;
         }
+        if signal == "certerror" {
+            if let (Some(key), Some(url)) = (self.tab_key(webview), webview.url()) {
+                self.cert_errors.borrow_mut().insert(key, url.to_string());
+            }
+            self.window.request_redraw();
+            return;
+        }
         if signal == "reader:off" {
             if let Some(key) = self.tab_key(webview) {
                 self.reader_on.borrow_mut().remove(&key);
@@ -1975,7 +1984,11 @@ impl Lumox {
                 .collect()
         };
         let shields_on = self.settings.borrow().block_ads && !self.shields_off_for(&url);
+        let cert_error = self
+            .active_webview()
+            .is_some_and(|w| self.cert_error_for(&w));
         chrome.devtools.set_data(devtools::DevData {
+            cert_error,
             page_url: url,
             host: host.trim_start_matches("www.").to_string(),
             console: log.map(|l| l.console.clone()).unwrap_or_default(),
@@ -2549,6 +2562,22 @@ impl Lumox {
         });
     }
 
+    /// Is this tab showing Servo's certificate-error page for its address?
+    fn cert_error_for(&self, webview: &WebView) -> bool {
+        let Some(key) = self.tab_key(webview) else {
+            return false;
+        };
+        let now = webview.url().map(|u| u.to_string());
+        let mut errors = self.cert_errors.borrow_mut();
+        let on = errors
+            .get(&key)
+            .is_some_and(|u| now.as_deref() == Some(u.as_str()));
+        if !on {
+            errors.remove(&key);
+        }
+        on
+    }
+
     /// Updates, page sources, queued toasts, reader mode and per-site zoom (each frame).
     fn extras_sync(&self) {
         // Update check.
@@ -2677,9 +2706,11 @@ impl Lumox {
                 badge = Some(now);
             }
         }
+        let cert_error = self.cert_error_for(&webview);
         if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
             chrome.reader_active = reader;
             chrome.zoom_badge = badge;
+            chrome.cert_error = cert_error;
         }
     }
 
@@ -2710,8 +2741,12 @@ impl Lumox {
             .as_ref()
             .map(|s| s.storage_types())
             .unwrap_or(StorageType::empty());
+        let cert_error = self
+            .active_webview()
+            .is_some_and(|w| self.cert_error_for(&w));
         Some(SiteSummary {
-            secure: url.scheme() == "https",
+            secure: url.scheme() == "https" && !cert_error,
+            cert_error,
             site: site.map(|s| s.name()).or_else(|| Some(bare.clone())),
             cookies: types.contains(StorageType::Cookies),
             local_storage: types.contains(StorageType::Local),
@@ -5164,6 +5199,7 @@ impl ApplicationHandler<WakerEvent> for App {
             last_screenshot: Rc::new(RefCell::new(None)),
             reader_on: Rc::new(RefCell::new(HashMap::new())),
             zoom_seen: RefCell::new(HashMap::new()),
+            cert_errors: RefCell::new(HashMap::new()),
             source_done: Arc::new(Mutex::new(Vec::new())),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());

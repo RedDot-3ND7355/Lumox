@@ -53,6 +53,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         MEDIA_GATE.to_string(),
         ADOPTED_SHEETS.to_string(),
         ICE_SERVERS.to_string(),
+        CERT_PAGE.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -502,3 +503,66 @@ const ICE_SERVERS: &str = r#"(function () {
   window.RTCPeerConnection = Wrapped;
   if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
 })();"#;
+
+/// Servo's certificate-error page is unstyled ("client error (Connect)", two
+/// grey buttons and the raw certificate). Restyle it as a Lumox warning,
+/// keeping Servo's own buttons (and what they do), and tell Lumox the page
+/// isn't secure so the padlock and DevTools say so.
+const CERT_PAGE: &str = r##"(function () {
+  function run() {
+    var buttons = Array.prototype.slice.call(document.querySelectorAll('button'));
+    var allow = buttons.filter(function (b) { return /allow certificate/i.test(b.textContent); })[0];
+    var back = buttons.filter(function (b) { return /go back/i.test(b.textContent); })[0];
+    var pre = document.querySelector('pre');
+    if (!allow || !back || document.getElementById('__lumox_cert')) return false;
+    try { console.debug('__lumox_dt__:certerror'); } catch (e) {}
+    var reason = '';
+    var p = document.querySelector('p');
+    if (p) reason = p.textContent.trim();
+    var host = location.hostname || 'this site';
+    var cert = pre ? pre.textContent.trim() : '';
+    document.title = 'Certificate error';
+    var root = document.createElement('div');
+    root.id = '__lumox_cert';
+    root.innerHTML = '<style>' +
+      'html,body{margin:0;min-height:100%;background:#050507!important;color:#e4e4e7;font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif}' +
+      'body>*:not(#__lumox_cert){display:none!important}' +
+      '#__lumox_cert .glow{position:fixed;left:50%;top:60px;width:760px;height:340px;border-radius:50%;transform:translate(-50%,0);background:radial-gradient(closest-side,#f8717140,#f59e0b14 55%,#05050700);pointer-events:none}' +
+      '#__lumox_cert main{position:relative;max-width:600px;margin:0 auto;padding:120px 24px 60px;display:flex;flex-direction:column;gap:22px}' +
+      '#__lumox_cert .icon{width:72px;height:72px;border-radius:22px;display:grid;place-items:center;background:#f871711f;border:1px solid #f8717166;box-shadow:0 0 40px #f8717144}' +
+      '#__lumox_cert h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em;color:#fafafa}' +
+      '#__lumox_cert p{margin:0;font-size:15px;line-height:1.6;color:#a1a1aa}' +
+      '#__lumox_cert b{color:#fafafa;font-weight:600}' +
+      '#__lumox_cert ul{margin:0;padding:16px 18px 16px 34px;border-radius:16px;background:#0b0a10;border:1px solid #ffffff12;color:#a1a1aa;font-size:13.5px;line-height:1.9}' +
+      '#__lumox_cert .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}' +
+      '#__lumox_cert .row button{all:unset;cursor:pointer;display:inline-flex;align-items:center;height:42px;padding:0 22px;border-radius:999px;font:600 14px Inter,"Segoe UI",sans-serif}' +
+      '#__lumox_cert .row button.go{color:#fff;background:linear-gradient(90deg,#8b5cf6,#6366f1 55%,#22d3ee);box-shadow:0 0 22px #8b5cf666}' +
+      '#__lumox_cert .row button.go:hover{box-shadow:0 0 0 1px #c4b5fd,0 0 30px #8b5cf699}' +
+      '#__lumox_cert details{border-radius:16px;border:1px solid #ffffff12;background:#0b0a10;padding:12px 16px}' +
+      '#__lumox_cert summary{cursor:pointer;color:#a1a1aa;font-size:13.5px}' +
+      '#__lumox_cert details[open] summary{margin-bottom:12px}' +
+      '#__lumox_cert .risk{display:flex;flex-direction:column;gap:12px;align-items:flex-start}' +
+      '#__lumox_cert .risk button{color:#fca5a5;border:1px solid #f8717166;background:#f871710f}' +
+      '#__lumox_cert .risk button:hover{background:#f8717126}' +
+      '#__lumox_cert pre{margin:0;max-height:160px;overflow:auto;white-space:pre-wrap;word-break:break-all;font:11px/1.5 "JetBrains Mono",Consolas,monospace;color:#71717a}' +
+      '#__lumox_cert .code{font:12px "JetBrains Mono",Consolas,monospace;color:#fca5a5}' +
+      '</style><div class="glow"></div><main>' +
+      '<div class="icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg></div>' +
+      '<div style="display:flex;flex-direction:column;gap:10px"><h1>This connection isn’t private</h1>' +
+      '<p>Lumox couldn’t confirm that this is really <b class="h"></b>. Someone could be trying to read what you send, like passwords or card numbers.</p></div>' +
+      '<ul><li>The site’s certificate may have <b>expired</b> or been <b>revoked</b></li><li>It may be issued for a <b>different address</b></li><li>It may be <b>self-signed</b> or from an issuer Windows doesn’t trust</li><li>Or something on your network is intercepting the connection</li></ul>' +
+      '<div class="row slot-back"></div>' +
+      '<details><summary>Advanced</summary><div class="risk"><p style="font-size:13.5px">Only continue if you know this site and trust the network you’re on. Lumox allows it for now, not permanently.</p><div class="row slot-allow"></div><span class="code"></span><pre></pre></div></details>' +
+      '</main>';
+    root.querySelector('.h').textContent = host;
+    root.querySelector('.code').textContent = reason ? 'Error: ' + reason : '';
+    root.querySelector('pre').textContent = cert ? '-----BEGIN CERTIFICATE-----\n' + cert + '\n-----END CERTIFICATE-----' : '';
+    back.textContent = 'Go back to safety'; back.className = 'go';
+    allow.textContent = 'Continue to ' + host + ' (unsafe)';
+    root.querySelector('.slot-back').appendChild(back);
+    root.querySelector('.slot-allow').appendChild(allow);
+    (document.body || document.documentElement).appendChild(root);
+    return true;
+  }
+  if (!run()) document.addEventListener('DOMContentLoaded', run);
+})();"##;

@@ -21,6 +21,8 @@ pub struct SiteSummary {
     pub local_storage: bool,
     pub session_storage: bool,
     pub cleared: bool,
+    /// The certificate wasn't valid (Servo's certificate-error page).
+    pub cert_error: bool,
     /// Remembered permission answers for this host: (feature, allowed).
     pub permissions: Vec<(String, bool)>,
 }
@@ -131,7 +133,13 @@ impl Popovers {
                         let badge = Rect::from_min_size(inner.min, vec2(40.0, 40.0));
                         let green = Color32::from_rgb(52, 211, 153);
                         let amber = Color32::from_rgb(245, 158, 11);
-                        let tone = if site.secure { green } else { amber };
+                        let tone = if site.cert_error {
+                            Color32::from_rgb(248, 113, 113)
+                        } else if site.secure {
+                            green
+                        } else {
+                            amber
+                        };
                         painter.rect_filled(
                             badge,
                             CornerRadius::same(12),
@@ -145,7 +153,9 @@ impl Popovers {
                             FontId::new(15.0, semibold()),
                             PAGE_TEXT,
                         );
-                        let status = if site.secure {
+                        let status = if site.cert_error {
+                            "Certificate isn't valid"
+                        } else if site.secure {
                             "Connection is secure"
                         } else {
                             "Connection is not secure"
