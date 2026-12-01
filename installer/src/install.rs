@@ -162,6 +162,14 @@ pub fn install(opts: Options, p: Shared) {
 }
 
 fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
+    // Files in use can't be replaced: ask open Lumox windows to close (they
+    // save on the way out), then make sure they're gone.
+    if opts.dir.join("lumox.exe").exists() {
+        let _ = quiet("taskkill").args(["/IM", "lumox.exe"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let _ = quiet("taskkill").args(["/IM", "lumox.exe", "/F"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     let size: u64 = PAYLOAD_SIZE.parse().unwrap_or(0);
     if PAYLOAD.is_empty() || size == 0 {
         return Err(
@@ -373,6 +381,25 @@ pub fn finish(opts: &Options) {
 }
 
 /// Where Lumox is installed (from its Apps entry), else the default folder.
+/// Where Lumox is already installed (from its Apps & features entry), so an
+/// update goes to the same folder.
+pub fn existing_install() -> Option<PathBuf> {
+    let out = quiet("reg")
+        .args([
+            "query",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lumox",
+            "/v",
+            "InstallLocation",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("InstallLocation"))?;
+    let value = line.split("REG_SZ").nth(1)?.trim().trim_matches('"');
+    let dir = PathBuf::from(value);
+    dir.join("lumox.exe").exists().then_some(dir)
+}
+
 pub fn installed_dir() -> PathBuf {
     std::env::current_exe()
         .ok()

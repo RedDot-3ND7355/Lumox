@@ -103,10 +103,74 @@ fn legacy_data_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/lumox"))
 }
 
+/// What this window last read or wrote for each file: its modified time and
+/// contents. Several Lumox windows of the same profile share these files;
+/// before saving, a window merges in what the others wrote since (see
+/// `merge_disk`) instead of writing its older copy over them.
+static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, Seen>>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Clone)]
+struct Seen {
+    modified: Option<std::time::SystemTime>,
+    value: serde_json::Value,
+}
+
+fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn remember(name: &str, modified: Option<std::time::SystemTime>, value: serde_json::Value) {
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.get_or_insert_with(Default::default)
+            .insert(name.to_string(), Seen { modified, value });
+    }
+}
+
+/// Has another window written `name` since this one last read or wrote it?
+/// Then return its version merged with ours: for each top-level field, our
+/// value if we changed it, theirs otherwise. `None` when nothing changed.
+pub fn merge_disk<T: Serialize + DeserializeOwned>(name: &str, ours: &T) -> Option<T> {
+    let path = data_dir()?.join(name);
+    let now = modified(&path)?;
+    let seen = SEEN.lock().ok()?.as_ref()?.get(name).cloned()?;
+    if seen.modified == Some(now) {
+        return None;
+    }
+    let theirs: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let ours = serde_json::to_value(ours).ok()?;
+    let merged = merge3(&seen.value, &ours, &theirs);
+    // From now on their version is part of what we've seen.
+    remember(name, Some(now), theirs);
+    serde_json::from_value(merged).ok()
+}
+
+/// Three-way merge of top-level object fields.
+pub fn merge3(
+    base: &serde_json::Value,
+    ours: &serde_json::Value,
+    theirs: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let (Value::Object(b), Value::Object(o), Value::Object(t)) = (base, ours, theirs) else {
+        return ours.clone();
+    };
+    let mut out = t.clone();
+    for (key, mine) in o {
+        if b.get(key) != Some(mine) {
+            out.insert(key.clone(), mine.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 /// Read `name` from the data folder. Missing or unreadable files give `None`.
 pub fn load_json<T: DeserializeOwned>(name: &str) -> Option<T> {
     let path = data_dir()?.join(name);
     let bytes = std::fs::read(&path).ok()?;
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        remember(name, modified(&path), value);
+    }
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(error) => {
@@ -137,8 +201,12 @@ pub fn save_json<T: Serialize>(name: &str, value: &T) {
             let path = dir.join(name);
             // Unique per process: two Lumox windows may save at once.
             let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, &path)
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &path)?;
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                remember(name, modified(&path), value);
+            }
+            Ok(())
         });
     if let Err(error) = result {
         warn!("Could not save {name}: {error}");

@@ -156,10 +156,17 @@ impl App {
             .as_ref()
             .and_then(|gl| shader::Neon::new(gl).ok())
             .map(Arc::new);
+        // An update installs over the existing copy, wherever it is.
+        let existing = if uninstall {
+            None
+        } else {
+            install::existing_install()
+        };
+        let updating = existing.is_some();
         let dir = if uninstall {
             install::installed_dir()
         } else {
-            install::default_dir()
+            existing.unwrap_or_else(install::default_dir)
         };
         Self {
             neon,
@@ -168,7 +175,8 @@ impl App {
             stage_at: 0.0,
             dir: dir.to_string_lossy().to_string(),
             desktop: true,
-            default_browser: true,
+            // Already set up on first install; don't reopen Default apps on updates.
+            default_browser: !updating,
             launch: true,
             remove_data: false,
             progress: Arc::new(Mutex::new(install::Progress::default())),

@@ -224,10 +224,13 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $tag = "v$version"
           $setup = "installer/target/release/LumoxSetup.exe"
+          # Lumox's updater refuses an installer that doesn't match this.
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText((Join-Path $PWD "$setup.sha256"), $hash)
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $setup --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "Lumox $version" --notes "Lumox $version (built from $env:GITHUB_SHA)."
+            gh release create $tag $setup "$setup.sha256" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "Lumox $version" --notes "Lumox $version (built from $env:GITHUB_SHA)."
           } else {
-            gh release upload $tag $setup --repo $env:GITHUB_REPOSITORY --clobber
+            gh release upload $tag $setup "$setup.sha256" --repo $env:GITHUB_REPOSITORY --clobber
           }
           if ($LASTEXITCODE -ne 0) { throw "Publishing $tag failed" }

@@ -8,6 +8,7 @@ const RELEASES: &str = "https://api.github.com/repos/RedDot-3ND7355/Lumox/releas
 const UA: &str = "Lumox-updater";
 
 /// A newer release: (version without the "v", installer download address).
+/// The installer's checksum file is the same address plus ".sha256".
 pub type Offer = (String, String);
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -68,7 +69,13 @@ pub fn check(current: &str) -> Result<Option<Offer>, String> {
                     .is_some_and(|n| n.to_ascii_lowercase().ends_with("setup.exe"))
             })
             .and_then(|a| a["browser_download_url"].as_str());
-        if let Some(url) = asset {
+        // Only releases that publish a checksum can be installed.
+        let has_sum = release["assets"].as_array().into_iter().flatten().any(|a| {
+            a["name"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with("setup.exe.sha256"))
+        });
+        if let (Some(url), true) = (asset, has_sum) {
             best = Some((version, url.to_string()));
         }
     }
@@ -90,7 +97,43 @@ pub fn download(url: &str, version: &str) -> Result<std::path::PathBuf, String> 
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("The download isn't a Windows program".into());
     }
-    let path = std::env::temp_dir().join(format!("LumoxSetup-{version}.exe"));
+    // It must match the SHA-256 published with the release.
+    let expected = agent(30)
+        .get(&format!("{url}.sha256"))
+        .header("User-Agent", UA)
+        .call()
+        .map_err(|e| format!("No checksum for this release: {e}"))?
+        .into_body()
+        .with_config()
+        .limit(1024)
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let expected = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let actual: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    if expected.len() != 64 || expected != actual {
+        return Err("The download didn't match its checksum, so it wasn't run".into());
+    }
+    // A fresh folder of our own, so nothing can swap the file before it runs.
+    let mut dir = std::env::temp_dir().join(format!("lumox-update-{}", std::process::id()));
+    let mut n = 0;
+    while std::fs::create_dir(&dir).is_err() {
+        n += 1;
+        if n > 20 {
+            return Err("Couldn't make a folder for the installer".into());
+        }
+        dir = std::env::temp_dir().join(format!("lumox-update-{}-{n}", std::process::id()));
+    }
+    let path = dir.join(format!("LumoxSetup-{version}.exe"));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }

@@ -322,7 +322,12 @@ impl Settings {
         crate::storage::load_json(FILE).unwrap_or_default()
     }
 
-    pub fn save(&self) {
+    /// Save, keeping changes another Lumox window made meanwhile (they're
+    /// merged into `self` too).
+    pub fn save(&mut self) {
+        if let Some(merged) = crate::storage::merge_disk(FILE, &*self) {
+            *self = merged;
+        }
         crate::storage::save_json(FILE, self);
     }
 }

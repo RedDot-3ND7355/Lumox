@@ -117,6 +117,9 @@ impl Bookmarks {
 
     pub fn save_if_dirty(&mut self) {
         if self.dirty {
+            if let Some(merged) = crate::storage::merge_disk::<Bookmarks>(FILE, self) {
+                self.folders = merged.folders;
+            }
             crate::storage::save_json(FILE, self);
             self.dirty = false;
         }

@@ -92,6 +92,20 @@ impl History {
     /// Save if anything changed since the last save.
     pub fn save_if_dirty(&mut self) {
         if self.dirty {
+            // Other windows add visits too: keep theirs alongside ours.
+            if let Some(theirs) = crate::storage::merge_disk::<History>(FILE, self) {
+                for v in theirs.visits {
+                    if !self
+                        .visits
+                        .iter()
+                        .any(|m| m.url == v.url && m.time == v.time)
+                    {
+                        self.visits.push(v);
+                    }
+                }
+                self.visits.sort_by(|a, b| b.time.cmp(&a.time));
+                self.visits.truncate(MAX_VISITS);
+            }
             crate::storage::save_json(FILE, self);
             self.dirty = false;
         }

@@ -747,6 +747,8 @@ impl Lumox {
     }
 
     fn close_tab(&self, index: usize) {
+        let active_key = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
+        let closing_active = self.tabs.borrow().get(index).map(|t| t.key) == active_key;
         let now_empty = {
             let mut tabs = self.tabs.borrow_mut();
             if index < tabs.len() {
@@ -772,6 +774,26 @@ impl Lumox {
         let space_empty = !self.tabs.borrow().iter().any(|t| t.space == space);
         if now_empty || space_empty {
             self.open_tab(newtab::new_tab_url());
+        } else if !closing_active {
+            // A background tab closed: the active tab stays as it is (no
+            // leaving fullscreen, no DevTools reset); only its index moves.
+            let split_gone = self
+                .split_key()
+                .is_some_and(|k| !self.tabs.borrow().iter().any(|t| t.key == k));
+            if split_gone {
+                self.split.set(None);
+            }
+            let still = {
+                let tabs = self.tabs.borrow();
+                active_key.and_then(|k| tabs.iter().position(|t| t.key == k))
+            };
+            match still {
+                Some(i) => self.active.set(i),
+                None => {
+                    self.active.set(usize::MAX);
+                    self.activate(0);
+                }
+            }
         } else {
             let active = self.active.get();
             let next = if index < active || active >= self.tabs.borrow().len() {
@@ -1409,7 +1431,7 @@ impl Lumox {
 
         // Save settings that changed, and new history.
         {
-            let settings = self.settings.borrow();
+            let mut settings = self.settings.borrow_mut();
             let mut saved = self.saved_settings.borrow_mut();
             if *settings != *saved {
                 settings.save();
@@ -2260,7 +2282,7 @@ impl Lumox {
         if let Some(dir) = storage::data_dir() {
             let _ = std::fs::remove_file(dir.join("running"));
         }
-        self.settings.borrow().save();
+        self.settings.borrow_mut().save();
         self.history.borrow_mut().save_if_dirty();
         self.bookmarks.borrow_mut().save_if_dirty();
         self.downloads.borrow_mut().save_if_dirty();
@@ -3371,25 +3393,40 @@ impl Lumox {
                 if self.split.get().is_some() {
                     self.close_split();
                 } else {
-                    let (active, len) = (self.active.get(), self.tabs.borrow().len());
-                    if len > 1 {
-                        self.open_split(if active + 1 < len {
-                            active + 1
-                        } else {
-                            active - 1
-                        });
+                    // The nearest other tab in this space (the strip only shows those).
+                    let active = self.active.get();
+                    let space = active_space();
+                    let other = {
+                        let tabs = self.tabs.borrow();
+                        let ok = |i: usize| i != active && tabs[i].space == space;
+                        (active + 1..tabs.len())
+                            .find(|&i| ok(i))
+                            .or_else(|| (0..active.min(tabs.len())).rev().find(|&i| ok(i)))
+                    };
+                    if let Some(other) = other {
+                        self.open_split(other);
                     } else {
                         self.run(Command::SplitWithUrl(newtab::new_tab_url().to_string()));
                     }
                 }
             }
             Command::SplitWithUrl(url) => {
-                let webview = self.new_webview(newtab::resolve_input(&url));
-                webview.hide();
+                // A tab with just its address: open_split makes its one web
+                // view in the split pane's surface (no second, hidden load).
+                let tab = Tab {
+                    webview: None,
+                    url: Some(newtab::resolve_input(&url)),
+                    title: "New Tab".into(),
+                    last_active: Instant::now(),
+                    key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    load_started: None,
+                    pinned: false,
+                    space: active_space(),
+                };
                 let index = {
                     let mut tabs = self.tabs.borrow_mut();
                     let at = (self.active.get() + 1).min(tabs.len());
-                    tabs.insert(at, Tab::live(webview));
+                    tabs.insert(at, tab);
                     at
                 };
                 if index <= self.active.get() {

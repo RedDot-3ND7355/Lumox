@@ -122,13 +122,13 @@ pub fn horizontal(
                 if tabs[i].pinned {
                     slot = k + 1;
                 }
-                x += widths[i] + GAP;
+                x += gap_after(widths[i]);
                 continue;
             }
             if x + widths[i] / 2.0 < centre {
                 slot = k + 1;
             }
-            x += widths[i] + GAP;
+            x += gap_after(widths[i]);
         }
         // Keep pinned tabs in front of the others.
         let first_normal = rest
@@ -149,7 +149,7 @@ pub fn horizontal(
     let mut x = start.x;
     for &i in &order {
         slot_left[i] = x;
-        x += widths[i] + GAP;
+        x += gap_after(widths[i]);
     }
     let strip_w = (x - start.x - GAP).max(0.0);
     let (strip, _) = ui.allocate_exact_size(vec2(strip_w, TAB_H), Sense::hover());
@@ -531,19 +531,21 @@ pub fn vertical(
     );
     ui.add_space(8.0);
 
-    let top = ui.cursor().min.y;
     let step = 40.0;
-    if let Some(pos) = shown.iter().position(|&i| i == active) {
-        let y = top + pos as f32 * step;
-        let iy = spring_value(&ctx, Id::new("lumox_vtab_indicator"), y, 0.6, y);
-        let r = Rect::from_min_size(pos2(ui.cursor().min.x, iy), vec2(width, TAB_H));
-        ui.painter()
-            .rect_filled(r, CornerRadius::same(12), INDICATOR);
-        draw_beam(ui.painter(), r, 12.0, time, 1.0);
-    }
     let list_h = ui.available_height() - 50.0;
     crate::pages::neon_scroll(ui, "lumox_vtab_scroll", Some(list_h), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        // The highlight lives inside the list, so it scrolls with the tabs.
+        let top = ui.cursor().min.y;
+        if let Some(pos) = shown.iter().position(|&i| i == active) {
+            // Sprung in list coordinates, so scrolling moves it without lag.
+            let y = pos as f32 * step;
+            let iy = top + spring_value(&ctx, Id::new("lumox_vtab_indicator"), y, 0.6, y);
+            let r = Rect::from_min_size(pos2(ui.cursor().min.x, iy), vec2(width, TAB_H));
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(12), INDICATOR);
+            draw_beam(ui.painter(), r, 12.0, time, 1.0);
+        }
         for &index in &shown {
             let tab = &tabs[index];
             let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
@@ -858,4 +860,13 @@ pub fn separator(ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 31)),
     );
+}
+
+/// A tab's width plus the gap after it; tabs of other spaces (0 wide) take no gap.
+fn gap_after(width: f32) -> f32 {
+    if width > 0.5 {
+        width + GAP
+    } else {
+        0.0
+    }
 }

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Login {
     /// Site the login belongs to, e.g. "github.com".
     pub site: String,
@@ -28,7 +28,7 @@ pub enum Health {
 }
 
 /// A saved payment card. The security code (CVC) is never stored.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
     /// Digits only.
@@ -100,7 +100,7 @@ pub fn card_number_ok(number: &str) -> bool {
     sum % 10 == 0
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultFile {
     version: u32,
     logins: Vec<Login>,
@@ -119,6 +119,42 @@ pub struct Vault {
     pub problem: Option<String>,
     /// The file exists but couldn't be read or opened: never write over it.
     load_failed: bool,
+    /// What the file held when this window last read or wrote it, and its
+    /// modified time: another Lumox window may have saved since.
+    base: VaultFile,
+    disk_modified: Option<std::time::SystemTime>,
+}
+
+/// Entries we changed win; entries the other window added or changed (and we
+/// didn't touch) are kept; entries either side deleted stay deleted.
+fn merge_entries<T: Clone + PartialEq, K: PartialEq>(
+    base: &[T],
+    ours: &[T],
+    theirs: &[T],
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let find = |list: &[T], k: &K| list.iter().find(|x| key(x) == *k).cloned();
+    let mut out: Vec<T> = Vec::new();
+    for o in ours {
+        let k = key(o);
+        let b = find(base, &k);
+        match (b, find(theirs, &k)) {
+            // Unchanged here but edited there: take theirs.
+            (Some(b), Some(t)) if b == *o && t != b => out.push(t),
+            // Unchanged here, deleted there: drop it.
+            (Some(b), None) if b == *o => {}
+            _ => out.push(o.clone()),
+        }
+    }
+    for t in theirs {
+        let k = key(t);
+        let ours_has = ours.iter().any(|x| key(x) == k);
+        let base_has = base.iter().any(|x| key(x) == k);
+        if !ours_has && !base_has {
+            out.push(t.clone()); // added there
+        }
+    }
+    out
 }
 
 impl Vault {
@@ -129,6 +165,8 @@ impl Vault {
             pin: None,
             problem: None,
             load_failed: false,
+            base: VaultFile::default(),
+            disk_modified: None,
         };
         let Some(path) = vault_path() else {
             vault.problem = Some("Passwords are kept for this session only on this system.".into());
@@ -140,6 +178,8 @@ impl Vault {
             }) {
                 Ok(file) => {
                     info!("Loaded {} saved logins", file.logins.len());
+                    vault.disk_modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    vault.base = file.clone();
                     vault.logins = file.logins;
                     vault.cards = file.cards;
                     vault.pin = file.pin;
@@ -318,6 +358,38 @@ impl Vault {
         if self.load_failed {
             return;
         }
+        // Another Lumox window saved since we read it: merge its changes.
+        let on_disk = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if on_disk.is_some() && on_disk != self.disk_modified {
+            let theirs = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|enc| protect::decrypt(&enc))
+                .and_then(|plain| {
+                    serde_json::from_slice::<VaultFile>(&plain).map_err(|e| e.to_string())
+                });
+            match theirs {
+                Ok(theirs) => {
+                    self.logins =
+                        merge_entries(&self.base.logins, &self.logins, &theirs.logins, |l| {
+                            (l.site.clone(), l.username.clone())
+                        });
+                    self.cards = merge_entries(&self.base.cards, &self.cards, &theirs.cards, |c| {
+                        c.number.clone()
+                    });
+                    if self.pin == self.base.pin {
+                        self.pin = theirs.pin.clone();
+                    }
+                }
+                Err(error) => {
+                    warn!("The vault changed on disk but couldn't be read: {error}");
+                    self.problem = Some(
+                        "Another window changed the vault and it couldn't be read, so it wasn't saved."
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        }
         let file = VaultFile {
             version: 1,
             logins: self.logins.clone(),
@@ -338,7 +410,11 @@ impl Vault {
                 std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
             });
         match result {
-            Ok(()) => self.problem = None,
+            Ok(()) => {
+                self.problem = None;
+                self.disk_modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                self.base = file;
+            }
             Err(error) => {
                 warn!("Could not save the password vault: {error}");
                 self.problem = Some(format!("Couldn't save the vault: {error}"));
@@ -381,9 +457,14 @@ pub fn generate_password() -> String {
         .collect()
 }
 
+/// Each profile has its own vault (the main profile's stays where it always
+/// was); guest windows keep logins for the session only.
 fn vault_path() -> Option<PathBuf> {
-    if !cfg!(windows) {
+    if !cfg!(windows) || crate::storage::mode() == crate::storage::Mode::Guest {
         return None;
+    }
+    if crate::storage::profile().is_some() {
+        return crate::storage::data_dir().map(|d| d.join("passwords.vault"));
     }
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(base).join("Lumox").join("passwords.vault"))

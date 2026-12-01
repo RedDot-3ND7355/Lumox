@@ -208,6 +208,9 @@ impl Downloads {
 
     pub fn save_if_dirty(&mut self) {
         if self.dirty {
+            if let Some(merged) = crate::storage::merge_disk::<Downloads>(FILE, self) {
+                self.items = merged.items;
+            }
             crate::storage::save_json(FILE, self);
             self.dirty = false;
         }
@@ -276,8 +279,21 @@ impl Downloads {
     }
 
     pub fn pause(&mut self, id: u64) {
-        if let Some((_, shared)) = self.live.iter().find(|(i, _)| *i == id) {
+        if let Some(pos) = self.live.iter().position(|(i, _)| *i == id) {
+            // Paused right away, even if the worker is stuck waiting on a
+            // stalled server: it's let go and stops (writing nothing more)
+            // as soon as its read returns.
+            let (_, shared) = self.live.remove(pos);
             shared.stop.store(true, Ordering::Relaxed);
+            if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                item.state = State::Paused;
+                item.received = shared.received.load(Ordering::Relaxed);
+                if let Some(path) = shared.path.lock().ok().and_then(|p| p.clone()) {
+                    item.path = path;
+                }
+                self.dirty = true;
+            }
+            self.pump();
         } else if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             if item.state == State::Queued {
                 item.state = State::Paused;
@@ -299,7 +315,8 @@ impl Downloads {
 
     /// Stop and delete the partial file; finished files stay on disk.
     pub fn cancel(&mut self, id: u64) {
-        if let Some((_, shared)) = self.live.iter().find(|(i, _)| *i == id) {
+        if let Some(pos) = self.live.iter().position(|(i, _)| *i == id) {
+            let (_, shared) = self.live.remove(pos);
             shared.cancel.store(true, Ordering::Relaxed);
             shared.stop.store(true, Ordering::Relaxed);
         }
@@ -501,7 +518,8 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn sanitize(name: &str) -> String {
-    name.chars()
+    let name = name
+        .chars()
         .map(|c| {
             if "<>:\"/\\|?*".contains(c) || c.is_control() {
                 '_'
@@ -512,7 +530,18 @@ fn sanitize(name: &str) -> String {
         .collect::<String>()
         .trim()
         .trim_matches('.')
-        .to_string()
+        .to_string();
+    // CON, NUL, COM1… are devices on Windows, whatever the extension.
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{name}")
+    } else {
+        name
+    }
 }
 
 /// `filename="…"` from a Content-Disposition header, if any.
@@ -587,7 +616,25 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         if let Some(dir) = named.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("Can't create folder: {e}"))?;
         }
-        unique(&named)
+        // Claim the name by creating its part file: two downloads of the
+        // same file started together then can't pick the same name.
+        let mut claimed = None;
+        for _ in 0..50 {
+            let candidate = unique(&named);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(partial_path(&candidate))
+            {
+                Ok(_) => {
+                    claimed = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Can't write file: {e}")),
+            }
+        }
+        claimed.ok_or_else(|| "Couldn't find a free file name".to_string())?
     } else {
         path.to_path_buf()
     };
@@ -619,6 +666,11 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("Network error: {e}"))?;
+        // Paused or cancelled while the read was waiting: write nothing more
+        // (the download may already be resuming into this file).
+        if shared.stop.load(Ordering::Relaxed) {
+            continue;
+        }
         if n == 0 {
             break;
         }
