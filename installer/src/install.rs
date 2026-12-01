@@ -219,6 +219,18 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
         }
         names.push(name);
     }
+    // Files an older version installed that this one no longer ships (such as
+    // a dropped GStreamer plugin): remove them, or they'd still be loaded.
+    if let Ok(old) = std::fs::read_to_string(opts.dir.join("files.txt")) {
+        for name in old.lines().map(str::trim).filter(|n| !n.is_empty()) {
+            if !name.contains(['/', '\\'])
+                && !name.contains("..")
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                let _ = std::fs::remove_file(opts.dir.join(name));
+            }
+        }
+    }
     // What uninstall removes.
     let _ = std::fs::write(opts.dir.join("files.txt"), names.join("\r\n"));
 

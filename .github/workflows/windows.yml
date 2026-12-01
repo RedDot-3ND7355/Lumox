@@ -119,6 +119,50 @@ jobs:
           Write-Host "Patched $name $($hit.pkg.version): $target"
           Select-String -Path $target -Pattern 'http2_max_header_list_size' -Context 3,1
 
+      # servo-media sets vp8enc's "error-resilient" from a string, but in this
+      # GStreamer it's a flags property, so glib panics and the page's script
+      # thread dies (the page freezes when a camera is picked for WebRTC).
+      # Set it from its string form instead, which flags accept.
+      - name: Patch servo-media's VP8 encoder setup
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 | ConvertFrom-Json
+          $pkg = $meta.packages | Where-Object { $_.source -like 'registry*' -and $_.name -eq 'servo-media-gstreamer' } | Select-Object -First 1
+          if (-not $pkg) { throw "servo-media-gstreamer isn't in the dependency tree" }
+          $dir = Split-Path $pkg.manifest_path
+          $name = $pkg.name
+          $dest = "patched\$name"
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force patched | Out-Null
+          Copy-Item -Recurse $dir $dest
+          # For later: every property this crate sets from a string literal.
+          Get-ChildItem -Recurse $dest -Filter *.rs |
+            Select-String -Pattern '(set_)?property\(\s*"[^"]+"\s*,\s*"' |
+            ForEach-Object { "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          $done = $false
+          foreach ($f in Get-ChildItem -Recurse $dest -Filter *.rs) {
+            $code = Get-Content -Raw $f.FullName
+            if ($code -notmatch '"error-resilient"') { continue }
+            $new = [regex]::Replace($code, '\.set_property\(\s*"error-resilient"\s*,[^;]*?\)\s*;', '.set_property_from_str("error-resilient", "default");')
+            $new = [regex]::Replace($new, '\.property\(\s*"error-resilient"\s*,[^)]*\)', '.property_from_str("error-resilient", "default")')
+            if ($new -ne $code) {
+              [System.IO.File]::WriteAllText($f.FullName, $new)
+              Write-Host "Patched $($f.FullName)"
+              Select-String -Path $f.FullName -Pattern 'error-resilient' -Context 2,1
+              $done = $true
+            }
+          }
+          if (-not $done) { throw "Couldn't find vp8enc's error-resilient setting in $name $($pkg.version)" }
+          $line = "$name = { path = `"patched/$name`" }"
+          $cfg = Get-Content -Raw .cargo\config.toml
+          if ($cfg -match '\[patch\.crates-io\]') {
+            # The table the step above wrote is the file's last one.
+            Add-Content .cargo\config.toml "$line`n"
+          } else {
+            Add-Content .cargo\config.toml "`n[patch.crates-io]`n$line`n"
+          }
+          Get-Content .cargo\config.toml
+
       - name: Build
         env:
           # mozangle (WebGL) runs bindgen with choco's LLVM, older than the

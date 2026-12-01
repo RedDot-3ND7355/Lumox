@@ -278,8 +278,10 @@ impl Popovers {
                                     (vec2(-4.0, -4.0), vec2(4.0, 4.0)),
                                     (vec2(4.0, -4.0), vec2(-4.0, 4.0)),
                                 ] {
-                                    painter
-                                        .line_segment([c + a, c + b], egui::Stroke::new(1.4_f32, x_c));
+                                    painter.line_segment(
+                                        [c + a, c + b],
+                                        egui::Stroke::new(1.4_f32, x_c),
+                                    );
                                 }
                                 if r.on_hover_text("Ask again next time").clicked() {
                                     commands.push(Command::ForgetPermission(
