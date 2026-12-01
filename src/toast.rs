@@ -28,6 +28,8 @@ pub enum ToastAction {
     OpenApp,
     /// A screenshot was saved: "Show in folder".
     ShowScreenshot,
+    /// A user script link was clicked: "Install".
+    InstallScript,
 }
 
 pub struct Toast {
@@ -248,6 +250,7 @@ pub fn show(
                 ToastAction::InstallUpdate => "Update now",
                 ToastAction::OpenApp => "Open app",
                 ToastAction::ShowScreenshot => "Show in folder",
+                ToastAction::InstallScript => "Install",
             };
             let font = FontId::new(12.5, semibold());
             let lw = painter
@@ -355,6 +358,7 @@ pub fn show(
                         ToastAction::InstallUpdate => commands.push(Command::InstallUpdate),
                         ToastAction::OpenApp => commands.push(Command::OpenPendingApp),
                         ToastAction::ShowScreenshot => commands.push(Command::ShowScreenshot),
+                        ToastAction::InstallScript => commands.push(Command::InstallPendingScript),
                     }
                     toast.leave(now);
                 } else if later_r.clicked() || close_r.clicked() {

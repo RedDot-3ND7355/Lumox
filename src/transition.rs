@@ -17,6 +17,8 @@ pub struct TabTransition {
     start: f64,
     /// When the new tab was ready and the veil started fading out.
     released: Option<f64>,
+    /// How opaque the veil was last frame.
+    alpha: f32,
 }
 
 impl TabTransition {
@@ -24,8 +26,40 @@ impl TabTransition {
         Self {
             start: now,
             released: None,
+            alpha: 0.0,
         }
     }
+}
+
+fn fade_times() -> (f32, f32) {
+    // Reduced motion: a quicker, plain fade.
+    if crate::ui::motion_scale() < 1.0 {
+        (0.06, 0.12)
+    } else {
+        (0.09, 0.2)
+    }
+}
+
+/// Start a transition. If one is already showing (another switch came
+/// quickly, or the same switch was asked for twice), carry on from how far
+/// the veil already is, so it never blinks back to clear and in again.
+pub fn begin(slot: &mut Option<TabTransition>, now: f64) {
+    let Some(tr) = slot.as_mut() else {
+        *slot = Some(TabTransition::new(now));
+        return;
+    };
+    if tr.released.is_none() {
+        return; // still fading in or waiting: just keep going
+    }
+    // Fading out: fade back in from the current opacity.
+    let (fade_in, _) = fade_times();
+    let a = tr.alpha.clamp(0.0, 1.0);
+    let t = 1.0 - (1.0 - a).cbrt(); // inverse of ease_out
+    *tr = TabTransition {
+        start: now - (t * fade_in) as f64,
+        released: None,
+        alpha: a,
+    };
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -49,12 +83,7 @@ pub fn show(
         *slot = None;
         return;
     }
-    // Reduced motion: a quicker, plain fade.
-    let (fade_in, fade_out) = if motion < 1.0 {
-        (0.06, 0.12)
-    } else {
-        (0.09, 0.2)
-    };
+    let (fade_in, fade_out) = fade_times();
     let now = ctx.input(|i| i.time);
     let t = (now - tr.start) as f32;
     // Fully faded in before fading out, so the swap is hidden.
@@ -71,6 +100,7 @@ pub fn show(
         return;
     }
     let alpha = a_in * (1.0 - a_out);
+    tr.alpha = alpha;
     ctx.request_repaint();
 
     let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("lumox_tab_transition")));

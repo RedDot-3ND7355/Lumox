@@ -52,6 +52,7 @@ mod toast;
 mod transition;
 mod ui;
 mod updates;
+mod userscripts;
 mod vault;
 mod wallet;
 mod welcome;
@@ -567,6 +568,10 @@ struct Lumox {
     update_offer: RefCell<Option<updates::Offer>>,
     /// An app link (steam:…) waiting for "Open app".
     pending_app: RefCell<Option<String>>,
+    /// User scripts downloaded after a click on a .user.js link.
+    script_fetch: Arc<Mutex<Vec<Result<settings::UserScriptEntry, String>>>>,
+    /// The one waiting for "Install" on its toast.
+    pending_script: RefCell<Option<settings::UserScriptEntry>>,
     /// Toasts raised from callbacks, shown on the next frame.
     toast_queue: Rc<RefCell<Vec<toast::Toast>>>,
     last_screenshot: Rc<RefCell<Option<std::path::PathBuf>>>,
@@ -2720,6 +2725,53 @@ impl Lumox {
 
     /// Updates, page sources, queued toasts, reader mode and per-site zoom (each frame).
     fn extras_sync(&self) {
+        // User scripts fetched after a click on a .user.js link.
+        let fetched: Vec<_> = self
+            .script_fetch
+            .lock()
+            .map(|mut v| v.drain(..).collect())
+            .unwrap_or_default();
+        for result in fetched {
+            match result {
+                Ok(entry) => {
+                    let host = url::Url::parse(&entry.source)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let runs = if entry.matches.trim().is_empty() {
+                        "every site".to_string()
+                    } else {
+                        let mut list: Vec<&str> = entry.matches.split(", ").take(3).collect();
+                        if entry.matches.split(", ").count() > 3 {
+                            list.push("…");
+                        }
+                        list.join(", ")
+                    };
+                    let update = self.settings.borrow().user_scripts.iter().any(|s| {
+                        (!entry.source.is_empty() && s.source == entry.source)
+                            || s.name == entry.name
+                    });
+                    self.toast_queue.borrow_mut().push(toast::Toast::new(
+                        format!(
+                            "{} user script “{}”?",
+                            if update { "Update" } else { "Install" },
+                            entry.name
+                        ),
+                        format!(
+                            "From {host}. Runs on: {runs}. It can read and change everything on those sites, so only install scripts you trust."
+                        ),
+                        toast::ToastAction::InstallScript,
+                    ));
+                    *self.pending_script.borrow_mut() = Some(entry);
+                }
+                Err(e) => self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    "Couldn't get that user script",
+                    e,
+                    toast::ToastAction::Info,
+                )),
+            }
+        }
+
         // Update check.
         let update = self.update_result.lock().ok().and_then(|mut s| s.take());
         if let Some((manual, result)) = update {
@@ -3795,6 +3847,21 @@ impl Lumox {
                     }
                     waker();
                 });
+            }
+            Command::InstallPendingScript => {
+                if let Some(entry) = self.pending_script.borrow_mut().take() {
+                    let name = entry.name.clone();
+                    {
+                        let mut s = self.settings.borrow_mut();
+                        userscripts::add(&mut s.user_scripts, entry);
+                        s.user_scripts_on = true;
+                    }
+                    self.toast_queue.borrow_mut().push(toast::Toast::new(
+                        format!("Installed “{name}”"),
+                        "It runs on matching pages from their next load. Manage it in Settings › User scripts.",
+                        toast::ToastAction::Info,
+                    ));
+                }
             }
             Command::OpenPendingApp => {
                 if let Some(url) = self.pending_app.borrow_mut().take() {
@@ -4879,6 +4946,14 @@ impl WebViewDelegate for Lumox {
                 };
             }
         }
+        // Servo's certificate-error page may not get the user scripts: run the
+        // restyle again once an https page has loaded (it does nothing on
+        // other pages, or if it already ran).
+        if matches!(status, LoadStatus::Complete)
+            && webview.url().is_some_and(|u| u.scheme() == "https")
+        {
+            webview.evaluate_javascript(page_scripts::CERT_PAGE.to_string(), |_| {});
+        }
         // A new page starts without the old page's icon; letter tile until it sends one.
         if matches!(status, LoadStatus::Started) {
             if let Some(key) = self.tab_key(&webview) {
@@ -5033,6 +5108,22 @@ impl WebViewDelegate for Lumox {
                 | "resource"
                 | "chrome"
         );
+        // A link to a user script (Greasy Fork's "Install"): offer to install
+        // it, as a script manager would, instead of showing its source.
+        if userscripts::is_script_url(&request.url) {
+            let address = request.url.to_string();
+            request.deny();
+            let out = self.script_fetch.clone();
+            let waker = self.window_waker();
+            std::thread::spawn(move || {
+                let result = userscripts::fetch(&address);
+                if let Ok(mut v) = out.lock() {
+                    v.push(result);
+                }
+                waker();
+            });
+            return;
+        }
         if web {
             request.allow();
             return;
@@ -5482,6 +5573,8 @@ impl ApplicationHandler<WakerEvent> for App {
             update_result: Arc::new(Mutex::new(None)),
             update_offer: RefCell::new(None),
             pending_app: RefCell::new(None),
+            script_fetch: Arc::new(Mutex::new(Vec::new())),
+            pending_script: RefCell::new(None),
             toast_queue: Rc::new(RefCell::new(Vec::new())),
             last_screenshot: Rc::new(RefCell::new(None)),
             reader_on: Rc::new(RefCell::new(HashMap::new())),

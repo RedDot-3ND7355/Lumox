@@ -70,6 +70,11 @@ pub struct SettingsPage {
     /// The user script being edited.
     script_edit: Option<usize>,
     script_note: Option<String>,
+    /// "Install from address": what's typed, and the download in progress.
+    script_url: String,
+    script_fetch: Option<
+        std::sync::Arc<std::sync::Mutex<Option<Result<crate::settings::UserScriptEntry, String>>>>,
+    >,
     /// New search engine being typed: name, keyword, address.
     engine_draft: [String; 3],
     engine_error: Option<String>,
@@ -872,7 +877,7 @@ impl SettingsPage {
                                 {
                                     match std::fs::read_to_string(&path) {
                                         Ok(text) => {
-                                            s.user_scripts.push(parse_user_script(&text));
+                                            s.user_scripts.push(crate::userscripts::parse(&text));
                                             self.script_edit = Some(s.user_scripts.len() - 1);
                                             self.script_note = None;
                                         }
@@ -890,12 +895,62 @@ impl SettingsPage {
                                     code: "// Runs on matching pages.\n".into(),
                                     enabled: true,
                                     run_at_end: true,
+                                    ..Default::default()
                                 });
                                 self.script_edit = Some(s.user_scripts.len() - 1);
                             }
                         },
                     );
+                    // Install from an address, like a script manager does.
+                    let busy = self.script_fetch.is_some();
+                    row(
+                        ui,
+                        "Install from address",
+                        "Paste a .user.js link (Greasy Fork's Install button gives one). Clicking such a link on a page offers to install it too.",
+                        true,
+                        |ui| {
+                            text_field(
+                                ui,
+                                "lumox_us_url",
+                                &mut self.script_url,
+                                "https://…/script.user.js",
+                                260.0,
+                            );
+                            let label = if busy { "Installing…" } else { "Install" };
+                            let ready = !busy && !self.script_url.trim().is_empty();
+                            if pill(ui, label, ready) && ready {
+                                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                                let out = slot.clone();
+                                let address = self.script_url.trim().to_string();
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let result = crate::userscripts::fetch(&address);
+                                    if let Ok(mut s) = out.lock() {
+                                        *s = Some(result);
+                                    }
+                                    ctx.request_repaint();
+                                });
+                                self.script_fetch = Some(slot);
+                                self.script_note = None;
+                            }
+                        },
+                    );
                 });
+                let done = self
+                    .script_fetch
+                    .as_ref()
+                    .and_then(|slot| slot.lock().ok().and_then(|mut r| r.take()));
+                if let Some(result) = done {
+                    self.script_fetch = None;
+                    match result {
+                        Ok(entry) => {
+                            self.script_note = Some(format!("Installed “{}”.", entry.name));
+                            crate::userscripts::add(&mut s.user_scripts, entry);
+                            self.script_url.clear();
+                        }
+                        Err(e) => self.script_note = Some(format!("Couldn't install it: {e}")),
+                    }
+                }
                 if let Some(n) = &self.script_note {
                     note(ui, n);
                 }
@@ -907,7 +962,10 @@ impl SettingsPage {
                         card(ui, |ui| {
                             let script = &mut s.user_scripts[k];
                             let title = if script.name.is_empty() { "Untitled script".to_string() } else { script.name.clone() };
-                            let sub = format!("Runs on: {}", if script.matches.trim().is_empty() { "every site".into() } else { script.matches.replace('\n', ", ") });
+                            let mut sub = format!("Runs on: {}", if script.matches.trim().is_empty() { "every site".into() } else { script.matches.replace('\n', ", ") });
+                            if let Some(host) = url::Url::parse(&script.source).ok().and_then(|u| u.host_str().map(str::to_string)) {
+                                sub.push_str(&format!("  ·  from {host}"));
+                            }
                             toggle_row(ui, &title, &sub, &format!("lumox_us_on_{k}"), &mut script.enabled, !editing);
                             if editing {
                                 row(ui, "Name", "", false, |ui| {
@@ -2015,41 +2073,5 @@ fn section_icon(painter: &egui::Painter, i: usize, c: Pos2, color: Color32) {
             line(&[(12.0, 11.0), (12.0, 16.0)]);
             painter.circle_filled(p(12.0, 8.0), 1.2, color);
         }
-    }
-}
-
-/// A Greasemonkey / Tampermonkey script: name, @match / @include lines and
-/// @run-at from its metadata block; the whole file is the code.
-fn parse_user_script(text: &str) -> crate::settings::UserScriptEntry {
-    let mut name = String::new();
-    let mut matches = Vec::new();
-    let mut run_at_end = true;
-    for line in text.lines() {
-        let line = line.trim_start_matches('/').trim();
-        let Some(rest) = line.strip_prefix('@') else {
-            continue;
-        };
-        let (key, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let value = value.trim();
-        match key {
-            "name" if name.is_empty() => name = value.to_string(),
-            "match" | "include" => matches.push(value.to_string()),
-            "run-at" => run_at_end = value != "document-start",
-            _ => {}
-        }
-        if line.starts_with("==/UserScript==") {
-            break;
-        }
-    }
-    crate::settings::UserScriptEntry {
-        name: if name.is_empty() {
-            "Imported script".into()
-        } else {
-            name
-        },
-        matches: matches.join(", "),
-        code: text.to_string(),
-        enabled: true,
-        run_at_end,
     }
 }

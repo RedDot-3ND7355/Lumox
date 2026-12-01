@@ -159,6 +159,8 @@ pub struct UserScriptEntry {
     pub enabled: bool,
     /// Run when the document is ready instead of at start.
     pub run_at_end: bool,
+    /// Where it was installed from (empty for scripts written or imported from a file).
+    pub source: String,
 }
 
 /// A search engine the user added: `w cats` in the address bar searches it.

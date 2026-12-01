@@ -107,6 +107,8 @@ pub enum Command {
     FocusTabKey(u64),
     /// Close the tab with this key (the page called window.close()).
     CloseTabKey(u64),
+    /// Install the user script offered on a toast.
+    InstallPendingScript,
     /// The pointer rests on this frozen tab: start loading it in the background.
     PrewakeTab(u64),
     /// Reopen this recently closed address (tab dropdown).
@@ -521,7 +523,7 @@ impl Chrome {
     /// A tab switch started: fade the page into the veil (see transition.rs).
     pub fn begin_tab_transition(&mut self) {
         let now = self.time();
-        self.tab_transition = Some(crate::transition::TabTransition::new(now));
+        crate::transition::begin(&mut self.tab_transition, now);
     }
 
     pub fn focus_location(&mut self) {

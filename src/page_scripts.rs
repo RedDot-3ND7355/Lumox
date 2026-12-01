@@ -533,23 +533,27 @@ const ICE_SERVERS: &str = r#"(function () {
 /// grey buttons and the raw certificate). Restyle it as a Lumox warning,
 /// keeping Servo's own buttons (and what they do), and tell Lumox the page
 /// isn't secure so the padlock and DevTools say so.
-const CERT_PAGE: &str = r##"(function () {
+pub const CERT_PAGE: &str = r##"(function () {
   function run() {
     var buttons = Array.prototype.slice.call(document.querySelectorAll('button'));
     var allow = buttons.filter(function (b) { return /allow certificate/i.test(b.textContent); })[0];
     var back = buttons.filter(function (b) { return /go back/i.test(b.textContent); })[0];
     var pre = document.querySelector('pre');
-    // Only Servo's own page: exactly its two buttons and a <pre> holding a
-    // base64 certificate, so ordinary pages with similar buttons are left alone.
-    var isServoPage = buttons.length === 2 && pre && document.querySelectorAll('pre').length === 1 &&
-      /^[A-Za-z0-9+\/=\s]{200,}$/.test(pre.textContent.trim());
+    // Only Servo's own page: a tiny page with its "Go back" and "Allow
+    // certificate" buttons and a <pre> holding the certificate (base64,
+    // maybe with PEM header lines), so ordinary pages are left alone.
+    var certText = pre ? pre.textContent.replace(/-----[A-Z ]+-----/g, '').trim() : '';
+    var small = document.body && document.body.querySelectorAll('*').length < 40;
+    var isServoPage = buttons.length <= 3 && pre && small &&
+      document.querySelectorAll('pre').length === 1 &&
+      /^[A-Za-z0-9+\/=\s]{200,}$/.test(certText);
     if (!allow || !back || !isServoPage || document.getElementById('__lumox_cert')) return false;
     try { console.debug('__lumox_dt__:certerror'); } catch (e) {}
     var reason = '';
     var p = document.querySelector('p');
     if (p) reason = p.textContent.trim();
     var host = location.hostname || 'this site';
-    var cert = pre ? pre.textContent.trim() : '';
+    var cert = certText;
     document.title = 'Certificate error';
     var root = document.createElement('div');
     root.id = '__lumox_cert';
