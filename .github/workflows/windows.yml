@@ -196,7 +196,7 @@ jobs:
             if (-not $f) { throw "$angle wasn't built (mozangle)" }
             Copy-Item $f.FullName $out
           }
-          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264","gstsoup"
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstwinks","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264","gstsoup"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
             if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }

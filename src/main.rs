@@ -136,15 +136,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {
             std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &dir);
         }
-        // Cameras go through Media Foundation (mfvideosrc). The old
-        // ksvideosrc is deprecated; if an older install left it behind, keep
-        // GStreamer's auto-picking from choosing it.
-        if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
-            std::env::set_var(
-                "GST_PLUGIN_FEATURE_RANK",
-                "ksvideosrc:NONE,ksdeviceprovider:NONE",
-            );
-        }
+        // Cameras: this GStreamer's Media Foundation provider doesn't list
+        // them, so the (deprecated but working) ksvideosrc stays the source.
         // GStreamer's HLS/DASH downloads (souphttpsrc) need GIO's TLS module.
         // GIO loads every DLL in its module folder, so give it a folder of
         // its own (in local app data; Program Files isn't writable).
