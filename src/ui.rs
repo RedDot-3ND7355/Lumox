@@ -107,6 +107,10 @@ pub enum Command {
     FocusTabKey(u64),
     /// Close the tab with this key (the page called window.close()).
     CloseTabKey(u64),
+    /// Reopen this recently closed address (tab dropdown).
+    ReopenUrl(String),
+    /// Open or close the tab dropdown and its search (Ctrl+Shift+A).
+    ToggleTabSearch,
     /// Look for a new release (true: the user asked, so say if there's none).
     CheckUpdates(bool),
     /// Download and run the release the update toast offered.
@@ -214,6 +218,9 @@ pub struct TabInfo {
     pub usage: Option<TabUsage>,
     /// Showing in split view's other pane.
     pub split: bool,
+    /// The page's address (for tab search) and seconds since it was last used.
+    pub url: String,
+    pub idle_secs: u64,
 }
 
 /// What the tab tooltip shows about a tab's page. Servo runs every tab in one
@@ -329,6 +336,8 @@ pub struct Chrome {
     pub zoom_badge: Option<u32>,
     /// The active page is the certificate-error page: red, open padlock.
     pub cert_error: bool,
+    /// The tab dropdown (tabs that don't fit, search, recently closed).
+    pub tab_search: crate::tabs::TabSearch,
     /// F12: Elements, Console, Sources, Network, Privacy & Security.
     pub devtools: crate::devtools::DevTools,
 }
@@ -430,6 +439,7 @@ impl Chrome {
             reader_active: false,
             zoom_badge: None,
             cert_error: false,
+            tab_search: crate::tabs::TabSearch::default(),
             devtools: Default::default(),
         }
     }
@@ -488,6 +498,7 @@ impl Chrome {
             || self.card_picker.is_some()
             || self.palette.is_some()
             || self.eyedropper.is_some()
+            || self.tab_search.open
     }
 
     pub fn surrender_focus(&self) {
@@ -509,6 +520,7 @@ impl Chrome {
         }
         let p = pos2(x, y);
         self.toast_rect.contains(p)
+            || self.tab_search.rect.contains(p)
             || self.passwords.is_open()
             || self.print.is_some()
             || self.pdf.is_some()
@@ -772,6 +784,8 @@ impl Chrome {
         self.suggest.close();
         self.login_picker = None;
         self.card_picker = None;
+        let now = self.time();
+        self.tab_search.close(now);
     }
 
     /// A press at this point (logical px): if it's on the page rather than on
@@ -787,6 +801,7 @@ impl Chrome {
             .data(|d| d.get_temp::<Rect>(Id::new("lumox_popup_rect")))
             .is_some_and(|r| r.expand(8.0).contains(p));
         let on_floating = popup
+            || self.tab_search.rect.contains(p)
             || self.popovers.rect().is_some_and(|r| r.contains(p))
             || self.suggest.rect().is_some_and(|r| r.contains(p))
             || self.app_menu.rect().is_some_and(|r| r.contains(p))
@@ -948,6 +963,7 @@ impl Chrome {
             reader_active,
             zoom_badge,
             cert_error,
+            tab_search,
             ..
         } = self;
         *window_screen = Rect::NOTHING;
@@ -983,11 +999,21 @@ impl Chrome {
                         set_space_names(settings.spaces.iter().map(|s| s.name.clone()).collect());
                         space_pill(ui, settings, *active_space, tabs, &mut commands);
                         if !settings.vertical_tabs {
-                            crate::tabs::horizontal(ui, tabs, active, favicons, &mut commands);
+                            crate::tabs::horizontal(
+                                ui,
+                                tabs,
+                                active,
+                                favicons,
+                                &mut commands,
+                                tab_search,
+                            );
                             if icon_button(ui, Icon::Plus, "New tab").clicked() {
                                 commands.push(Command::NewTab);
                             }
                         } else {
+                            // Vertical tabs list every tab; nothing overflows.
+                            tab_search.hidden.clear();
+                            tab_search.reset_anchor();
                             ui.add_space(4.0);
                             crate::ui::brand(ui);
                         }
@@ -1399,6 +1425,10 @@ impl Chrome {
                 }
             }
 
+            // The tab dropdown (▾ +N pill, Ctrl+Shift+A). Drawn before the page's
+            // dialogs and the find bar so it takes Enter/Escape first (the
+            // Foreground area keeps it on top).
+            crate::tabs::search_panel(ctx, tabs, active, favicons, tab_search, &mut commands);
             // Pickers, dialogs and menus the page asked for, and permission prompts.
             for d in controls.show(ctx, content_rect, &mut commands) {
                 commands.push(Command::RememberPermission(d.site, d.feature, d.allow));

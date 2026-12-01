@@ -45,8 +45,10 @@ fn ease(t: f32) -> f32 {
 
 /// Width of a pinned tab (icon only).
 const PIN_W: f32 = 44.0;
-/// The narrowest a tab gets (its icon) before the strip starts scrolling.
-const MIN_W: f32 = 48.0;
+/// The narrowest a tab gets before the rest go to the overflow dropdown.
+const MIN_W: f32 = 112.0;
+/// The ▾ +N pill that opens the tab dropdown.
+const OVERFLOW_W: f32 = 62.0;
 
 /// A stable neon colour for a site (tab groups).
 pub fn site_color(host: &str) -> Color32 {
@@ -65,6 +67,7 @@ pub fn horizontal(
     active: usize,
     favicons: &HashMap<u64, egui::TextureHandle>,
     commands: &mut Vec<Command>,
+    search: &mut TabSearch,
 ) {
     let ctx = ui.ctx().clone();
     let start = ui.cursor().min;
@@ -79,17 +82,72 @@ pub fn horizontal(
         0.0
     };
     let avail = (ui.available_width() - 230.0 - badge).max(120.0);
-    // Tabs shrink down to their icon; past that the strip scrolls.
-    let normal_w = if normal_n == 0 {
+    // Tabs shrink to MIN_W (still showing a bit of title). Those that don't
+    // fit even then go to the overflow dropdown (the ▾ +N pill), keeping a
+    // run of tabs around the active one in the bar.
+    // Pinned tabs get at most 60% of the room (the rest overflow too).
+    let pinned_order: Vec<usize> = (0..tabs.len())
+        .filter(|&i| tabs[i].visible && tabs[i].pinned)
+        .collect();
+    let pinned_cap = ((avail * 0.6 / (PIN_W + GAP)).floor() as usize).max(1);
+    let pinned_shown = pinned_n.min(pinned_cap);
+    let room = (avail - pinned_shown as f32 * (PIN_W + GAP)).max(0.0);
+    let fits_all = pinned_shown == pinned_n && normal_n as f32 * (MIN_W + GAP) <= room;
+    // May be 0 in a very narrow window (the active tab still shows).
+    let in_bar_n = if fits_all {
+        normal_n
+    } else {
+        ((room - OVERFLOW_W - GAP) / (MIN_W + GAP)).floor().max(0.0) as usize
+    };
+    let normal_order: Vec<usize> = (0..tabs.len())
+        .filter(|&i| tabs[i].visible && !tabs[i].pinned)
+        .collect();
+    let first_shown = match normal_order.iter().position(|&i| i == active) {
+        Some(pos) if pos >= in_bar_n => (pos + 1).saturating_sub(in_bar_n),
+        _ => 0,
+    };
+    let in_bar: Vec<bool> = (0..tabs.len())
+        .map(|i| {
+            if !tabs[i].visible {
+                return false;
+            }
+            if i == active {
+                return true; // the active tab always shows
+            }
+            if tabs[i].pinned {
+                return pinned_order
+                    .iter()
+                    .position(|&j| j == i)
+                    .is_some_and(|p| p < pinned_shown);
+            }
+            normal_order
+                .iter()
+                .position(|&j| j == i)
+                .is_some_and(|p| p >= first_shown && p < first_shown + in_bar_n)
+        })
+        .collect();
+    search.hidden = (0..tabs.len())
+        .filter(|&i| tabs[i].visible && !in_bar[i])
+        .collect();
+    let active_is_normal = normal_order.contains(&active);
+    let shown_n = in_bar_n
+        .min(normal_n)
+        .max((active_is_normal && in_bar_n == 0) as usize);
+    let normal_w = if shown_n == 0 {
         TAB_W
     } else {
-        ((avail - pinned_n as f32 * (PIN_W + GAP)) / normal_n as f32 - GAP).clamp(MIN_W, TAB_W)
+        let spare = if fits_all {
+            room
+        } else {
+            room - OVERFLOW_W - GAP
+        };
+        (spare / shown_n as f32 - GAP).clamp(MIN_W, TAB_W)
     };
-    // Tabs of other spaces fold away to nothing.
-    let target_w = |t: &TabInfo| {
-        if !t.visible {
+    // Tabs of other spaces, and those in the dropdown, fold away to nothing.
+    let target_w = |i: usize| {
+        if !in_bar[i] {
             0.0
-        } else if t.pinned {
+        } else if tabs[i].pinned {
             PIN_W
         } else {
             normal_w
@@ -98,11 +156,12 @@ pub fn horizontal(
     // Widths grow in from 0 for new tabs.
     let widths: Vec<f32> = tabs
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
             spring_value(
                 &ctx,
                 Id::new(("lumox_tab_w", t.key)),
-                target_w(t),
+                target_w(i),
                 0.45,
                 0.0,
             )
@@ -122,11 +181,7 @@ pub fn horizontal(
     let mut order: Vec<usize> = (0..tabs.len()).collect();
     let mut drop_slot = None;
     if let (Some(di), Some((_, grab)), Some(px)) = (dragged_index, drag, pointer_x) {
-        // In strip coordinates (the strip may be scrolled).
-        let prev_scroll: f32 = ctx
-            .data(|d| d.get_temp(Id::new("lumox_tab_scroll")))
-            .unwrap_or(0.0);
-        let centre = px - grab + widths[di] / 2.0 + prev_scroll;
+        let centre = px - grab + widths[di] / 2.0;
         let rest: Vec<usize> = order.iter().copied().filter(|&i| i != di).collect();
         let mut x = start.x;
         let mut slot = 0;
@@ -164,55 +219,14 @@ pub fn horizontal(
         slot_left[i] = x;
         x += gap_after(widths[i]);
     }
-    let content_w = (x - start.x - GAP).max(0.0);
-    let strip_w = content_w.min(avail);
+    let strip_w = (x - start.x - GAP).max(0.0).min(avail);
     let (strip, _) = ui.allocate_exact_size(vec2(strip_w, TAB_H), Sense::hover());
-    // Too many tabs even at their smallest: scroll the strip (mouse wheel),
-    // keeping the active tab in view when it changes.
-    // Measured at the tabs' final widths (they spring in), so a just-opened
-    // tab at the end can be scrolled fully into view.
-    let target_content_w =
-        (tabs.iter().map(|t| gap_after(target_w(t))).sum::<f32>() - GAP).max(0.0);
-    let max_scroll = (content_w.max(target_content_w) - strip_w).max(0.0);
-    let scroll_id = Id::new("lumox_tab_scroll");
-    let mut scroll: f32 = ctx.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
-    let hovering = pointer_x.is_some()
-        && ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| strip.contains(p));
-    if hovering && max_scroll > 0.0 {
-        let delta = ctx.input(|i| i.smooth_scroll_delta);
-        scroll -= delta.x + delta.y;
-    }
-    let active_key = tabs.get(active).map(|t| t.key);
-    let seen_id = Id::new("lumox_tab_scroll_active");
-    let seen: Option<(Option<u64>, f32)> = ctx.data(|d| d.get_temp(seen_id));
-    let changed_at = match seen {
-        Some((k, t)) if k == active_key => t,
-        _ => {
-            ctx.data_mut(|d| d.insert_temp(seen_id, (active_key, time)));
-            time
-        }
-    };
-    // For a moment after the active tab changes (while new tabs grow in),
-    // keep it in view.
-    if time - changed_at < 0.8 && dragged_index.is_none() {
-        if tabs.get(active).is_some_and(|t| t.visible) {
-            let left = slot_left[active] - start.x;
-            let right = left + target_w(&tabs[active]);
-            if left < scroll {
-                scroll = left;
-            } else if right > scroll + strip_w {
-                scroll = right - strip_w;
-            }
-        }
-        ctx.request_repaint();
-    }
-    let scroll = scroll.clamp(0.0, max_scroll);
-    ctx.data_mut(|d| d.insert_temp(scroll_id, scroll));
-    // Nothing of the strip draws or reacts outside its own area.
+    // Safety net: nothing of the strip ever draws past its room.
     let old_clip = ui.clip_rect();
-    ui.set_clip_rect(strip.intersect(old_clip));
+    ui.set_clip_rect(
+        Rect::from_min_max(old_clip.min, pos2(strip.right() + 2.0, old_clip.max.y))
+            .intersect(old_clip),
+    );
     let lefts: Vec<f32> = tabs
         .iter()
         .enumerate()
@@ -234,17 +248,6 @@ pub fn horizontal(
             }
         })
         .collect();
-    let lefts: Vec<f32> = lefts
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            if Some(i) == dragged_index {
-                *l
-            } else {
-                l - scroll
-            }
-        })
-        .collect();
     if let Some(di) = dragged_index {
         // Keep the dragged tab's spring where it is, so it settles from there.
         ctx.data_mut(|d| {
@@ -263,7 +266,7 @@ pub fn horizontal(
         let host = tabs[i]
             .host
             .clone()
-            .filter(|_| !tabs[i].pinned && tabs[i].visible);
+            .filter(|_| !tabs[i].pinned && in_bar[i]);
         let mut end = k;
         if let Some(h) = &host {
             while end + 1 < order.len()
@@ -410,6 +413,7 @@ pub fn horizontal(
         });
     }
     ui.set_clip_rect(old_clip);
+    overflow_pill(ui, search);
 }
 
 /// A liquid-glass tooltip with the tab's full title and site, under (or beside)
@@ -941,4 +945,590 @@ fn gap_after(width: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The tab dropdown: tabs that don't fit in the bar, every tab of this space,
+/// recently closed ones, and a search box (Ctrl+Shift+A).
+#[derive(Default)]
+pub struct TabSearch {
+    pub open: bool,
+    pub query: String,
+    /// Tabs (indices) not shown in the bar this frame.
+    pub hidden: Vec<usize>,
+    /// Recently closed pages (address, newest first), from the app.
+    pub closed: Vec<String>,
+    /// Where the panel hangs from (under the ▾ pill) and what it covers.
+    anchor: Option<egui::Pos2>,
+    /// The ▾ pill (presses on it toggle the panel, not "outside" it).
+    pill: Rect,
+    pub rect: Rect,
+    opened_at: f64,
+    selected: usize,
+    focus: bool,
+}
+
+impl TabSearch {
+    pub fn toggle(&mut self, now: f64) {
+        self.open = !self.open;
+        self.query.clear();
+        self.selected = 0;
+        self.focus = self.open;
+        self.opened_at = now;
+        if !self.open {
+            self.rect = Rect::NOTHING;
+        }
+    }
+
+    pub fn close(&mut self, _now: f64) {
+        if self.open {
+            self.open = false;
+            self.rect = Rect::NOTHING;
+        }
+    }
+
+    /// Vertical tabs: no ▾ pill, so the panel opens at its default spot.
+    pub fn reset_anchor(&mut self) {
+        self.anchor = None;
+        self.pill = Rect::NOTHING;
+    }
+}
+
+/// The ▾ +N pill after the last tab in the bar (only when some don't fit).
+fn overflow_pill(ui: &mut egui::Ui, search: &mut TabSearch) {
+    let n = search.hidden.len();
+    if n == 0 {
+        if !search.open {
+            search.anchor = None;
+        }
+        search.pill = Rect::NOTHING;
+        return;
+    }
+    let (slot, _) = ui.allocate_exact_size(vec2(OVERFLOW_W, TAB_H), Sense::hover());
+    let rect = Rect::from_center_size(slot.center(), vec2(OVERFLOW_W - 4.0, 30.0));
+    let r = ui
+        .interact(rect, Id::new("lumox_tab_overflow"), Sense::click())
+        .on_hover_text(format!("{n} more tabs · search tabs (Ctrl+Shift+A)"));
+    let violet = Color32::from_rgb(167, 139, 250);
+    let on = search.open;
+    let painter = ui.painter();
+    if r.hovered() || on {
+        let g = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 16,
+            spread: 0,
+            color: crate::ui::with_alpha(violet, 90),
+        };
+        painter.add(g.as_shape(rect, 10u8));
+    }
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        crate::ui::with_alpha(violet, if on { 64 } else { 32 }),
+        Stroke::new(
+            1.0_f32,
+            crate::ui::with_alpha(violet, if on { 230 } else { 120 }),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    // Chevron (up while open), then the count.
+    let c = pos2(rect.left() + 15.0, rect.center().y);
+    let dy = if on { -2.0 } else { 2.0 };
+    let ink = Color32::from_rgb(221, 214, 254);
+    painter.line(
+        vec![c + vec2(-4.0, -dy), c + vec2(0.0, dy), c + vec2(4.0, -dy)],
+        Stroke::new(1.8_f32, ink),
+    );
+    painter.text(
+        pos2(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("+{n}"),
+        FontId::monospace(12.0),
+        ink,
+    );
+    search.anchor = Some(pos2(rect.left(), rect.bottom() + 6.0));
+    search.pill = rect;
+    if r.clicked() {
+        let now = ui.input(|i| i.time);
+        search.toggle(now);
+    }
+}
+
+/// "5 min ago" from seconds.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => {
+            let h = secs / 3600;
+            format!("{h} hour{} ago", if h == 1 { "" } else { "s" })
+        }
+        _ => {
+            let d = secs / 86_400;
+            format!("{d} day{} ago", if d == 1 { "" } else { "s" })
+        }
+    }
+}
+
+enum RowKind {
+    Tab(usize),
+    Closed(String),
+}
+
+/// The dropdown panel. Drawn on top of everything; `search.rect` tells the
+/// app where it is so clicks there don't reach the page.
+pub fn search_panel(
+    ctx: &egui::Context,
+    tabs: &[TabInfo],
+    active: usize,
+    favicons: &HashMap<u64, egui::TextureHandle>,
+    search: &mut TabSearch,
+    commands: &mut Vec<Command>,
+) {
+    if !search.open {
+        search.rect = Rect::NOTHING;
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let time = now as f32;
+    let screen = ctx.content_rect();
+    const W: f32 = 388.0;
+    let anchor = search
+        .anchor
+        .unwrap_or_else(|| pos2(screen.left() + 60.0, screen.top() + 46.0));
+    let x = anchor
+        .x
+        .clamp(screen.left() + 8.0, (screen.right() - W - 8.0).max(8.0));
+    let max_h = (screen.bottom() - anchor.y - 16.0).clamp(160.0, 640.0);
+
+    // What to list. (Indices from the bar's last layout: drop any that no
+    // longer exist, e.g. after closing tabs or switching to vertical tabs.)
+    search
+        .hidden
+        .retain(|&i| i < tabs.len() && tabs[i].visible && i != active);
+    let q = search.query.trim().to_lowercase();
+    let mut sections: Vec<(String, Color32, Vec<RowKind>)> = Vec::new();
+    let in_space: Vec<usize> = (0..tabs.len()).filter(|&i| tabs[i].visible).collect();
+    if q.is_empty() {
+        let overflowing = !search.hidden.is_empty();
+        if overflowing {
+            sections.push((
+                format!("NOT IN THE TAB BAR · {}", search.hidden.len()),
+                Color32::from_rgb(167, 139, 250),
+                search.hidden.iter().map(|&i| RowKind::Tab(i)).collect(),
+            ));
+        }
+        let bar: Vec<usize> = in_space
+            .iter()
+            .copied()
+            .filter(|i| !search.hidden.contains(i))
+            .collect();
+        sections.push((
+            if overflowing {
+                format!("IN THE TAB BAR · {}", bar.len())
+            } else {
+                format!("TABS · {}", bar.len())
+            },
+            Color32::from_rgb(34, 211, 238),
+            bar.into_iter().map(RowKind::Tab).collect(),
+        ));
+        if !search.closed.is_empty() {
+            sections.push((
+                "RECENTLY CLOSED".into(),
+                Color32::from_rgb(245, 158, 11),
+                search
+                    .closed
+                    .iter()
+                    .take(5)
+                    .map(|u| RowKind::Closed(u.clone()))
+                    .collect(),
+            ));
+        }
+    } else {
+        let found: Vec<RowKind> = in_space
+            .iter()
+            .copied()
+            .filter(|&i| {
+                tabs[i].title.to_lowercase().contains(&q) || tabs[i].url.to_lowercase().contains(&q)
+            })
+            .map(RowKind::Tab)
+            .collect();
+        if !found.is_empty() {
+            sections.push((
+                format!("RESULTS · {}", found.len()),
+                Color32::from_rgb(167, 139, 250),
+                found,
+            ));
+        }
+    }
+    let rows_total: usize = sections.iter().map(|s| s.2.len()).sum();
+
+    // Keys: read first, then act (never touch focus inside `input`).
+    // Consumed, so the search field, page dialogs and the find bar don't
+    // also act on them.
+    let (up, down, enter, escape) = ctx.input_mut(|i| {
+        use egui::{Key, Modifiers};
+        (
+            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(Modifiers::NONE, Key::Enter),
+            i.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    });
+    if down && rows_total > 0 {
+        search.selected = (search.selected + 1).min(rows_total - 1);
+    }
+    if up {
+        search.selected = search.selected.saturating_sub(1);
+    }
+    search.selected = search.selected.min(rows_total.saturating_sub(1));
+
+    const ROW: f32 = 52.0;
+    let list_h: f32 = sections
+        .iter()
+        .map(|s| 30.0 + s.2.len() as f32 * ROW)
+        .sum::<f32>()
+        .max(if q.is_empty() { 0.0 } else { 70.0 });
+    let height = (70.0 + list_h + 10.0).min(max_h);
+    let rect = Rect::from_min_size(pos2(x, anchor.y), vec2(W, height));
+    search.rect = rect;
+
+    let mut pick: Option<RowKind> = None;
+    let mut close_tab: Option<usize> = None;
+    egui::Area::new(Id::new("lumox_tab_search"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (_, _) = ui.allocate_exact_size(rect.size(), Sense::click());
+            let painter = ui.painter().clone();
+            // Glass panel with a violet rim and a soft glow.
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 18],
+                blur: 50,
+                spread: 0,
+                color: Color32::from_black_alpha(200),
+            };
+            painter.add(shadow.as_shape(rect, 18u8));
+            if !crate::neon::glass(&painter, rect, 18.0) {
+                painter.rect_filled(rect, CornerRadius::same(18), Color32::from_rgb(20, 17, 30));
+            }
+            crate::ui::gradient_rect(
+                &painter,
+                rect,
+                18.0,
+                180.0,
+                &[
+                    Color32::from_rgba_unmultiplied(22, 19, 31, 236),
+                    Color32::from_rgba_unmultiplied(12, 11, 18, 244),
+                ],
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(18),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(139, 92, 246, 110)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Search box.
+            let field = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(W - 28.0, 40.0));
+            let typing = !search.query.is_empty();
+            if typing {
+                let g = egui::epaint::Shadow {
+                    offset: [0, 0],
+                    blur: 12,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(139, 92, 246, 70),
+                };
+                painter.add(g.as_shape(field, 12u8));
+            }
+            painter.rect(
+                field,
+                CornerRadius::same(12),
+                Color32::from_rgb(7, 6, 11),
+                Stroke::new(
+                    1.0_f32,
+                    if typing {
+                        Color32::from_rgb(167, 139, 250)
+                    } else {
+                        Color32::from_white_alpha(32)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let mg = pos2(field.left() + 20.0, field.center().y);
+            let st = Stroke::new(1.6_f32, TEXT_DIM);
+            painter.circle_stroke(mg + vec2(-1.0, -1.0), 5.0, st);
+            painter.line_segment([mg + vec2(2.8, 2.8), mg + vec2(6.0, 6.0)], st);
+            let kbd = painter.layout_no_wrap("Ctrl ⇧ A".into(), FontId::monospace(11.0), TEXT_DIM);
+            let kbd_rect = Rect::from_min_size(
+                pos2(field.right() - kbd.size().x - 20.0, field.center().y - 10.0),
+                vec2(kbd.size().x + 12.0, 20.0),
+            );
+            painter.rect_stroke(
+                kbd_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                kbd_rect.min + vec2(6.0, 10.0 - kbd.size().y / 2.0),
+                kbd,
+                TEXT_DIM,
+            );
+            let text_rect = Rect::from_min_max(
+                pos2(field.left() + 36.0, field.center().y - 9.0),
+                pos2(kbd_rect.left() - 8.0, field.center().y + 9.0),
+            );
+            let before = search.query.clone();
+            let edit = ui.put(
+                text_rect,
+                egui::TextEdit::singleline(&mut search.query)
+                    .id(Id::new("lumox_tab_search_field"))
+                    .frame(egui::Frame::NONE)
+                    .font(FontId::proportional(14.0))
+                    .text_color(TEXT)
+                    .hint_text(
+                        egui::RichText::new("Search tabs")
+                            .font(FontId::proportional(14.0))
+                            .color(TEXT_DIM),
+                    )
+                    .desired_width(text_rect.width()),
+            );
+            // Keep typing going to the search box while the panel is open.
+            let nothing_focused = ui.ctx().memory(|m| m.focused().is_none());
+            if search.focus || nothing_focused {
+                search.focus = false;
+                edit.request_focus();
+            }
+            if search.query != before {
+                search.selected = 0;
+            }
+
+            // The list, with Lumox's neon scrollbar.
+            let list = Rect::from_min_max(
+                pos2(rect.left() + 8.0, field.bottom() + 8.0),
+                pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
+            child.set_clip_rect(list.intersect(rect));
+            // Arrow keys: scroll so the selected row stays in view.
+            if up || down {
+                let mut y = 0.0;
+                let mut k = 0usize;
+                let mut row_y = None;
+                for (_, _, rows) in &sections {
+                    y += 30.0;
+                    for _ in rows {
+                        if k == search.selected {
+                            row_y = Some(y);
+                        }
+                        y += ROW;
+                        k += 1;
+                    }
+                }
+                if let Some(ry) = row_y {
+                    let id = child
+                        .id()
+                        .with(("lumox_neon_scroll", "lumox_tab_search_list"));
+                    let mut off: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+                    if ry - 30.0 < off {
+                        off = (ry - 30.0).max(0.0);
+                    } else if ry + ROW > off + list.height() {
+                        off = ry + ROW - list.height();
+                    }
+                    ctx.data_mut(|d| d.insert_temp(id, off));
+                }
+            }
+            let mut n = 0usize;
+            crate::pages::neon_scroll(
+                &mut child,
+                "lumox_tab_search_list",
+                Some(list.height()),
+                |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let w = ui.available_width();
+                    if rows_total == 0 {
+                        let (r, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            format!("No tabs match “{}”", search.query.trim()),
+                            FontId::proportional(13.0),
+                            TEXT_DIM,
+                        );
+                    }
+                    for (label, dot, rows) in &sections {
+                        let (head, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                        let p = ui.painter();
+                        let dc = pos2(head.left() + 11.0, head.center().y + 3.0);
+                        p.circle_filled(dc, 5.0, crate::ui::with_alpha(*dot, 60));
+                        p.circle_filled(dc, 3.0, *dot);
+                        p.text(
+                            pos2(head.left() + 22.0, head.center().y + 3.0),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::monospace(11.0),
+                            TEXT_DIM,
+                        );
+                        for row in rows {
+                            let (r, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
+                            let selected = n == search.selected;
+                            n += 1;
+                            let p = ui.painter().clone();
+                            let is_active = matches!(row, RowKind::Tab(i) if *i == active);
+                            let bg = if resp.contains_pointer() || selected {
+                                Color32::from_rgba_unmultiplied(139, 92, 246, 34)
+                            } else if is_active {
+                                Color32::from_rgba_unmultiplied(34, 211, 238, 16)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            p.rect_filled(r.shrink2(vec2(0.0, 2.0)), CornerRadius::same(12), bg);
+                            let tile = Rect::from_min_size(
+                                pos2(r.left() + 8.0, r.center().y - 18.0),
+                                vec2(36.0, 36.0),
+                            );
+                            p.rect(
+                                tile,
+                                CornerRadius::same(10),
+                                Color32::from_white_alpha(10),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if is_active {
+                                        Color32::from_rgba_unmultiplied(34, 211, 238, 110)
+                                    } else {
+                                        Color32::from_white_alpha(20)
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            let (title, sub) = match row {
+                                RowKind::Tab(i) => {
+                                    let t = &tabs[*i];
+                                    let favicon = favicons.get(&t.key).map(|f| f.id());
+                                    tab_icon(&p, tile.shrink(9.0), t, favicon, time);
+                                    let host =
+                                        t.host.clone().unwrap_or_else(|| "New Tab".to_string());
+                                    (t.title.clone(), format!("{host}  ·  {}", ago(t.idle_secs)))
+                                }
+                                RowKind::Closed(url) => {
+                                    let host = url::Url::parse(url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| url.clone());
+                                    p.text(
+                                        tile.center(),
+                                        Align2::CENTER_CENTER,
+                                        "↺",
+                                        FontId::proportional(16.0),
+                                        Color32::from_rgb(245, 158, 11),
+                                    );
+                                    (host, url.clone())
+                                }
+                            };
+                            let tx = tile.right() + 12.0;
+                            let right_pad = 44.0;
+                            let max_chars = (((r.right() - right_pad - tx) / 7.2) as usize).max(6);
+                            p.text(
+                                pos2(tx, r.center().y - 9.0),
+                                Align2::LEFT_CENTER,
+                                truncate(&title, max_chars),
+                                FontId::new(13.5, semibold()),
+                                TEXT,
+                            );
+                            p.text(
+                                pos2(tx, r.center().y + 10.0),
+                                Align2::LEFT_CENTER,
+                                truncate(&sub, max_chars + 4),
+                                FontId::proportional(12.0),
+                                TEXT_DIM,
+                            );
+                            // × (tabs) or the current-tab tag.
+                            let x_rect = Rect::from_center_size(
+                                pos2(r.right() - 22.0, r.center().y),
+                                vec2(28.0, 28.0),
+                            );
+                            if let RowKind::Tab(i) = row {
+                                if resp.contains_pointer() || selected {
+                                    let xr = ui.interact(
+                                        x_rect,
+                                        Id::new(("lumox_tab_search_x", tabs[*i].key)),
+                                        Sense::click(),
+                                    );
+                                    let red = Color32::from_rgb(248, 113, 113);
+                                    if xr.hovered() {
+                                        p.rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            crate::ui::with_alpha(red, 40),
+                                        );
+                                    }
+                                    let xc = x_rect.center();
+                                    let xs = Stroke::new(
+                                        1.8_f32,
+                                        if xr.hovered() { red } else { TEXT_DIM },
+                                    );
+                                    p.line_segment(
+                                        [xc + vec2(-4.5, -4.5), xc + vec2(4.5, 4.5)],
+                                        xs,
+                                    );
+                                    p.line_segment(
+                                        [xc + vec2(4.5, -4.5), xc + vec2(-4.5, 4.5)],
+                                        xs,
+                                    );
+                                    if xr.clicked() {
+                                        close_tab = Some(*i);
+                                        continue;
+                                    }
+                                } else if is_active {
+                                    p.circle_filled(
+                                        x_rect.center(),
+                                        4.0,
+                                        Color32::from_rgb(103, 232, 249),
+                                    );
+                                }
+                            }
+                            if resp.clicked() || (selected && enter) {
+                                pick = Some(match row {
+                                    RowKind::Tab(i) => RowKind::Tab(*i),
+                                    RowKind::Closed(u) => RowKind::Closed(u.clone()),
+                                });
+                            }
+                        }
+                    }
+                },
+            );
+        });
+
+    if let Some(i) = close_tab {
+        commands.push(Command::CloseTab(i));
+        pick = None; // indices shift after a close
+    }
+    match pick {
+        Some(RowKind::Tab(i)) => {
+            commands.push(Command::ActivateTab(i));
+            search.close(now);
+        }
+        Some(RowKind::Closed(url)) => {
+            commands.push(Command::ReopenUrl(url));
+            search.close(now);
+        }
+        None => {}
+    }
+    if escape {
+        search.close(now);
+    }
+    // A press outside the panel closes it (the ▾ pill toggles it itself).
+    if now - search.opened_at > 0.15 {
+        let pill = search.pill;
+        let pressed_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !rect.expand(4.0).contains(p) && !pill.contains(p))
+        });
+        if pressed_outside {
+            search.close(now);
+        }
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
 }

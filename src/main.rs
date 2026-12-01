@@ -2855,6 +2855,7 @@ impl Lumox {
         self.geo.poll();
 
         let split_key_now = self.split_key();
+        let active_key_now = self.tabs.borrow().get(self.active.get()).map(|t| t.key);
         let tab_infos: Vec<TabInfo> = {
             let mut tabs = self.tabs.borrow_mut();
             tabs.iter_mut()
@@ -2880,6 +2881,19 @@ impl Lumox {
                         visible: tab.space == active_space(),
                         usage: self.tab_usage.borrow().get(&tab.key).copied(),
                         split: Some(tab.key) == split_key_now,
+                        url: tab
+                            .webview
+                            .as_ref()
+                            .and_then(|w| w.url())
+                            .or_else(|| tab.url.clone())
+                            .filter(|u| !newtab::is_new_tab(u))
+                            .map(|u| u.to_string())
+                            .unwrap_or_default(),
+                        idle_secs: if Some(tab.key) == active_key_now {
+                            0
+                        } else {
+                            tab.last_active.elapsed().as_secs()
+                        },
                     }
                 })
                 .collect()
@@ -2919,6 +2933,14 @@ impl Lumox {
             newtab::set_motion(settings.effective_motion());
             newtab::set_engine(settings.search_engine);
             newtab::set_custom_engines(&settings.custom_engines);
+            chrome.tab_search.closed = self
+                .closed
+                .borrow()
+                .iter()
+                .rev()
+                .take(5)
+                .map(|u| u.to_string())
+                .collect();
             ui::set_glass(settings.glass_blur);
             ui::set_glass_on(!settings.efficient());
             ui::set_theme(settings.theme);
@@ -3788,6 +3810,17 @@ impl Lumox {
                     webview.set_page_zoom(zoom);
                 }
             }
+            Command::ReopenUrl(url) => {
+                if let Ok(parsed) = Url::parse(&url) {
+                    self.closed.borrow_mut().retain(|u| *u != parsed);
+                    self.open_tab(parsed);
+                }
+            }
+            Command::ToggleTabSearch => {
+                let mut chrome = self.chrome.borrow_mut();
+                let now = chrome.time();
+                chrome.tab_search.toggle(now);
+            }
             Command::CloseTabKey(key) => {
                 let index = self.tabs.borrow().iter().position(|t| t.key == key);
                 if let Some(index) = index {
@@ -3915,6 +3948,7 @@ impl Lumox {
             'k' => self.run(Command::OpenPalette),
             's' if shift => self.run(Command::ToggleSplit),
             'x' if shift => self.run(Command::Screenshot(true)),
+            'a' if shift => self.run(Command::ToggleTabSearch),
             'u' if !shift => self.run(Command::ViewSource),
             _ => return false,
         }
