@@ -107,6 +107,8 @@ pub enum Command {
     FocusTabKey(u64),
     /// Close the tab with this key (the page called window.close()).
     CloseTabKey(u64),
+    /// The pointer rests on this frozen tab: start loading it in the background.
+    PrewakeTab(u64),
     /// Reopen this recently closed address (tab dropdown).
     ReopenUrl(String),
     /// Open or close the tab dropdown and its search (Ctrl+Shift+A).

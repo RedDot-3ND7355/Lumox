@@ -99,6 +99,9 @@ surfman::declare_surfman!();
 /// Pixels scrolled per mouse-wheel "line" (same as servoshell).
 const LINE_HEIGHT: f32 = 76.0;
 const LINE_WIDTH: f32 = 76.0;
+/// How long a woken tab may keep the old frame (under the switch veil) while
+/// its page loads, so it appears styled instead of as bare text.
+const WAKE_HOLD_MS: u64 = 3000;
 /// How often the cleaner's counters and the freezer rules are refreshed.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -571,8 +574,11 @@ struct Lumox {
     shot_armed: Cell<bool>,
     /// Just switched to this tab (key, when): keep showing the previous
     /// frame until its first new frame is ready, so there's no white flash.
-    /// (A woken frozen tab waits for its page to load, up to 1.5 s.)
+    /// (A woken frozen tab waits for its page to load, up to 3 s.)
     switch_hold: Cell<Option<(u64, Instant, bool)>>,
+    /// A frozen tab loaded early because the pointer rested on it:
+    /// (tab key, when, its saved scroll spot). Sleeps again if not opened.
+    prewoken: Cell<Option<(u64, Instant, Option<(f64, f64)>)>>,
     /// Page sources fetched for "View page source".
     source_done: Arc<Mutex<Vec<(String, Result<String, String>)>>>,
     /// Real positions for navigator.geolocation (Windows Location).
@@ -703,7 +709,20 @@ impl Lumox {
             tab.is_frozen()
                 .then(|| tab.url.clone().unwrap_or_else(newtab::new_tab_url))
         };
-        let woke = wake_url.is_some();
+        // A tab pre-woken by hovering that hasn't finished loading counts as woken.
+        let prewoke = {
+            let tabs = self.tabs.borrow();
+            let tab = &tabs[index];
+            let was = self.prewoken.get().is_some_and(|(k, _, _)| k == tab.key);
+            if was {
+                self.prewoken.set(None);
+            }
+            was && tab
+                .webview
+                .as_ref()
+                .is_some_and(|w| !matches!(w.load_status(), LoadStatus::Complete))
+        };
+        let woke = wake_url.is_some() || prewoke;
         if let Some(url) = wake_url {
             let webview = self.new_webview(url);
             self.tabs.borrow_mut()[index].webview = Some(webview);
@@ -1278,6 +1297,56 @@ impl Lumox {
         info!("Woke tab {index} in the background");
     }
 
+    /// The pointer rests on a frozen tab: load it in the background so it's
+    /// (partly) ready when clicked. Only one at a time: the previous one, if it
+    /// was never opened, goes back to sleep.
+    fn prewake(&self, key: u64) {
+        let frozen = self
+            .tabs
+            .borrow()
+            .iter()
+            .any(|t| t.key == key && t.is_frozen());
+        if !frozen || self.prewoken.get().is_some_and(|(k, _, _)| k == key) {
+            return;
+        }
+        self.refreeze_prewoken(Duration::ZERO);
+        let index = {
+            let tabs = self.tabs.borrow();
+            match tabs.iter().position(|t| t.key == key) {
+                Some(i) if tabs[i].is_frozen() && i != self.active.get() => i,
+                _ => return,
+            }
+        };
+        let scroll = self.restore_scroll.borrow().get(&key).copied();
+        self.wake(index);
+        self.prewoken.set(Some((key, Instant::now(), scroll)));
+    }
+
+    /// Put a tab that was only pre-woken (never opened) back to sleep once
+    /// it's been waiting longer than `after`.
+    fn refreeze_prewoken(&self, after: Duration) {
+        let Some((key, at, scroll)) = self.prewoken.get() else {
+            return;
+        };
+        if at.elapsed() < after {
+            return;
+        }
+        self.prewoken.set(None);
+        let split_key = self.split.get().map(|s| s.key);
+        let index = self.tabs.borrow().iter().position(|t| t.key == key);
+        let Some(i) = index else { return };
+        if i == self.active.get() || Some(key) == split_key {
+            return;
+        }
+        // Back exactly as it was frozen: same title, address and scroll spot.
+        self.tabs.borrow_mut()[i].webview = None;
+        self.scroll_memory.borrow_mut().remove(&key);
+        if let Some(pos) = scroll {
+            self.restore_scroll.borrow_mut().insert(key, pos);
+        }
+        info!("Tab {i} back to sleep (pre-woken, not opened)");
+    }
+
     /// Unload a background tab, keeping its address and title.
     fn freeze(&self, index: usize) {
         if index == self.active.get() {
@@ -1340,6 +1409,8 @@ impl Lumox {
             return;
         }
         self.last_housekeeping.set(now);
+        // A tab pre-woken by hovering but never opened goes back to sleep.
+        self.refreeze_prewoken(Duration::from_secs(20));
         system::refresh_power();
         self.remember_scroll();
 
@@ -2987,7 +3058,8 @@ impl Lumox {
             }
             chrome.hold_page_frame = match self.switch_hold.get() {
                 Some((_, at, woke))
-                    if at.elapsed() < Duration::from_millis(if woke { 1500 } else { 350 }) =>
+                    if at.elapsed()
+                        < Duration::from_millis(if woke { WAKE_HOLD_MS } else { 350 }) =>
                 {
                     self.window.request_redraw();
                     true
@@ -3865,6 +3937,7 @@ impl Lumox {
                     self.close_tab(index);
                 }
             }
+            Command::PrewakeTab(key) => self.prewake(key),
             Command::FocusTabKey(key) => {
                 let index = self.tabs.borrow().iter().position(|t| t.key == key);
                 if let Some(index) = index {
@@ -5411,6 +5484,7 @@ impl ApplicationHandler<WakerEvent> for App {
             source_done: Arc::new(Mutex::new(Vec::new())),
             shot_armed: Cell::new(false),
             switch_hold: Cell::new(None),
+            prewoken: Cell::new(None),
             geo: Rc::new(geolocation::LumoxGeolocation::new(Box::new({
                 let waker = Mutex::new(waker.clone());
                 move || {

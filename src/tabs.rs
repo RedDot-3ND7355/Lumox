@@ -43,6 +43,42 @@ fn ease(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
+/// Resting the pointer on a frozen tab this long starts loading it, so it's
+/// (partly) ready by the time it's clicked.
+const PREWAKE_AFTER: f64 = 0.12;
+
+/// Call each frame for a tab row: `hovered` while the pointer (or the
+/// keyboard selection) is on it.
+fn prewake_on_hover(
+    ctx: &egui::Context,
+    tab: &TabInfo,
+    hovered: bool,
+    commands: &mut Vec<Command>,
+) {
+    if !hovered || !tab.frozen {
+        return;
+    }
+    let id = Id::new("lumox_prewake_hover");
+    let now = ctx.input(|i| i.time);
+    let (key, since, sent) = ctx
+        .data_mut(|d| d.get_temp::<(u64, f64, bool)>(id))
+        // Same tab as last time (and not long ago: it may have gone back to sleep).
+        .filter(|(k, since, _)| *k == tab.key && now - since < 15.0)
+        .unwrap_or((tab.key, now, false));
+    if sent {
+        return;
+    }
+    if now - since >= PREWAKE_AFTER {
+        commands.push(Command::PrewakeTab(key));
+        ctx.data_mut(|d| d.insert_temp(id, (key, since, true)));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, (key, since, false)));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            PREWAKE_AFTER - (now - since),
+        ));
+    }
+}
+
 /// Width of a pinned tab (icon only).
 const PIN_W: f32 = 44.0;
 /// The narrowest a tab gets before the rest go to the overflow dropdown.
@@ -407,6 +443,12 @@ pub fn horizontal(
         if response.hovered() && !lifted {
             tab_tooltip(ui.ctx(), rect, tab, false, commands);
         }
+        prewake_on_hover(
+            ui.ctx(),
+            tab,
+            response.hovered() && !lifted && !active_tab,
+            commands,
+        );
         response.context_menu(|ui| {
             tab_menu(ui, index, tabs.len(), tab, tabs, commands);
             crate::ui::mark_popup(ui);
@@ -654,6 +696,7 @@ pub fn vertical(
             if response.hovered() {
                 tab_tooltip(ui.ctx(), rect, tab, true, commands);
             }
+            prewake_on_hover(ui.ctx(), tab, response.hovered() && !active_tab, commands);
             response.context_menu(|ui| {
                 tab_menu(ui, index, tabs.len(), tab, tabs, commands);
                 crate::ui::mark_popup(ui);
@@ -1375,6 +1418,16 @@ pub fn search_panel(
                             n += 1;
                             let p = ui.painter().clone();
                             let is_active = matches!(row, RowKind::Tab(i) if *i == active);
+                            if let RowKind::Tab(i) = row {
+                                if let Some(t) = tabs.get(*i) {
+                                    prewake_on_hover(
+                                        ui.ctx(),
+                                        t,
+                                        (resp.contains_pointer() || selected) && !is_active,
+                                        commands,
+                                    );
+                                }
+                            }
                             let bg = if resp.contains_pointer() || selected {
                                 Color32::from_rgba_unmultiplied(139, 92, 246, 34)
                             } else if is_active {
