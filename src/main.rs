@@ -39,6 +39,7 @@ mod passwords;
 mod pdf_viewer;
 mod popovers;
 mod print;
+mod profile_picker;
 mod settings;
 mod settings_page;
 mod shields;
@@ -106,6 +107,8 @@ const WAKE_HOLD_MS: u64 = 3000;
 /// How often the cleaner's counters and the freezer rules are refreshed.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
+/// "When Lumox starts: Ask me": show the profile picker in the first window.
+static ASK_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// An address was given on the command line (skip restoring the last session).
 static EXPLICIT_ADDRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Started by "Restart Lumox": bring the last session's tabs back.
@@ -169,22 +172,43 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::set_var("RUST_LOG", QUIET_LOG);
     }
 
-    // lumox [--private | --guest] [--profile NAME] [address]
+    // lumox [--private | --guest] [--profile NAME | --main] [address]
     let mut mode = storage::Mode::Normal;
     let mut profile = None;
+    let mut chosen = false;
     let mut address = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" => mode = storage::Mode::Private,
             "--guest" => mode = storage::Mode::Guest,
-            "--profile" => profile = args.next(),
+            "--profile" => {
+                profile = args
+                    .next()
+                    .filter(|p| !p.is_empty() && !p.contains(['/', '\\']) && !p.contains(".."));
+                chosen = true;
+            }
+            "--main" => chosen = true,
             "--restore" => RESTORE_SESSION.store(true, std::sync::atomic::Ordering::Relaxed),
             _ if address.is_none() => address = Some(arg),
             _ => {}
         }
     }
+    // No profile asked for: Settings › You and sync › When Lumox starts.
+    if !chosen && mode == storage::Mode::Normal {
+        let book = storage::profile_book();
+        match book.start {
+            1 if !book.last.is_empty() && book.get(&book.last).is_some() => {
+                profile = Some(book.last.clone());
+            }
+            2 if !book.profiles.is_empty() && address.is_none() => {
+                ASK_PROFILE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
     storage::init(mode, profile);
+    storage::mark_profile_used();
     newtab::set_mode(mode);
     newtab::set_shortcuts(&Settings::load().shortcuts);
     start_log(mode);
@@ -2247,6 +2271,8 @@ impl Lumox {
             if let Some(name) = storage::profile() {
                 args.push("--profile".into());
                 args.push(name);
+            } else {
+                args.push("--main".into());
             }
             if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
                 warn!("Couldn't restart Lumox: {e}");
@@ -3750,13 +3776,20 @@ impl Lumox {
                 self.active.set(usize::MAX);
                 self.activate(still);
             }
+            Command::OpenProfile(dir) => {
+                if dir.is_empty() {
+                    storage::launch(&["--main"]);
+                } else {
+                    storage::launch(&["--profile", &dir]);
+                }
+            }
             Command::NewWindow(kind) => match kind.as_str() {
                 "private" => storage::launch(&["--private"]),
                 "guest" => storage::launch(&["--guest"]),
-                "main" => storage::launch(&[]),
+                "main" => storage::launch(&["--main"]),
                 "" => match storage::profile() {
                     Some(p) => storage::launch(&["--profile", &p]),
-                    None => storage::launch(&[]),
+                    None => storage::launch(&["--main"]),
                 },
                 name => storage::launch(&["--profile", name]),
             },
@@ -5664,6 +5697,9 @@ impl ApplicationHandler<WakerEvent> for App {
         }
         if lumox.settings.borrow().check_updates && storage::mode() == storage::Mode::Normal {
             lumox.run(Command::CheckUpdates(false));
+        }
+        if ASK_PROFILE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            lumox.chrome.borrow_mut().profile_picker = true;
         }
 
         *self = App::Running(lumox);

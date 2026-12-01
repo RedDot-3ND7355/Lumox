@@ -75,12 +75,42 @@ pub struct SettingsPage {
     script_fetch: Option<
         std::sync::Arc<std::sync::Mutex<Option<Result<crate::settings::UserScriptEntry, String>>>>,
     >,
+    /// You and sync: the profile list and its dialogs.
+    prof: ProfilesUi,
     /// New search engine being typed: name, keyword, address.
     engine_draft: [String; 3],
     engine_error: Option<String>,
 }
 
+/// Settings › You and sync: profiles.
+#[derive(Default)]
+struct ProfilesUi {
+    book: Option<crate::storage::ProfileBook>,
+    loaded_at: f64,
+    /// Folder sizes (by profile folder), filled in by a worker thread.
+    sizes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    sized_at: f64,
+    editor: Option<ProfileEditor>,
+    /// The profile (folder) waiting for "Delete profile".
+    deleting: Option<String>,
+    /// What just happened, or what went wrong.
+    note: Option<String>,
+    /// Messages from worker threads (desktop shortcuts).
+    worker_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+struct ProfileEditor {
+    /// None: a new profile.
+    dir: Option<String>,
+    name: String,
+    color: u8,
+    shortcut: bool,
+    copy_bookmarks: bool,
+}
+
 pub enum SettingsAction {
+    OpenProfile(String),
+    NewWindow(String),
     OpenPanel(SidePanel),
     ShowWelcome,
     OpenPage(PageKind),
@@ -233,25 +263,9 @@ impl SettingsPage {
         let mut action = None;
         match SECTIONS[self.section] {
             "You and sync" => {
+                action = self.profiles_section(ui);
+                ui.add_space(14.0);
                 card(ui, |ui| {
-                    let name = std::env::var("USERNAME").unwrap_or_else(|_| "You".into());
-                    row(ui, &name, "Local profile on this PC", false, |ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        let time = ui.input(|i| i.time) as f32;
-                        crate::ui::conic_rim(ui.painter(), r, 20.0, &RIM, time);
-                        ui.painter()
-                            .circle_filled(r.center(), 18.5, Color32::from_rgb(10, 10, 13));
-                        ui.painter().text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            name.chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_default(),
-                            FontId::new(14.0, semibold()),
-                            Color32::WHITE,
-                        );
-                    });
                     row(
                         ui,
                         "Sync",
@@ -259,10 +273,11 @@ impl SettingsPage {
                         false,
                         soon,
                     );
+                    let into = crate::storage::look().0;
                     row(
                         ui,
                         "Import bookmarks",
-                        "From Chrome or Edge on this PC",
+                        &format!("From Chrome or Edge on this PC, into {into}"),
                         true,
                         |ui| {
                             if pill(ui, "Import…", true) {
@@ -1563,6 +1578,650 @@ impl SettingsPage {
         {
             self.custom_editor = None;
         }
+    }
+}
+
+// ── You and sync: profiles ───────────────────────────────────────────────────
+
+fn color32((r, g, b): (u8, u8, u8)) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+fn human_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+fn ago(secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs == 0 {
+        return "never".into();
+    }
+    let d = now.saturating_sub(secs);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => {
+            let h = d / 3600;
+            format!("{h} hour{} ago", if h == 1 { "" } else { "s" })
+        }
+        _ => {
+            let days = d / 86_400;
+            if days < 14 {
+                format!("{days} day{} ago", if days == 1 { "" } else { "s" })
+            } else {
+                format!("{} weeks ago", days / 7)
+            }
+        }
+    }
+}
+
+/// A profile's square tile: its initial on a tint of its colour.
+fn profile_tile(ui: &mut egui::Ui, info: &crate::storage::ProfileInfo, size: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = color32(info.rgb());
+    let p = ui.painter();
+    let radius = (size * 0.31) as u8;
+    p.rect_filled(r, CornerRadius::same(radius), with_alpha(c, 36));
+    p.rect_stroke(
+        r,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, with_alpha(c, 140)),
+        StrokeKind::Inside,
+    );
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        info.label()
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().to_string())
+            .unwrap_or_default(),
+        FontId::new(size * 0.42, semibold()),
+        c,
+    );
+}
+
+/// A small mono badge ("main", "this window").
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let font = FontId::monospace(10.5);
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.into(), font.clone(), color)
+        .size()
+        .x
+        + 14.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+    ui.painter()
+        .rect_filled(r, CornerRadius::same(9), with_alpha(color, 22));
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, with_alpha(color, 90)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, text, font, color);
+}
+
+impl SettingsPage {
+    fn profiles_section(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
+        let mut action = None;
+        let now = ui.input(|i| i.time);
+        let st = &mut self.prof;
+        // Re-read the list now and then (other windows can change it).
+        if st.book.is_none() || now - st.loaded_at > 3.0 {
+            st.book = Some(crate::storage::profile_book());
+            st.loaded_at = now;
+        }
+        // Folder sizes, on a worker thread, every 30 s while shown.
+        if st.sized_at == 0.0 || now - st.sized_at > 30.0 {
+            st.sized_at = now;
+            let out = st.sizes.clone();
+            let dirs: Vec<String> = st
+                .book
+                .as_ref()
+                .map(|b| b.all())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.dir)
+                .collect();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                for dir in dirs {
+                    if let Some(path) = crate::storage::profile_folder(&dir) {
+                        let size = crate::storage::folder_size(&path, dir.is_empty());
+                        if let Ok(mut m) = out.lock() {
+                            m.insert(dir, size);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            });
+        }
+        if let Some(n) = st.worker_note.lock().ok().and_then(|mut n| n.take()) {
+            st.note = Some(n);
+        }
+        let book = st.book.clone().unwrap_or_default();
+        let sizes = st.sizes.lock().map(|m| m.clone()).unwrap_or_default();
+        let size_of = |dir: &str| sizes.get(dir).map(|b| human_size(*b));
+        let guest = crate::storage::mode() == crate::storage::Mode::Guest;
+        let here = crate::storage::profile().unwrap_or_default();
+        let mut reload = false;
+
+        // This window.
+        card(ui, |ui| {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                let time = ui.input(|i| i.time) as f32;
+                crate::ui::conic_rim(ui.painter(), r, 26.0, &RIM, time);
+                ui.painter()
+                    .circle_filled(r.center(), 23.0, Color32::from_rgb(10, 10, 13));
+                let (name, rgb) = crate::storage::look();
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    name.chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_default(),
+                    FontId::new(18.0, semibold()),
+                    color32(rgb),
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&name)
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(250, 250, 250)),
+                    );
+                    let kind = match crate::storage::mode() {
+                        crate::storage::Mode::Guest => "Guest window · nothing is kept".to_string(),
+                        crate::storage::Mode::Private => format!(
+                            "Private window · {}",
+                            if here.is_empty() {
+                                "main profile"
+                            } else {
+                                "profile"
+                            }
+                        ),
+                        crate::storage::Mode::Normal => {
+                            let what = if here.is_empty() {
+                                "Main profile"
+                            } else {
+                                "Profile"
+                            };
+                            match size_of(&here) {
+                                Some(sz) => format!("This window · {what} · {sz} on this PC"),
+                                None => format!("This window · {what}"),
+                            }
+                        }
+                    };
+                    ui.label(RichText::new(kind).size(12.5).color(MUTED));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !guest && pill(ui, "Edit", true) {
+                        if let Some(p) = book.get(&here) {
+                            st.editor = Some(ProfileEditor {
+                                dir: Some(p.dir.clone()),
+                                name: p.label(),
+                                color: p.color_index() as u8,
+                                shortcut: false,
+                                copy_bookmarks: false,
+                            });
+                            st.deleting = None;
+                            st.note = None;
+                        }
+                    }
+                });
+            });
+            ui.add_space(14.0);
+        });
+        ui.add_space(14.0);
+
+        // Every profile.
+        card(ui, |ui| {
+            row(
+                ui,
+                "Profiles",
+                "Each keeps its own bookmarks, history, passwords, cookies and settings",
+                false,
+                |ui| {
+                    if pill(ui, "+  Add profile", true) {
+                        st.editor = Some(ProfileEditor {
+                            dir: None,
+                            name: String::new(),
+                            color: (book.profiles.len() as u8 + 1)
+                                % crate::storage::PROFILE_COLORS.len() as u8,
+                            shortcut: true,
+                            copy_bookmarks: false,
+                        });
+                        st.deleting = None;
+                        st.note = None;
+                    }
+                },
+            );
+            let all = book.all();
+            let count = all.len();
+            for (k, p) in all.iter().enumerate() {
+                let this = !guest && p.dir == here;
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(40.0);
+                    profile_tile(ui, p, 36.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                            ui.label(
+                                RichText::new(p.label())
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(244, 244, 245)),
+                            );
+                            if p.is_main() {
+                                badge(ui, "main", Color32::from_rgb(196, 181, 253));
+                            }
+                            if this {
+                                badge(ui, "this window", Color32::from_rgb(103, 232, 249));
+                            }
+                        });
+                        let used = if this {
+                            "In use now".to_string()
+                        } else {
+                            format!("Last used {}", ago(p.last_used))
+                        };
+                        let sub = match size_of(&p.dir) {
+                            Some(sz) => format!("{used}  ·  {sz}"),
+                            None => used,
+                        };
+                        ui.label(RichText::new(sub).size(12.0).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dots = ui.add(
+                            egui::Button::new(
+                                RichText::new("⋯")
+                                    .size(16.0)
+                                    .color(Color32::from_rgb(161, 161, 170)),
+                            )
+                            .frame(false)
+                            .min_size(vec2(30.0, 30.0)),
+                        );
+                        egui::Popup::menu(&dots).show(|ui| {
+                            ui.set_min_width(220.0);
+                            if crate::tabs::menu_item(ui, "Edit name and colour", "", true) {
+                                st.editor = Some(ProfileEditor {
+                                    dir: Some(p.dir.clone()),
+                                    name: p.label(),
+                                    color: p.color_index() as u8,
+                                    shortcut: false,
+                                    copy_bookmarks: false,
+                                });
+                                st.deleting = None;
+                                st.note = None;
+                                ui.close();
+                            }
+                            if crate::tabs::menu_item(ui, "Desktop shortcut", "", true) {
+                                let (dir, name) = (p.dir.clone(), p.label());
+                                let out = st.worker_note.clone();
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let msg = match crate::storage::desktop_shortcut(&dir, &name) {
+                                        Ok(()) => {
+                                            format!("Added “Lumox - {name}” to your desktop.")
+                                        }
+                                        Err(e) => format!("Couldn't add the shortcut: {e}"),
+                                    };
+                                    if let Ok(mut n) = out.lock() {
+                                        *n = Some(msg);
+                                    }
+                                    ctx.request_repaint();
+                                });
+                                ui.close();
+                            }
+                            if crate::tabs::menu_item(ui, "Show its folder", "", true) {
+                                if let Some(folder) = crate::storage::profile_folder(&p.dir) {
+                                    let _ = std::fs::create_dir_all(&folder);
+                                    let _ =
+                                        std::process::Command::new("explorer").arg(&folder).spawn();
+                                }
+                                ui.close();
+                            }
+                            if !p.is_main() && !this {
+                                crate::tabs::separator(ui);
+                                if crate::tabs::menu_item(ui, "Delete profile…", "", true) {
+                                    st.deleting = Some(p.dir.clone());
+                                    st.editor = None;
+                                    st.note = None;
+                                    ui.close();
+                                }
+                            }
+                            crate::ui::mark_popup(ui);
+                        });
+                        if !this && pill(ui, "Open window", true) {
+                            action = Some(SettingsAction::OpenProfile(p.dir.clone()));
+                            st.note = Some(format!("Opening a {} window…", p.label()));
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                if k + 1 < count {
+                    divider(ui);
+                }
+            }
+        });
+
+        // Add / edit.
+        if let Some(ed) = st.editor.as_mut() {
+            ui.add_space(14.0);
+            let accent = color32(crate::storage::PROFILE_COLORS[ed.color as usize % 8]);
+            let trimmed = ed.name.trim().to_string();
+            let clean = crate::storage::clean_profile_name(&trimmed);
+            let clash = book.all().iter().any(|p| {
+                p.label().eq_ignore_ascii_case(&trimmed) && Some(&p.dir) != ed.dir.as_ref()
+            });
+            let bad = ed.dir.is_none() && !trimmed.is_empty() && clean.is_empty();
+            let error = if clash {
+                Some("There's already a profile called that")
+            } else if bad {
+                Some("Use some letters or numbers in the name")
+            } else {
+                None
+            };
+            let ok = !trimmed.is_empty() && error.is_none();
+            let mut close = false;
+            let mut save = false;
+            pages::card_frame()
+                .stroke(Stroke::new(1.0_f32, with_alpha(accent, 110)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let preview = crate::storage::ProfileInfo {
+                            dir: ed.dir.clone().unwrap_or_default(),
+                            name: if trimmed.is_empty() {
+                                "?".into()
+                            } else {
+                                trimmed.clone()
+                            },
+                            color: Some(ed.color),
+                            last_used: 0,
+                        };
+                        profile_tile(ui, &preview, 52.0);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                            ui.add_space(6.0);
+                            let heading = match &ed.dir {
+                                None => "Add a profile".to_string(),
+                                Some(d) => format!(
+                                    "Edit {}",
+                                    book.get(d).map(|p| p.label()).unwrap_or_default()
+                                ),
+                            };
+                            ui.label(
+                                RichText::new(heading)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(250, 250, 250)),
+                            );
+                            ui.label(
+                                RichText::new(if ed.dir.is_none() {
+                                    "A separate Lumox with its own data, side by side with this one"
+                                } else {
+                                    "Renaming keeps everything in it"
+                                })
+                                .size(12.5)
+                                .color(MUTED),
+                            );
+                        });
+                    });
+                    row(ui, "Name", error.unwrap_or(""), false, |ui| {
+                        text_field(
+                            ui,
+                            "lumox_prof_name",
+                            &mut ed.name,
+                            "Work, School, Testing…",
+                            260.0,
+                        );
+                    });
+                    row(
+                        ui,
+                        "Colour",
+                        "Tints the profile button and its tile",
+                        ed.dir.is_some(),
+                        |ui| {
+                            for i in (0..crate::storage::PROFILE_COLORS.len()).rev() {
+                                let c = color32(crate::storage::PROFILE_COLORS[i]);
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                let on = ed.color as usize == i;
+                                let grow = if resp.hovered() { 1.0 } else { 0.0 };
+                                if on {
+                                    ui.painter()
+                                        .circle_filled(r.center(), 15.0, with_alpha(c, 60));
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        13.0,
+                                        Stroke::new(2.0_f32, Color32::WHITE),
+                                    );
+                                }
+                                ui.painter().circle_filled(r.center(), 10.5 + grow, c);
+                                if resp.clicked() {
+                                    ed.color = i as u8;
+                                }
+                            }
+                        },
+                    );
+                    if ed.dir.is_none() {
+                        let mut shortcut = ed.shortcut;
+                        toggle_row(
+                            ui,
+                            "Desktop shortcut",
+                            "Opens this profile straight away",
+                            "lumox_prof_lnk",
+                            &mut shortcut,
+                            false,
+                        );
+                        ed.shortcut = shortcut;
+                        let from = crate::storage::look().0;
+                        let mut copy = ed.copy_bookmarks;
+                        toggle_row(
+                            ui,
+                            &format!("Copy bookmarks from {from}"),
+                            "",
+                            "lumox_prof_copy",
+                            &mut copy,
+                            true,
+                        );
+                        ed.copy_bookmarks = copy;
+                    }
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if ed.dir.is_none() {
+                            "Create and open"
+                        } else {
+                            "Save"
+                        };
+                        if pill(ui, label, ok) {
+                            save = true;
+                        }
+                        if pill(ui, "Cancel", true) {
+                            close = true;
+                        }
+                    });
+                    ui.add_space(14.0);
+                });
+            if save {
+                match ed.dir.clone() {
+                    None => {
+                        let dir = crate::storage::add_profile_with(&trimmed, Some(ed.color));
+                        if ed.copy_bookmarks {
+                            if let (Some(from), Some(to)) = (
+                                crate::storage::data_dir(),
+                                crate::storage::profile_folder(&dir),
+                            ) {
+                                let _ = std::fs::create_dir_all(&to);
+                                let _ = std::fs::copy(
+                                    from.join("bookmarks.json"),
+                                    to.join("bookmarks.json"),
+                                );
+                            }
+                        }
+                        if ed.shortcut {
+                            let (d, n) = (dir.clone(), trimmed.clone());
+                            let out = st.worker_note.clone();
+                            std::thread::spawn(move || {
+                                if let Err(e) = crate::storage::desktop_shortcut(&d, &n) {
+                                    if let Ok(mut slot) = out.lock() {
+                                        *slot = Some(format!(
+                                            "Created {n}, but couldn't add the shortcut: {e}"
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                        action = Some(SettingsAction::OpenProfile(dir));
+                        st.note = Some(format!(
+                            "Created {trimmed} and opened it in a new window{}",
+                            if ed.shortcut {
+                                ", with a desktop shortcut."
+                            } else {
+                                "."
+                            }
+                        ));
+                    }
+                    Some(dir) => {
+                        let mut b = crate::storage::profile_book();
+                        if let Some(p) = b.get_mut(&dir) {
+                            p.name = trimmed.clone();
+                            p.color = Some(ed.color);
+                        } else if !dir.is_empty() {
+                            b.profiles.push(crate::storage::ProfileInfo {
+                                dir: dir.clone(),
+                                name: trimmed.clone(),
+                                color: Some(ed.color),
+                                last_used: 0,
+                            });
+                        }
+                        crate::storage::save_profile_book(&b);
+                        crate::storage::refresh_look();
+                        st.note = Some("Saved.".into());
+                    }
+                }
+                close = true;
+                reload = true;
+            }
+            if close {
+                st.editor = None;
+            }
+        }
+
+        // Delete.
+        if let Some(dir) = st.deleting.clone() {
+            ui.add_space(14.0);
+            let red = Color32::from_rgb(248, 113, 113);
+            let name = book
+                .get(&dir)
+                .map(|p| p.label())
+                .unwrap_or_else(|| dir.clone());
+            let mut close = false;
+            pages::card_frame()
+                .stroke(Stroke::new(1.0_f32, with_alpha(red, 110)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let size = size_of(&dir).map(|s| format!(" ({s})")).unwrap_or_default();
+                    row(
+                        ui,
+                        &format!("Delete “{name}”?"),
+                        &format!("Its bookmarks, history, saved passwords, cookies and settings{size} are removed from this PC. This can't be undone."),
+                        true,
+                        |ui| {
+                            if pill(ui, "Delete profile", true) {
+                                match crate::storage::delete_profile(&dir) {
+                                    Ok(()) => st.note = Some(format!("Deleted {name}.")),
+                                    Err(e) => st.note = Some(format!("Couldn't delete {name}: {e}")),
+                                }
+                                close = true;
+                                reload = true;
+                            }
+                            if pill(ui, "Keep it", true) {
+                                close = true;
+                            }
+                        },
+                    );
+                });
+            if close {
+                st.deleting = None;
+            }
+        }
+        if let Some(n) = &st.note {
+            note(ui, n);
+        }
+        if reload {
+            st.book = None;
+            st.sized_at = 0.0;
+        }
+
+        // Start-up and other windows.
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            let mut b = book.clone();
+            let hints = [
+                format!("Opens {}", b.main.label()),
+                "Opens the profile you used last".to_string(),
+                "Shows a profile picker before the first window".to_string(),
+            ];
+            row(
+                ui,
+                "When Lumox starts",
+                &hints[(b.start as usize).min(2)],
+                false,
+                |ui| {
+                    if let Some(i) = pages::segmented(
+                        ui,
+                        "lumox_prof_start",
+                        &["Main profile", "Last used", "Ask me"],
+                        (b.start as usize).min(2),
+                        &[true; 3],
+                    ) {
+                        // Re-read first, so a change made in another window isn't lost.
+                        b = crate::storage::profile_book();
+                        b.start = i as u8;
+                        crate::storage::save_profile_book(&b);
+                        st.book = Some(b.clone());
+                    }
+                },
+            );
+            row(
+                ui,
+                "Guest and private windows",
+                "Start empty, and forget everything when they close",
+                true,
+                |ui| {
+                    if pill(ui, "Private", true) {
+                        action = Some(SettingsAction::NewWindow("private".into()));
+                    }
+                    if pill(ui, "Guest", true) {
+                        action = Some(SettingsAction::NewWindow("guest".into()));
+                    }
+                },
+            );
+        });
+        action
     }
 }
 

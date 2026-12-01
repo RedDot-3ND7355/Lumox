@@ -58,25 +58,340 @@ pub fn data_dir() -> Option<PathBuf> {
     root_dir()
 }
 
-/// Other profiles the user has made (names), from `profiles.json` in the root folder.
-pub fn profiles() -> Vec<String> {
-    root_dir()
-        .and_then(|d| std::fs::read(d.join("profiles.json")).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Profile colours (Settings › You and sync), as RGB.
+pub const PROFILE_COLORS: [(u8, u8, u8); 8] = [
+    (139, 92, 246),
+    (34, 211, 238),
+    (236, 72, 153),
+    (245, 158, 11),
+    (52, 211, 153),
+    (96, 165, 250),
+    (248, 113, 113),
+    (228, 228, 231),
+];
+
+/// One profile: its folder under `profiles\` (empty for the main profile),
+/// the name shown, and its colour.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProfileInfo {
+    pub dir: String,
+    pub name: String,
+    /// Index into PROFILE_COLORS (None: picked from the name).
+    pub color: Option<u8>,
+    /// Seconds since 1970 when a window of it last opened.
+    pub last_used: u64,
 }
 
-pub fn add_profile(name: &str) {
-    let mut list = profiles();
-    if !list.iter().any(|p| p == name) {
-        list.push(name.to_string());
+impl ProfileInfo {
+    pub fn is_main(&self) -> bool {
+        self.dir.is_empty()
     }
+
+    pub fn color_index(&self) -> usize {
+        match self.color {
+            Some(c) => c as usize % PROFILE_COLORS.len(),
+            None => {
+                let h = self
+                    .dir
+                    .bytes()
+                    .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+                h as usize % PROFILE_COLORS.len()
+            }
+        }
+    }
+
+    pub fn rgb(&self) -> (u8, u8, u8) {
+        PROFILE_COLORS[self.color_index()]
+    }
+
+    /// The name to show (the main profile defaults to the Windows user name).
+    pub fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.clone();
+        }
+        if self.is_main() {
+            std::env::var("USERNAME").unwrap_or_else(|_| "You".into())
+        } else {
+            self.dir.clone()
+        }
+    }
+}
+
+/// `profiles.json` in the root folder: every profile, and which opens first.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileBook {
+    pub main: ProfileInfo,
+    pub profiles: Vec<ProfileInfo>,
+    /// When Lumox starts (no --profile): 0 main, 1 last used, 2 ask.
+    pub start: u8,
+    /// Folder of the profile used last ("" = main).
+    pub last: String,
+}
+
+impl ProfileBook {
+    /// The main profile first, then the others.
+    pub fn all(&self) -> Vec<ProfileInfo> {
+        let mut out = vec![self.main.clone()];
+        out.extend(self.profiles.iter().cloned());
+        out
+    }
+
+    pub fn get(&self, dir: &str) -> Option<&ProfileInfo> {
+        if dir.is_empty() {
+            return Some(&self.main);
+        }
+        self.profiles.iter().find(|p| p.dir == dir)
+    }
+
+    pub fn get_mut(&mut self, dir: &str) -> Option<&mut ProfileInfo> {
+        if dir.is_empty() {
+            return Some(&mut self.main);
+        }
+        self.profiles.iter_mut().find(|p| p.dir == dir)
+    }
+}
+
+pub fn profile_book() -> ProfileBook {
+    let Some(bytes) = root_dir().and_then(|d| std::fs::read(d.join("profiles.json")).ok()) else {
+        return ProfileBook::default();
+    };
+    if let Ok(book) = serde_json::from_slice::<ProfileBook>(&bytes) {
+        return book;
+    }
+    // Older Lumox: just a list of names (each also its folder).
+    let names: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
+    ProfileBook {
+        profiles: names
+            .into_iter()
+            .map(|n| ProfileInfo {
+                dir: n.clone(),
+                name: n,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+pub fn save_profile_book(book: &ProfileBook) {
     if let Some(d) = root_dir() {
         let _ = std::fs::create_dir_all(&d);
-        let _ = std::fs::write(
-            d.join("profiles.json"),
-            serde_json::to_vec_pretty(&list).unwrap_or_default(),
-        );
+        let tmp = d.join(format!("profiles.json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, serde_json::to_vec_pretty(book).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, d.join("profiles.json"));
+        }
+    }
+}
+
+/// This window's profile (the main one for private windows; None for guests).
+pub fn current_profile() -> Option<ProfileInfo> {
+    if mode() == Mode::Guest {
+        return None;
+    }
+    let dir = profile().unwrap_or_default();
+    profile_book().get(&dir).cloned().or_else(|| {
+        Some(ProfileInfo {
+            dir: dir.clone(),
+            name: dir,
+            ..Default::default()
+        })
+    })
+}
+
+static LOOK: std::sync::Mutex<Option<(String, (u8, u8, u8))>> = std::sync::Mutex::new(None);
+
+/// This window's profile name and colour, for the toolbar's profile button
+/// (cached: call `refresh_look` after changing them).
+pub fn look() -> (String, (u8, u8, u8)) {
+    if let Some(l) = LOOK.lock().ok().and_then(|l| l.clone()) {
+        return l;
+    }
+    refresh_look();
+    LOOK.lock()
+        .ok()
+        .and_then(|l| l.clone())
+        .unwrap_or_else(|| ("You".into(), PROFILE_COLORS[7]))
+}
+
+pub fn refresh_look() {
+    let l = match current_profile() {
+        Some(p) => (p.label(), p.rgb()),
+        None => ("Guest".into(), PROFILE_COLORS[7]),
+    };
+    if let Ok(mut slot) = LOOK.lock() {
+        *slot = Some(l);
+    }
+}
+
+/// Other profiles' folder names (everything but the main profile).
+pub fn profiles() -> Vec<String> {
+    profile_book().profiles.into_iter().map(|p| p.dir).collect()
+}
+
+/// A profile name that's fine as a folder name too.
+pub fn clean_profile_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// Make a profile; returns its folder name (unique, made from the name).
+pub fn add_profile(name: &str) -> String {
+    add_profile_with(name, None)
+}
+
+pub fn add_profile_with(name: &str, color: Option<u8>) -> String {
+    let mut book = profile_book();
+    let base = clean_profile_name(name);
+    let base = if base.is_empty() {
+        "Profile".to_string()
+    } else {
+        base
+    };
+    let taken = |d: &str| {
+        book.profiles.iter().any(|p| p.dir.eq_ignore_ascii_case(d))
+            || root_dir().is_some_and(|r| r.join("profiles").join(d).exists())
+    };
+    let mut dir = base.clone();
+    let mut n = 2;
+    while taken(&dir) {
+        dir = format!("{base} {n}");
+        n += 1;
+    }
+    book.profiles.push(ProfileInfo {
+        dir: dir.clone(),
+        name: name.trim().to_string(),
+        color,
+        last_used: 0,
+    });
+    save_profile_book(&book);
+    dir
+}
+
+/// The data folder of a profile ("" = main).
+pub fn profile_folder(dir: &str) -> Option<PathBuf> {
+    if dir.is_empty() {
+        root_dir()
+    } else {
+        root_dir().map(|r| r.join("profiles").join(dir))
+    }
+}
+
+/// Delete a profile and everything in it. Fails (and keeps it listed) if its
+/// files are in use, i.e. a window of it is open.
+pub fn delete_profile(dir: &str) -> Result<(), String> {
+    if dir.is_empty() || dir.contains(['/', '\\']) || dir.contains("..") {
+        return Err("That profile can't be deleted".into());
+    }
+    if let Some(folder) = profile_folder(dir) {
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder)
+                .map_err(|e| format!("Close its windows first, then try again ({e})"))?;
+        }
+    }
+    let mut book = profile_book();
+    book.profiles.retain(|p| p.dir != dir);
+    if book.last == dir {
+        book.last.clear();
+    }
+    save_profile_book(&book);
+    Ok(())
+}
+
+/// Note that this window's profile was just used (for "Last used").
+pub fn mark_profile_used() {
+    if mode() != Mode::Normal {
+        return;
+    }
+    let dir = profile().unwrap_or_default();
+    let mut book = profile_book();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(p) = book.get_mut(&dir) {
+        p.last_used = now;
+    } else if !dir.is_empty() {
+        // Made by an older Lumox, or by hand: list it.
+        book.profiles.push(ProfileInfo {
+            dir: dir.clone(),
+            name: dir.clone(),
+            last_used: now,
+            ..Default::default()
+        });
+    }
+    book.last = dir;
+    save_profile_book(&book);
+}
+
+/// Total size of a folder (for the main profile, not counting the other
+/// profiles stored inside it).
+pub fn folder_size(path: &std::path::Path, skip_profiles: bool) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![path.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 200_000 {
+                return total;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                if skip_profiles && dir == path && entry.file_name() == "profiles" {
+                    continue;
+                }
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Put a "Lumox – <name>" shortcut on the desktop that opens this profile.
+pub fn desktop_shortcut(dir: &str, name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let label: String = format!("Lumox - {name}")
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let args = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("--profile \"{dir}\"")
+    };
+    // PowerShell single-quoted strings: double any single quote.
+    let q = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$d=[Environment]::GetFolderPath('Desktop');$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d '{}.lnk'));$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
+        q(&label),
+        q(&exe.to_string_lossy()),
+        q(&args),
+        q(&exe.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
+        q(&exe.to_string_lossy()),
+    );
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let status = cmd.status().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Windows couldn't make the shortcut".into())
     }
 }
 

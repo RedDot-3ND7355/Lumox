@@ -145,8 +145,10 @@ pub enum Command {
     SplitTab(usize),
     CloseOthers(usize),
     CloseRight(usize),
-    /// Open a new window: "private", "guest" or a profile name.
+    /// Open a new window: "private", "guest", "main", or "" (this profile).
     NewWindow(String),
+    /// Open a window of this profile (its folder name; "" = the main profile).
+    OpenProfile(String),
     /// Print a file (a PDF) with the system's PDF app.
     PrintFile(String),
     SplitRatio(f32),
@@ -334,6 +336,8 @@ pub struct Chrome {
     toast_rect: Rect,
     /// The HTTP sign-in dialog, while a page waits for credentials.
     pub auth: Option<crate::auth::AuthPrompt>,
+    /// "When Lumox starts: Ask me": the profile picker over the first window.
+    pub profile_picker: bool,
     /// Address bar extras for the active page: reader mode on, and its zoom
     /// when it differs from the default.
     pub reader_active: bool,
@@ -445,6 +449,7 @@ impl Chrome {
             toast: None,
             toast_rect: Rect::NOTHING,
             auth: None,
+            profile_picker: false,
             reader_active: false,
             zoom_badge: None,
             cert_error: false,
@@ -980,6 +985,7 @@ impl Chrome {
             toast_rect,
             devtools,
             auth,
+            profile_picker,
             reader_active,
             zoom_badge,
             cert_error,
@@ -1279,12 +1285,19 @@ impl Chrome {
                                 Color32::from_rgb(10, 10, 13)
                             },
                         );
+                        // The profile's initial, in its colour (Settings › You and sync).
+                        let (pname, (pr, pg, pb)) = crate::storage::look();
+                        let initial = pname
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| profile_initial.clone());
                         painter.text(
                             prect.center(),
                             Align2::CENTER_CENTER,
-                            profile_initial.as_str(),
+                            initial,
                             FontId::new(12.0, semibold()),
-                            Color32::WHITE,
+                            Color32::from_rgb(pr, pg, pb),
                         );
                         if presp.clicked() {
                             profile_anchor =
@@ -1422,6 +1435,12 @@ impl Chrome {
                         Some(SettingsAction::OpenPasswords) => {
                             commands.push(Command::OpenPasswords)
                         }
+                        Some(SettingsAction::OpenProfile(dir)) => {
+                            commands.push(Command::OpenProfile(dir))
+                        }
+                        Some(SettingsAction::NewWindow(kind)) => {
+                            commands.push(Command::NewWindow(kind))
+                        }
                         None => {}
                     }
                 }
@@ -1473,8 +1492,20 @@ impl Chrome {
                     *auth = None;
                 }
             }
-            *page_control_open =
-                controls.blocks_page() || !controls.permissions.is_empty() || auth.is_some();
+            if *profile_picker {
+                if let Some(dir) = crate::profile_picker::show(ctx, content_rect) {
+                    *profile_picker = false;
+                    // Another profile: open it, and close this (main) window.
+                    if !dir.is_empty() {
+                        commands.push(Command::OpenProfile(dir));
+                        commands.push(Command::Exit);
+                    }
+                }
+            }
+            *page_control_open = controls.blocks_page()
+                || !controls.permissions.is_empty()
+                || auth.is_some()
+                || *profile_picker;
             // Private and guest windows wear a soft coloured rim, like the Private mockup.
             let rim = match crate::storage::mode() {
                 crate::storage::Mode::Private => Some(Color32::from_rgb(168, 85, 247)),
