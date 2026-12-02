@@ -162,7 +162,11 @@ pub fn install(opts: Options, p: Shared) {
 }
 
 /// Files older Lumox versions installed that are no longer shipped.
-const OBSOLETE: &[&str] = &[];
+/// OpenH264: Cisco's patent licence only covers copies downloaded from
+/// Cisco, so Lumox no longer bundles it (H.264 plays through Windows).
+const OBSOLETE: &[&str] = &["gstopenh264.dll"];
+/// Name starts of obsolete files whose exact names vary by version.
+const OBSOLETE_PREFIXES: &[&str] = &["openh264"];
 
 fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
     // Files in use can't be replaced: ask open Lumox windows to close (they
@@ -238,6 +242,18 @@ fn run_install(opts: &Options, p: &Shared) -> Result<(), String> {
     for name in OBSOLETE {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
             let _ = std::fs::remove_file(opts.dir.join(name));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&opts.dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if OBSOLETE_PREFIXES.iter().any(|p| lower.starts_with(p))
+                && lower.ends_with(".dll")
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
     // What uninstall removes.

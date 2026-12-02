@@ -196,7 +196,7 @@ jobs:
             if (-not $f) { throw "$angle wasn't built (mozangle)" }
             Copy-Item $f.FullName $out
           }
-          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstwinks","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstopenh264","gstsoup"
+          $plugins = "gstcoreelements","gstnice","gstapp","gstaudioconvert","gstaudioresample","gstgio","gstogg","gstopengl","gstopus","gstplayback","gsttheora","gsttypefindfunctions","gstvideoconvertscale","gstvolume","gstvorbis","gstaudiofx","gstaudioparsers","gstautodetect","gstdeinterlace","gstid3demux","gstinterleave","gstisomp4","gstmatroska","gstrtp","gstrtpmanager","gstvideofilter","gstvpx","gstwavparse","gstaudiobuffersplit","gstdtls","gstid3tag","gstproxy","gstvideoparsersbad","gstwebrtc","gstlibav","gstwasapi","gstdav1d","gstd3d11","gstsctp","gstsrtp","gstmediafoundation","gstwinks","gstvideorate","gsthls","gstdash","gstadaptivedemux2","gstsoup"
           foreach ($pl in $plugins) {
             $f = "$root\lib\gstreamer-1.0\$pl.dll"
             if (Test-Path $f) { Copy-Item $f $out } else { Write-Warning "Missing plugin $pl" }
@@ -229,6 +229,82 @@ jobs:
           }
           $files = Get-ChildItem $out
           Write-Host "Packaged $($files.Count) files, $([math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB)) MB"
+
+      # The licenses that ship with Lumox: its own (MPL-2.0), the brand
+      # notice, the privacy policy, and the notices of everything bundled:
+      # GStreamer and its libraries (LGPL), the fonts (OFL) and every Rust
+      # crate, with each crate's own license files.
+      - name: Write licenses and notices
+        shell: pwsh
+        run: |
+          $out = "dist\Lumox"
+          # With a byte-order mark, so they show as UTF-8 when opened in Lumox.
+          $bom = [System.Text.UTF8Encoding]::new($true)
+          $dest = (Resolve-Path $out).Path
+          foreach ($pair in @(@("LICENSE", "LICENSE.txt"), @("PRIVACY.md", "PRIVACY.txt"), @("BRAND.md", "BRAND.txt"))) {
+            [System.IO.File]::WriteAllText((Join-Path $dest $pair[1]), (Get-Content -Raw $pair[0]), $bom)
+          }
+          $sb = [System.Text.StringBuilder]::new()
+          $line = "=" * 78
+          function Add([string]$t) { [void]$sb.AppendLine($t) }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          Add "Lumox $ver - third-party notices"
+          Add ""
+          Add "Lumox is licensed under the Mozilla Public License 2.0 (LICENSE.txt)."
+          Add "It includes the software listed below, under their own licenses."
+          Add ""
+          Add $line
+          Add "1. GStreamer and media libraries (GNU LGPL 2.1 or later)"
+          Add $line
+          Add "Lumox uses GStreamer 1.22.8 for audio and video. These libraries are"
+          Add "separate DLLs in the Lumox folder and may be replaced with compatible"
+          Add "builds. Source code: https://gstreamer.freedesktop.org/src/ (1.22.8) and"
+          Add "the projects linked from there (GLib, FFmpeg, libsoup, libnice, ...)."
+          Add "Files:"
+          $own = @("lumox.exe")
+          Get-ChildItem $out -Filter *.dll | Sort-Object Name | ForEach-Object { if ($own -notcontains $_.Name) { Add "  $($_.Name)" } }
+          Add ""
+          Add (Get-Content -Raw legal\LGPL-2.1.txt)
+          Add $line
+          Add "2. Fonts (SIL Open Font License 1.1)"
+          Add $line
+          Add "Inter:"
+          Add (Get-Content -Raw assets\fonts\Inter-LICENSE.txt)
+          Add "JetBrains Mono:"
+          Add (Get-Content -Raw assets\fonts\JetBrainsMono-OFL.txt)
+          Add $line
+          Add "3. Rust crates"
+          Add $line
+          Add "Servo (https://github.com/servo/servo, MPL-2.0) and the crates below are"
+          Add "compiled into lumox.exe. Each entry lists the crate, its license and its"
+          Add "license files; repeated texts are shown once."
+          Add ""
+          $meta = cargo metadata --format-version 1 | ConvertFrom-Json
+          $seen = @{}
+          foreach ($p in ($meta.packages | Where-Object { $_.name -ne 'lumox' } | Sort-Object name, version)) {
+            $lic = if ($p.license) { $p.license } elseif ($p.license_file) { "see " + $p.license_file } else { "unspecified" }
+            Add "--- $($p.name) $($p.version) ($lic)"
+            if ($p.repository) { Add "    $($p.repository)" }
+            $dir = Split-Path $p.manifest_path
+            $files = Get-ChildItem $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)' } | Sort-Object Name
+            foreach ($f in $files) {
+              $raw = Get-Content -Raw $f.FullName -ErrorAction SilentlyContinue
+              if (-not $raw) { continue }
+              $text = $raw.Trim()
+              $hash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)))
+              if ($seen.ContainsKey($hash)) {
+                Add "    $($f.Name): same text as $($seen[$hash])"
+              } else {
+                $seen[$hash] = "$($p.name) $($f.Name)"
+                Add "    $($f.Name):"
+                Add $text
+              }
+            }
+            Add ""
+          }
+          [System.IO.File]::WriteAllText((Join-Path $dest "THIRD-PARTY-NOTICES.txt"), $sb.ToString(), $bom)
+          $kb = [math]::Round((Get-Item "$out\THIRD-PARTY-NOTICES.txt").Length / 1KB)
+          Write-Host "THIRD-PARTY-NOTICES.txt: $($meta.packages.Count) crates, $kb KB"
 
       - name: Upload Lumox (lumox.exe + media DLLs)
         uses: actions/upload-artifact@v4

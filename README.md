@@ -108,3 +108,13 @@ built-in ad blocker and crypto-mining protection.
 `assets/fonts/` bundles [Inter](https://github.com/rsms/inter) and
 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the
 SIL Open Font License 1.1 (license files alongside).
+
+## License
+
+Lumox's source code is licensed under the [Mozilla Public License 2.0](LICENSE).
+The Lumox name, logo and artwork are not covered by that license: see
+[BRAND.md](BRAND.md). Bundled third-party software keeps its own licenses;
+every build ships them in `THIRD-PARTY-NOTICES.txt` (Settings › About ›
+Open-source licenses).
+
+Privacy: Lumox has no accounts, analytics or telemetry. See [PRIVACY.md](PRIVACY.md).

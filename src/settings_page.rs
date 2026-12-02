@@ -109,6 +109,8 @@ struct ProfileEditor {
 }
 
 pub enum SettingsAction {
+    /// LICENSE, BRAND, THIRD-PARTY-NOTICES or PRIVACY.
+    OpenLegal(&'static str),
     OpenProfile(String),
     NewWindow(String),
     OpenPanel(SidePanel),
@@ -1472,7 +1474,19 @@ impl SettingsPage {
                             }
                         },
                     );
-                    row(ui, "Credits", "Servo (MPL-2.0), egui (MIT/Apache-2.0), adblock-rust (MPL-2.0), EasyList and EasyPrivacy, NoCoin, Inter and JetBrains Mono (OFL)", true, |_| {});
+                    let docs: [(&str, &str, &'static str); 4] = [
+                        ("License", "Lumox is open source under the Mozilla Public License 2.0", "LICENSE"),
+                        ("Name and artwork", "The Lumox name, logo and artwork aren't covered by the code license", "BRAND"),
+                        ("Open-source licenses", "Servo, GStreamer, egui, adblock-rust, the Inter and JetBrains Mono fonts and the other parts Lumox is built with", "THIRD-PARTY-NOTICES"),
+                        ("Privacy policy", "Lumox collects nothing: no accounts, analytics or telemetry", "PRIVACY"),
+                    ];
+                    for (k, (title, sub, doc)) in docs.iter().enumerate() {
+                        row(ui, title, sub, k + 1 == docs.len(), |ui| {
+                            if pill(ui, "View", true) {
+                                action = Some(SettingsAction::OpenLegal(*doc));
+                            }
+                        });
+                    }
                 });
                 ui.add_space(14.0);
                 card(ui, |ui| {

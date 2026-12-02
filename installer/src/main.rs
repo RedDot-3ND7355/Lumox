@@ -24,6 +24,14 @@ const PINK: Color32 = Color32::from_rgb(236, 72, 153);
 const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 
 const WINDOW: [f32; 2] = [880.0, 720.0];
+
+/// Shown from the setup screen ("By installing, you accept…").
+const LICENSE_TEXT: &str = concat!(
+    include_str!("../../LICENSE"),
+    "\n\n",
+    include_str!("../../BRAND.md")
+);
+const PRIVACY_TEXT: &str = include_str!("../../PRIVACY.md");
 const PANEL: [f32; 2] = [760.0, 600.0];
 
 fn main() -> eframe::Result {
@@ -79,6 +87,8 @@ struct App {
     default_browser: bool,
     launch: bool,
     remove_data: bool,
+    /// The license or privacy policy being read: (title, text).
+    reading: Option<(&'static str, &'static str)>,
     progress: install::Shared,
     finished: bool,
     /// The percentage the liquid bar shows: it flows toward the real one at
@@ -179,6 +189,7 @@ impl App {
             default_browser: !updating,
             launch: true,
             remove_data: false,
+            reading: None,
             progress: Arc::new(Mutex::new(install::Progress::default())),
             finished: false,
             shown_pct: 0.0,
@@ -542,6 +553,8 @@ impl eframe::App for App {
 
                 // The logo tile for this stage (drawn by the shader).
                 let tile = match self.stage {
+                    // The reader (license / privacy) uses the whole panel.
+                    Stage::Setup if self.reading.is_some() => None,
                     Stage::Setup => Some((
                         Rect::from_min_size(pos2(x0, body_top + 34.0 + dy), vec2(76.0, 76.0)),
                         22.0,
@@ -717,7 +730,58 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The license or the privacy policy, full size inside the panel.
+    fn reader(&mut self, ui: &mut egui::Ui, panel: Rect, top: f32, a: f32) {
+        let Some((title, text)) = self.reading else {
+            return;
+        };
+        let painter = ui.painter().clone();
+        let x0 = panel.left() + 40.0;
+        let right = panel.right() - 40.0;
+        painter.text(
+            pos2(x0, top + 30.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::new(24.0, semibold()),
+            BRIGHT,
+        );
+        let fy = panel.bottom() - 30.0 - 44.0;
+        let body = Rect::from_min_max(pos2(x0, top + 60.0), pos2(right, fy - 16.0));
+        painter.rect_filled(body, CornerRadius::same(16), Color32::from_black_alpha(85));
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(24)),
+            StrokeKind::Inside,
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink(16.0)), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("reader", title))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgb(212, 212, 216)),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
+        let back = Rect::from_min_size(pos2(right - 120.0, fy), vec2(120.0, 44.0));
+        if white_pill(ui, back, "reader_back", "Back", a)
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.reading = None;
+        }
+    }
+
     fn setup(&mut self, ui: &mut egui::Ui, panel: Rect, x0: f32, top: f32, a: f32) {
+        if self.reading.is_some() {
+            self.reader(ui, panel, top, a);
+            return;
+        }
         let painter = ui.painter().clone();
         let y0 = top + 34.0;
         let (title, sub) = if self.uninstall {
@@ -858,12 +922,47 @@ impl App {
         // Footer.
         let fy = panel.bottom() - 30.0 - 44.0;
         if !self.uninstall {
+            // "By installing, you accept the License · read the Privacy policy"
+            let font = FontId::proportional(12.0);
+            let grey = Color32::from_rgb(113, 113, 122);
+            let link = Color32::from_rgb(196, 181, 253);
+            let mut x = x0;
+            let y = fy + 12.0;
+            let parts: [(&str, Option<(&'static str, &'static str)>); 4] = [
+                ("By installing, you accept the ", None),
+                ("License", Some(("License", LICENSE_TEXT))),
+                (" · ", None),
+                ("Privacy policy", Some(("Privacy policy", PRIVACY_TEXT))),
+            ];
+            for (k, (label, doc)) in parts.into_iter().enumerate() {
+                let galley = painter.layout_no_wrap(
+                    label.to_string(),
+                    font.clone(),
+                    if doc.is_some() { link } else { grey },
+                );
+                let r = Rect::from_min_size(pos2(x, y - galley.size().y / 2.0), galley.size());
+                if let Some(doc) = doc {
+                    let resp = ui.interact(r, Id::new(("legal", k)), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        painter.line_segment(
+                            [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+                            Stroke::new(1.0_f32, link),
+                        );
+                    }
+                    if resp.clicked() {
+                        self.reading = Some(doc);
+                    }
+                }
+                x = r.right();
+                painter.galley(r.min, galley, grey);
+            }
             painter.text(
-                pos2(x0, fy + 22.0),
+                pos2(x0, fy + 32.0),
                 Align2::LEFT_CENTER,
                 "Windows 10 or 11 (64-bit) · about 200 MB",
-                FontId::proportional(12.0),
-                Color32::from_rgb(113, 113, 122),
+                font,
+                grey,
             );
         }
         let go = Rect::from_min_size(pos2(right - 120.0, fy), vec2(120.0, 44.0));

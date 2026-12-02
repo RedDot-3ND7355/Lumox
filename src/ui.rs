@@ -1443,6 +1443,9 @@ impl Chrome {
                         Some(SettingsAction::NewWindow(kind)) => {
                             commands.push(Command::NewWindow(kind))
                         }
+                        Some(SettingsAction::OpenLegal(doc)) => {
+                            commands.push(Command::OpenUrl(legal_url(doc)))
+                        }
                         None => {}
                     }
                 }
@@ -3535,6 +3538,34 @@ pub(crate) fn lerp_color(a: Color32, b: Color32, f: f32) -> Color32 {
 }
 
 /// The same colour at another opacity (works for translucent inputs too).
+/// Where a legal document is: the copy installed beside lumox.exe, or the
+/// repository's (a build run from source).
+fn legal_url(doc: &str) -> String {
+    let file = match doc {
+        "LICENSE" => "LICENSE.txt",
+        "BRAND" => "BRAND.txt",
+        "PRIVACY" => "PRIVACY.txt",
+        _ => "THIRD-PARTY-NOTICES.txt",
+    };
+    let local = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(file)))
+        .filter(|p| p.exists())
+        .and_then(|p| url::Url::from_file_path(p).ok());
+    match local {
+        Some(u) => u.to_string(),
+        None => {
+            let name = match doc {
+                "LICENSE" => "LICENSE",
+                "BRAND" => "BRAND.md",
+                "PRIVACY" => "PRIVACY.md",
+                _ => "",
+            };
+            format!("https://github.com/RedDot-3ND7355/Lumox/blob/lumox-step2/{name}")
+        }
+    }
+}
+
 pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
