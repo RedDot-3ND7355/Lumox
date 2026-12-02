@@ -54,6 +54,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         ADOPTED_SHEETS.to_string(),
         ICE_SERVERS.to_string(),
         CERT_PAGE.to_string(),
+        NET_ERROR_PAGE.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -528,6 +529,61 @@ const ICE_SERVERS: &str = r#"(function () {
   window.RTCPeerConnection = Wrapped;
   if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
 })();"#;
+
+/// Servo's plain "Could not load the requested page: <reason>" page, restyled
+/// as a Lumox page with the reason and a Try again button.
+pub const NET_ERROR_PAGE: &str = r##"(function () {
+  function run() {
+    var body = document.body;
+    if (!body || document.getElementById('__lumox_neterr')) return false;
+    var text = (body.textContent || '').trim();
+    var m = text.match(/^Could not load the requested page:\s*([\s\S]{0,400})$/);
+    if (!m || body.querySelectorAll('*').length > 12) return false;
+    var reason = m[1].trim();
+    var host = location.hostname || 'this site';
+    var secure = location.protocol === 'https:';
+    var title = 'This page couldn’t load';
+    var says = 'Lumox couldn’t reach <b class="h"></b>.';
+    if (/connect/i.test(reason) && secure) {
+      says = 'Lumox couldn’t open a secure connection to <b class="h"></b>. The site may be down, or its certificate may not be valid for this address.';
+    } else if (/dns|resolve|lookup|not known/i.test(reason)) {
+      title = 'This site can’t be found';
+      says = 'Lumox couldn’t find <b class="h"></b>. Check the address for typos.';
+    } else if (/timed? ?out/i.test(reason)) {
+      says = '<b class="h"></b> took too long to answer.';
+    }
+    document.title = host + ' · couldn’t load';
+    var root = document.createElement('div');
+    root.id = '__lumox_neterr';
+    root.innerHTML = '<style>' +
+      'html,body{margin:0;min-height:100%;background:#050507!important;color:#e4e4e7;font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif}' +
+      'body>*:not(#__lumox_neterr){display:none!important}' +
+      '#__lumox_neterr .glow{position:fixed;left:50%;top:60px;width:760px;height:340px;border-radius:50%;transform:translate(-50%,0);background:radial-gradient(closest-side,#8b5cf640,#22d3ee14 55%,#05050700);pointer-events:none}' +
+      '#__lumox_neterr main{position:relative;max-width:600px;margin:0 auto;padding:120px 24px 60px;display:flex;flex-direction:column;gap:22px}' +
+      '#__lumox_neterr .icon{width:72px;height:72px;border-radius:22px;display:grid;place-items:center;background:#8b5cf61f;border:1px solid #8b5cf666;box-shadow:0 0 40px #8b5cf644}' +
+      '#__lumox_neterr h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em;color:#fafafa}' +
+      '#__lumox_neterr p{margin:0;font-size:15px;line-height:1.6;color:#a1a1aa}' +
+      '#__lumox_neterr b{color:#fafafa;font-weight:600}' +
+      '#__lumox_neterr .code{font:12px "JetBrains Mono",Consolas,monospace;color:#c4b5fd;padding:10px 14px;border-radius:12px;background:#0b0a10;border:1px solid #ffffff12}' +
+      '#__lumox_neterr button{all:unset;cursor:pointer;display:inline-flex;align-items:center;height:42px;padding:0 22px;border-radius:999px;font:600 14px Inter,"Segoe UI",sans-serif;color:#fff;background:linear-gradient(90deg,#8b5cf6,#6366f1 55%,#22d3ee);box-shadow:0 0 22px #8b5cf666;align-self:flex-start}' +
+      '#__lumox_neterr button:hover{box-shadow:0 0 0 1px #c4b5fd,0 0 30px #8b5cf699}' +
+      '</style><div class="glow"></div><main>' +
+      '<div class="icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><path d="M12 19h.01"/><path d="M3 3l18 18"/></svg></div>' +
+      '<div style="display:flex;flex-direction:column;gap:10px"><h1></h1><p class="says"></p></div>' +
+      '<div class="code"></div>' +
+      '<button type="button">Try again</button>' +
+      '</main>';
+    root.querySelector('h1').textContent = title;
+    root.querySelector('.says').innerHTML = says;
+    var h = root.querySelector('.h');
+    if (h) h.textContent = host;
+    root.querySelector('.code').textContent = 'Error: ' + reason;
+    root.querySelector('button').addEventListener('click', function () { location.reload(); });
+    body.appendChild(root);
+    return true;
+  }
+  if (!run()) document.addEventListener('DOMContentLoaded', run);
+})();"##;
 
 /// Servo's certificate-error page is unstyled ("client error (Connect)", two
 /// grey buttons and the raw certificate). Restyle it as a Lumox warning,

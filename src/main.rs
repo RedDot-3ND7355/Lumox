@@ -2747,7 +2747,26 @@ impl Lumox {
         if !on {
             errors.remove(&key);
         }
-        on
+        on || webview.url().is_some_and(|u| self.cert_known_bad(&u))
+    }
+
+    /// Lumox's own read of the site's certificate (see `certview`) found it
+    /// expired, not yet valid or for another name, even if Servo didn't say
+    /// so (it sometimes shows only a plain connection error).
+    fn cert_known_bad(&self, url: &Url) -> bool {
+        if url.scheme() != "https" {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let key = (host.to_string(), url.port().unwrap_or(443));
+        match self.cert_cache.borrow().get(&key) {
+            Some((_, certview::CertState::Ready(rep))) => {
+                certview::verdict(rep, false).0 != "Valid"
+            }
+            _ => false,
+        }
     }
 
     /// Updates, page sources, queued toasts, reader mode and per-site zoom (each frame).
@@ -4896,8 +4915,15 @@ impl WebViewDelegate for Lumox {
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         // Servo's certificate-error page: restyle it (the script checks the
         // page is really Servo's before touching it).
-        if title.as_deref().map(str::trim) == Some("Certificate error") {
-            webview.evaluate_javascript(page_scripts::CERT_PAGE.to_string(), |_| {});
+        match title.as_deref().map(str::trim) {
+            Some("Certificate error") => {
+                webview.evaluate_javascript(page_scripts::CERT_PAGE.to_string(), |_| {});
+            }
+            // Servo's plain network error page.
+            Some("Error loading page") => {
+                webview.evaluate_javascript(page_scripts::NET_ERROR_PAGE.to_string(), |_| {});
+            }
+            _ => {}
         }
         self.window.request_redraw();
     }
@@ -5056,6 +5082,14 @@ impl WebViewDelegate for Lumox {
             && webview.url().is_some_and(|u| u.scheme() == "https")
         {
             webview.evaluate_javascript(page_scripts::CERT_PAGE.to_string(), |_| {});
+            // Read the certificate in the background too (cached per host), so
+            // the padlock turns red for a bad one Servo only reported as a
+            // connection error.
+            if let Some(u) = webview.url() {
+                if let Some(host) = u.host_str() {
+                    let _ = self.certificate_for(host, u.port().unwrap_or(443));
+                }
+            }
         }
         // A new page starts without the old page's icon; letter tile until it sends one.
         if matches!(status, LoadStatus::Started) {
