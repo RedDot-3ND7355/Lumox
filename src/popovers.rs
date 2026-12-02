@@ -12,6 +12,7 @@ use crate::passwords::glass;
 use crate::ui::{motion_scale, semibold, Command};
 
 /// What Lumox knows about the current site, gathered by the app when the padlock is clicked.
+#[derive(Clone)]
 pub struct SiteSummary {
     pub host: String,
     pub secure: bool,
@@ -25,6 +26,10 @@ pub struct SiteSummary {
     pub cert_error: bool,
     /// Remembered permission answers for this host: (feature, allowed).
     pub permissions: Vec<(String, bool)>,
+    /// An https page: the Certificate row and viewer.
+    pub https: bool,
+    /// The site's certificate chain, read for the viewer.
+    pub cert: Option<crate::certview::CertState>,
 }
 
 /// Extra height the site popover needs for its permission rows.
@@ -63,7 +68,19 @@ pub struct Popovers {
     pub current: Option<Popover>,
     anchor: Pos2,
     opened_at: f64,
+    /// The certificate viewer beside the site popover.
+    cert_open: bool,
+    /// Which certificate of the chain it shows.
+    cert_sel: usize,
+    /// "Copied", "Saved …".
+    cert_note: Option<String>,
+    /// Its height last frame (it's laid out as it's drawn).
+    cert_height: f32,
 }
+
+const CERT_W: f32 = 452.0;
+/// Height of the site popover's Certificate row (https pages).
+const CERT_ROW: f32 = 64.0;
 
 const LABEL: Color32 = Color32::from_rgba_premultiplied(168, 168, 168, 168);
 
@@ -76,16 +93,42 @@ impl Popovers {
 
     pub fn close(&mut self) {
         self.current = None;
+        self.cert_open = false;
+        self.cert_note = None;
     }
 
     pub fn is_open(&self) -> bool {
         self.current.is_some()
     }
 
-    /// Area the open popover covers (for mouse routing).
+    /// Area the open popover covers (for mouse routing), with the
+    /// certificate viewer beside it when that's open.
     pub fn rect(&self) -> Option<Rect> {
+        let main = self.main_rect()?;
+        Some(match self.cert_rect() {
+            Some(c) => main.union(c),
+            None => main,
+        })
+    }
+
+    fn cert_rect(&self) -> Option<Rect> {
+        match (&self.current, self.cert_open) {
+            (Some(Popover::SiteInfo(s)), true) if s.https => {
+                let main = self.main_rect()?;
+                Some(Rect::from_min_size(
+                    pos2(main.right() + 14.0, main.top()),
+                    vec2(CERT_W, self.cert_height.max(160.0)),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn main_rect(&self) -> Option<Rect> {
         let height = match self.current.as_ref()? {
-            Popover::SiteInfo(s) => 290.0 + permissions_height(s),
+            Popover::SiteInfo(s) => {
+                290.0 + permissions_height(s) + if s.https { CERT_ROW } else { 0.0 }
+            }
             Popover::Bookmark { .. } => 250.0,
             Popover::Downloads => 300.0,
             Popover::SavePassword { .. } => 214.0,
@@ -99,6 +142,10 @@ impl Popovers {
 
     pub fn update_site(&mut self, summary: SiteSummary) {
         if let Some(Popover::SiteInfo(s)) = &mut self.current {
+            if s.host != summary.host {
+                self.cert_open = false;
+                self.cert_sel = 0;
+            }
             *s = summary;
         }
     }
@@ -110,7 +157,7 @@ impl Popovers {
         downloads: &crate::downloads::Downloads,
         commands: &mut Vec<Command>,
     ) {
-        let Some(rect) = self.rect() else { return };
+        let Some(rect) = self.main_rect() else { return };
         let time = ctx.input(|i| i.time);
         // Pop in: drop 8 px and fade.
         let t =
@@ -169,6 +216,77 @@ impl Popovers {
                         );
 
                         let mut y = badge.bottom() + 20.0;
+                        if site.https {
+                            let row = Rect::from_min_size(
+                                pos2(inner.left() - 4.0, y - 4.0),
+                                vec2(inner.width() + 8.0, 52.0),
+                            );
+                            let r = ui.interact(row, Id::new("lumox_pop_cert"), Sense::click());
+                            let on = self.cert_open;
+                            painter.rect(
+                                row,
+                                CornerRadius::same(14),
+                                if on {
+                                    Color32::from_rgba_unmultiplied(139, 92, 246, 28)
+                                } else if r.hovered() {
+                                    Color32::from_white_alpha(14)
+                                } else {
+                                    Color32::from_white_alpha(6)
+                                },
+                                Stroke::new(
+                                    1.0_f32,
+                                    if on {
+                                        Color32::from_rgba_unmultiplied(139, 92, 246, 85)
+                                    } else {
+                                        Color32::from_white_alpha(16)
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            cert_icon(&painter, pos2(row.left() + 22.0, row.center().y), tone);
+                            painter.text(
+                                pos2(row.left() + 42.0, row.top() + 9.0),
+                                Align2::LEFT_TOP,
+                                "Certificate",
+                                FontId::proportional(13.5),
+                                PAGE_TEXT,
+                            );
+                            let line = match &site.cert {
+                                None | Some(crate::certview::CertState::Loading) => {
+                                    "Reading the certificate…".to_string()
+                                }
+                                Some(crate::certview::CertState::Failed(_)) => {
+                                    "Couldn't read it · click for details".to_string()
+                                }
+                                Some(crate::certview::CertState::Ready(rep)) => {
+                                    let (verdict, _) =
+                                        crate::certview::verdict(rep, site.cert_error);
+                                    match rep.chain.first() {
+                                        Some(leaf) if verdict == "Valid" => format!(
+                                            "Valid until {} · {}",
+                                            crate::certview::date(leaf.not_after),
+                                            leaf.issuer
+                                        ),
+                                        Some(leaf) => format!("{verdict} · {}", leaf.issuer),
+                                        None => verdict.to_string(),
+                                    }
+                                }
+                            };
+                            painter.text(
+                                pos2(row.left() + 42.0, row.top() + 28.0),
+                                Align2::LEFT_TOP,
+                                crate::ui::truncate(&line, 40),
+                                FontId::proportional(12.0),
+                                MUTED,
+                            );
+                            chevron(&painter, pos2(row.right() - 16.0, row.center().y), MUTED);
+                            if r.clicked() {
+                                self.cert_open = !self.cert_open;
+                                self.cert_sel = 0;
+                                self.cert_note = None;
+                            }
+                            y += CERT_ROW;
+                        }
                         painter.text(
                             pos2(inner.left(), y),
                             Align2::LEFT_TOP,
@@ -932,6 +1050,32 @@ impl Popovers {
                     close = true;
                 }
             });
+        // The certificate viewer, beside the site popover.
+        let cert_site = match &self.current {
+            Some(Popover::SiteInfo(site)) if self.cert_open && site.https => Some(site.clone()),
+            _ => None,
+        };
+        if let (Some(site), Some(crect)) = (cert_site, self.cert_rect()) {
+            let crect = crect.translate(vec2(0.0, -8.0 * (1.0 - ease_of(self.opened_at, time))));
+            egui::Area::new(Id::new("lumox_cert_view"))
+                .order(Order::Foreground)
+                .fixed_pos(crect.min)
+                .show(ctx, |ui| {
+                    let (h, closed) = cert_panel(
+                        ui,
+                        crect,
+                        &site,
+                        &mut self.cert_sel,
+                        &mut self.cert_note,
+                        time,
+                    );
+                    self.cert_height = h;
+                    if closed {
+                        self.cert_open = false;
+                    }
+                });
+        }
+        let rect = self.rect().unwrap_or(rect);
         // Click outside closes it.
         if ctx.input(|i| i.pointer.any_pressed()) {
             if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
@@ -948,6 +1092,628 @@ impl Popovers {
             self.close();
         }
     }
+}
+
+fn ease_of(opened_at: f64, time: f64) -> f32 {
+    let t = (((time - opened_at) as f32) / (0.35 * motion_scale().max(0.01))).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn chevron(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.8_f32, color);
+    painter.line_segment([c + vec2(-3.0, -5.0), c + vec2(2.0, 0.0)], s);
+    painter.line_segment([c + vec2(2.0, 0.0), c + vec2(-3.0, 5.0)], s);
+}
+
+/// A small certificate: a card with lines and a rosette.
+fn cert_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.6_f32, color);
+    let card = Rect::from_center_size(c + vec2(-1.0, -2.0), vec2(16.0, 11.0));
+    painter.rect_stroke(card, CornerRadius::same(2), s, StrokeKind::Middle);
+    painter.line_segment(
+        [
+            card.left_top() + vec2(3.5, 3.5),
+            card.left_top() + vec2(10.0, 3.5),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            card.left_top() + vec2(3.5, 6.5),
+            card.left_top() + vec2(7.5, 6.5),
+        ],
+        s,
+    );
+    let r = c + vec2(5.0, 5.0);
+    painter.circle_filled(r, 3.6, Color32::from_rgb(14, 13, 22));
+    painter.circle_stroke(r, 3.0, s);
+}
+
+const CERT_LABEL: Color32 = Color32::from_rgb(139, 139, 149);
+
+/// Lay out `text` wrapped to `width` and paint it at `pos`; returns its height.
+fn wrapped(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> f32 {
+    let galley = painter.layout(text.to_string(), font, color, width);
+    let h = galley.size().y;
+    painter.galley(pos, galley, color);
+    h
+}
+
+/// Small grey section heading ("CHAIN", "VALID"…).
+fn cert_label(painter: &egui::Painter, pos: Pos2, text: &str) {
+    painter.text(
+        pos,
+        Align2::LEFT_TOP,
+        text,
+        FontId::monospace(11.0),
+        CERT_LABEL,
+    );
+}
+
+fn soft_box(painter: &egui::Painter, r: Rect) {
+    painter.rect(
+        r,
+        CornerRadius::same(14),
+        Color32::from_white_alpha(6),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(16)),
+        StrokeKind::Inside,
+    );
+}
+
+/// The certificate viewer. Returns its height and whether it was closed.
+fn cert_panel(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    site: &SiteSummary,
+    sel: &mut usize,
+    note: &mut Option<String>,
+    time: f64,
+) -> (f32, bool) {
+    use crate::certview::{date, span, verdict, CertState};
+    let mut closed = false;
+    let painter = ui.painter().clone();
+    // The height is only known once laid out: paint onto last frame's size,
+    // and report the new one.
+    let _ = ui.allocate_exact_size(rect.size(), Sense::click());
+    glass(&painter, rect, 22.0);
+    let inner = rect.shrink(20.0);
+    let w = inner.width();
+    let green = Color32::from_rgb(52, 211, 153);
+    let red = Color32::from_rgb(248, 113, 113);
+    let amber = Color32::from_rgb(245, 158, 11);
+
+    let (verdict_text, problem, report) = match &site.cert {
+        Some(CertState::Ready(rep)) => {
+            let (v, p) = verdict(rep, site.cert_error);
+            (v.to_string(), p, Some(rep.clone()))
+        }
+        Some(CertState::Failed(e)) => ("Unknown".to_string(), Some(e.clone()), None),
+        _ => ("Reading…".to_string(), None, None),
+    };
+    let tone = match verdict_text.as_str() {
+        "Valid" => green,
+        "Reading…" | "Unknown" => amber,
+        _ => red,
+    };
+
+    // Header: shield badge, title, host, verdict pill, close.
+    let badge = Rect::from_min_size(inner.min, vec2(44.0, 44.0));
+    painter.rect(
+        badge,
+        CornerRadius::same(14),
+        crate::ui::with_alpha(tone, 30),
+        Stroke::new(1.0_f32, crate::ui::with_alpha(tone, 85)),
+        StrokeKind::Inside,
+    );
+    {
+        let c = badge.center();
+        let s = Stroke::new(1.9_f32, tone);
+        let pts = vec![
+            c + vec2(0.0, -9.0),
+            c + vec2(8.0, -6.0),
+            c + vec2(8.0, 0.0),
+            c + vec2(5.0, 6.5),
+            c + vec2(0.0, 9.0),
+            c + vec2(-5.0, 6.5),
+            c + vec2(-8.0, 0.0),
+            c + vec2(-8.0, -6.0),
+            c + vec2(0.0, -9.0),
+        ];
+        painter.add(egui::Shape::line(pts, s));
+        if verdict_text == "Valid" {
+            painter.line_segment([c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5)], s);
+            painter.line_segment([c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], s);
+        } else {
+            painter.line_segment([c + vec2(0.0, -4.0), c + vec2(0.0, 1.0)], s);
+            painter.circle_filled(c + vec2(0.0, 4.0), 1.1, tone);
+        }
+    }
+    painter.text(
+        pos2(badge.right() + 12.0, badge.top() + 3.0),
+        Align2::LEFT_TOP,
+        "Certificate",
+        FontId::new(16.0, semibold()),
+        PAGE_TEXT,
+    );
+    painter.text(
+        pos2(badge.right() + 12.0, badge.top() + 25.0),
+        Align2::LEFT_TOP,
+        crate::ui::truncate(&site.host, 30),
+        FontId::monospace(12.0),
+        MUTED,
+    );
+    let close_r = Rect::from_center_size(
+        pos2(inner.right() - 12.0, badge.center().y),
+        vec2(28.0, 28.0),
+    );
+    let close = ui.interact(close_r, Id::new("lumox_cert_close"), Sense::click());
+    if close.hovered() {
+        painter.rect_filled(
+            close_r,
+            CornerRadius::same(9),
+            Color32::from_white_alpha(14),
+        );
+    }
+    for (a, b) in [
+        (vec2(-4.5, -4.5), vec2(4.5, 4.5)),
+        (vec2(4.5, -4.5), vec2(-4.5, 4.5)),
+    ] {
+        painter.line_segment(
+            [close_r.center() + a, close_r.center() + b],
+            Stroke::new(1.6_f32, if close.hovered() { PAGE_TEXT } else { MUTED }),
+        );
+    }
+    if close.clicked() {
+        closed = true;
+    }
+    let pill_font = FontId::new(11.5, semibold());
+    let pw = painter
+        .layout_no_wrap(verdict_text.clone(), pill_font.clone(), tone)
+        .size()
+        .x
+        + 20.0;
+    let pill = Rect::from_center_size(
+        pos2(close_r.left() - 8.0 - pw / 2.0, badge.center().y),
+        vec2(pw, 24.0),
+    );
+    painter.rect(
+        pill,
+        CornerRadius::same(12),
+        crate::ui::with_alpha(tone, 26),
+        Stroke::new(1.0_f32, crate::ui::with_alpha(tone, 100)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pill.center(),
+        Align2::CENTER_CENTER,
+        &verdict_text,
+        pill_font,
+        tone,
+    );
+    let mut y = badge.bottom() + 14.0;
+
+    // What's wrong (or why there's nothing to show).
+    if let Some(p) = &problem {
+        let text_w = w - 24.0;
+        let galley = painter.layout(
+            p.clone(),
+            FontId::proportional(12.5),
+            Color32::from_rgb(254, 202, 202),
+            text_w,
+        );
+        let boxr = Rect::from_min_size(pos2(inner.left(), y), vec2(w, galley.size().y + 20.0));
+        painter.rect(
+            boxr,
+            CornerRadius::same(12),
+            crate::ui::with_alpha(red, 20),
+            Stroke::new(1.0_f32, crate::ui::with_alpha(red, 68)),
+            StrokeKind::Inside,
+        );
+        painter.galley(boxr.min + vec2(12.0, 10.0), galley, PAGE_TEXT);
+        y = boxr.bottom() + 14.0;
+    }
+
+    let Some(report) = report else {
+        if site.cert.is_none() || matches!(site.cert, Some(CertState::Loading)) {
+            let c = pos2(inner.center().x, y + 26.0);
+            let a = time as f32 * 5.0;
+            painter.add(egui::Shape::line(
+                (0..=20)
+                    .map(|k| {
+                        let t = a + k as f32 * 0.22;
+                        c + vec2(t.cos(), t.sin()) * 11.0
+                    })
+                    .collect(),
+                Stroke::new(2.0_f32, Color32::from_rgb(167, 139, 250)),
+            ));
+            ui.ctx().request_repaint();
+            painter.text(
+                pos2(inner.center().x, y + 52.0),
+                Align2::CENTER_TOP,
+                "Reading the certificate…",
+                FontId::proportional(12.5),
+                MUTED,
+            );
+            y += 80.0;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            closed = true;
+        }
+        return (y - rect.top() + 20.0 - 14.0, closed);
+    };
+    let n = report.chain.len();
+    if *sel >= n {
+        *sel = 0;
+    }
+    let cert = &report.chain[*sel];
+
+    // Chain chips.
+    cert_label(&painter, pos2(inner.left(), y), "CHAIN");
+    y += 20.0;
+    let mut x = inner.left();
+    let chip_font = FontId::proportional(12.0);
+    for (i, c) in report.chain.iter().enumerate() {
+        let label = crate::ui::truncate(&c.name, 26);
+        let tw = painter
+            .layout_no_wrap(label.clone(), chip_font.clone(), PAGE_TEXT)
+            .size()
+            .x;
+        let cw = tw + 40.0;
+        if x + cw > inner.right() && x > inner.left() {
+            x = inner.left();
+            y += 34.0;
+        }
+        let chip = Rect::from_min_size(pos2(x, y), vec2(cw, 28.0));
+        let r = ui.interact(chip, Id::new(("lumox_cert_chip", i)), Sense::click());
+        let on = i == *sel;
+        painter.rect(
+            chip,
+            CornerRadius::same(14),
+            if on {
+                Color32::from_rgba_unmultiplied(139, 92, 246, 38)
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(
+                1.0_f32,
+                if on {
+                    Color32::from_rgb(167, 139, 250)
+                } else if r.hovered() {
+                    Color32::from_rgba_unmultiplied(167, 139, 250, 136)
+                } else {
+                    Color32::from_white_alpha(31)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            pos2(chip.left() + 12.0, chip.center().y),
+            Align2::LEFT_CENTER,
+            (i + 1).to_string(),
+            FontId::monospace(10.0),
+            CERT_LABEL,
+        );
+        painter.text(
+            pos2(chip.left() + 26.0, chip.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            chip_font.clone(),
+            if on { PAGE_TEXT } else { MUTED },
+        );
+        if r.clicked() {
+            *sel = i;
+            *note = None;
+        }
+        x += cw + 6.0;
+    }
+    y += 28.0 + 14.0;
+
+    // Issued to / issued by.
+    let half = (w - 10.0) / 2.0;
+    let text_w = half - 24.0;
+    let boxes = [
+        ("ISSUED TO", &cert.subject, &cert.subject_org),
+        ("ISSUED BY", &cert.issuer, &cert.issuer_org),
+    ];
+    let heights: Vec<f32> = boxes
+        .iter()
+        .map(|(_, main, org)| {
+            let a = painter
+                .layout(
+                    main.to_string(),
+                    FontId::proportional(13.5),
+                    PAGE_TEXT,
+                    text_w,
+                )
+                .size()
+                .y;
+            let b = if org.is_empty() {
+                0.0
+            } else {
+                painter
+                    .layout(org.to_string(), FontId::proportional(12.0), MUTED, text_w)
+                    .size()
+                    .y
+                    + 2.0
+            };
+            a + b
+        })
+        .collect();
+    let box_h = 12.0 + 14.0 + 6.0 + heights.iter().cloned().fold(0.0, f32::max) + 12.0;
+    for (k, (label, main, org)) in boxes.iter().enumerate() {
+        let r = Rect::from_min_size(
+            pos2(inner.left() + k as f32 * (half + 10.0), y),
+            vec2(half, box_h),
+        );
+        soft_box(&painter, r);
+        cert_label(&painter, r.min + vec2(12.0, 12.0), label);
+        let h = wrapped(
+            &painter,
+            r.min + vec2(12.0, 32.0),
+            main,
+            FontId::proportional(13.5),
+            PAGE_TEXT,
+            text_w,
+        );
+        if !org.is_empty() {
+            wrapped(
+                &painter,
+                r.min + vec2(12.0, 34.0 + h),
+                org,
+                FontId::proportional(12.0),
+                MUTED,
+                text_w,
+            );
+        }
+    }
+    y += box_h + 10.0;
+
+    // Validity.
+    {
+        let now = crate::certview::now_secs();
+        let r = Rect::from_min_size(pos2(inner.left(), y), vec2(w, 76.0));
+        soft_box(&painter, r);
+        cert_label(&painter, r.min + vec2(12.0, 12.0), "VALID");
+        let expired = now > cert.not_after;
+        let left = if expired {
+            format!("Expired {}", span(cert.not_after - now))
+        } else if now < cert.not_before {
+            format!("Starts {}", span(cert.not_before - now))
+        } else {
+            format!("Expires {}", span(cert.not_after - now))
+        };
+        painter.text(
+            pos2(r.right() - 12.0, r.top() + 11.0),
+            Align2::RIGHT_TOP,
+            left,
+            FontId::proportional(12.0),
+            if expired {
+                Color32::from_rgb(252, 165, 165)
+            } else {
+                MUTED
+            },
+        );
+        let bar = Rect::from_min_size(r.min + vec2(12.0, 34.0), vec2(w - 24.0, 6.0));
+        painter.rect_filled(bar, CornerRadius::same(3), Color32::from_white_alpha(18));
+        let total = (cert.not_after - cert.not_before).max(1) as f32;
+        let used = ((now - cert.not_before) as f32 / total).clamp(0.0, 1.0);
+        let fill = Rect::from_min_size(bar.min, vec2(bar.width() * used, bar.height()));
+        if expired {
+            painter.rect_filled(fill, CornerRadius::same(3), red);
+        } else {
+            crate::ui::gradient_rect(
+                &painter,
+                fill,
+                3.0,
+                90.0,
+                &[green, Color32::from_rgb(34, 211, 238)],
+            );
+        }
+        painter.text(
+            pos2(r.left() + 12.0, r.bottom() - 12.0),
+            Align2::LEFT_BOTTOM,
+            format!("Issued {}", date(cert.not_before)),
+            FontId::proportional(12.0),
+            MUTED,
+        );
+        painter.text(
+            pos2(r.right() - 12.0, r.bottom() - 12.0),
+            Align2::RIGHT_BOTTOM,
+            format!(
+                "{} {}",
+                if expired { "Expired" } else { "Expires" },
+                date(cert.not_after)
+            ),
+            FontId::proportional(12.0),
+            MUTED,
+        );
+        y = r.bottom() + 14.0;
+    }
+
+    // Other names it covers.
+    if !cert.sans.is_empty() {
+        cert_label(&painter, pos2(inner.left(), y), "ALSO VALID FOR");
+        y += 20.0;
+        let font = FontId::monospace(11.5);
+        let mut x = inner.left();
+        let shown = cert.sans.len().min(12);
+        let mut labels: Vec<String> = cert.sans[..shown]
+            .iter()
+            .map(|s| crate::ui::truncate(s, 34))
+            .collect();
+        if cert.sans.len() > shown {
+            labels.push(format!("+{} more", cert.sans.len() - shown));
+        }
+        for l in labels {
+            let tw = painter
+                .layout_no_wrap(l.clone(), font.clone(), PAGE_TEXT)
+                .size()
+                .x
+                + 16.0;
+            if x + tw > inner.right() && x > inner.left() {
+                x = inner.left();
+                y += 28.0;
+            }
+            let chip = Rect::from_min_size(pos2(x, y), vec2(tw, 22.0));
+            painter.rect(
+                chip,
+                CornerRadius::same(8),
+                Color32::from_white_alpha(10),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                l,
+                font.clone(),
+                Color32::from_rgb(212, 212, 216),
+            );
+            x += tw + 6.0;
+        }
+        y += 22.0 + 14.0;
+    }
+
+    // Details.
+    {
+        let facts = [
+            ("SHA-256", cert.sha256.clone(), true),
+            ("Serial", cert.serial.clone(), true),
+            ("Public key", cert.key.clone(), false),
+            ("Signature", cert.signature.clone(), false),
+        ];
+        let value_w = w - 24.0 - 104.0;
+        let layouts: Vec<_> = facts
+            .iter()
+            .map(|(_, v, mono)| {
+                let font = if *mono {
+                    FontId::monospace(11.5)
+                } else {
+                    FontId::proportional(12.5)
+                };
+                painter.layout(v.clone(), font, PAGE_TEXT, value_w)
+            })
+            .collect();
+        let rows_h: f32 = layouts.iter().map(|g| g.size().y.max(16.0) + 16.0).sum();
+        let r = Rect::from_min_size(pos2(inner.left(), y), vec2(w, rows_h + 8.0));
+        soft_box(&painter, r);
+        let mut ry = r.top() + 4.0;
+        for (k, ((label, _, _), g)) in facts.iter().zip(layouts).enumerate() {
+            let rh = g.size().y.max(16.0) + 16.0;
+            painter.text(
+                pos2(r.left() + 12.0, ry + 8.0),
+                Align2::LEFT_TOP,
+                *label,
+                FontId::proportional(12.0),
+                CERT_LABEL,
+            );
+            painter.galley(pos2(r.left() + 116.0, ry + 8.0), g, PAGE_TEXT);
+            ry += rh;
+            if k + 1 < facts.len() {
+                painter.line_segment(
+                    [pos2(r.left() + 12.0, ry), pos2(r.right() - 12.0, ry)],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(10)),
+                );
+            }
+        }
+        y = r.bottom() + 14.0;
+    }
+
+    // Buttons.
+    {
+        let font = FontId::proportional(12.5);
+        let labels = ["Save .pem…", "Copy fingerprint"];
+        let mut x = inner.right();
+        let mut clicked = [false; 2];
+        for (k, l) in labels.iter().enumerate() {
+            let bw = painter
+                .layout_no_wrap(l.to_string(), font.clone(), PAGE_TEXT)
+                .size()
+                .x
+                + 28.0;
+            let b = Rect::from_min_size(pos2(x - bw, y), vec2(bw, 32.0));
+            let r = ui.interact(b, Id::new(("lumox_cert_btn", k)), Sense::click());
+            painter.rect(
+                b,
+                CornerRadius::same(16),
+                Color32::from_white_alpha(if r.hovered() { 20 } else { 10 }),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                *l,
+                font.clone(),
+                PAGE_TEXT,
+            );
+            clicked[k] = r.clicked();
+            x = b.left() - 8.0;
+        }
+        if clicked[1] {
+            ui.ctx().copy_text(cert.sha256.clone());
+            *note = Some("SHA-256 fingerprint copied".into());
+        }
+        if clicked[0] {
+            let file: String = cert
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            let file = if file.is_empty() {
+                "certificate".to_string()
+            } else {
+                file
+            };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("{file}.pem"))
+                .add_filter("Certificate", &["pem", "crt"])
+                .set_title("Save the certificate")
+                .save_file()
+            {
+                // The chosen certificate and the ones that vouch for it.
+                let text = crate::certview::pem(&report.chain[*sel..]);
+                *note = Some(match std::fs::write(&path, text) {
+                    Ok(()) => format!(
+                        "Saved {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    ),
+                    Err(e) => format!("Couldn't save it: {e}"),
+                });
+            }
+        }
+        if let Some(n) = note.as_deref() {
+            painter.text(
+                pos2(inner.left(), y + 16.0),
+                Align2::LEFT_CENTER,
+                crate::ui::truncate(n, 30),
+                FontId::proportional(12.0),
+                Color32::from_rgb(103, 232, 249),
+            );
+        }
+        y += 32.0;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        closed = true;
+    }
+    (y - rect.top() + 20.0, closed)
 }
 
 fn lock(painter: &egui::Painter, c: Pos2, color: Color32, closed: bool) {

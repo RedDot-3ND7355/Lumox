@@ -16,6 +16,7 @@ mod app_menu;
 mod auth;
 mod bookmarks;
 mod bookmarks_page;
+mod certview;
 mod crash_log;
 mod devtools;
 mod download_page;
@@ -590,6 +591,10 @@ struct Lumox {
     pending_app: RefCell<Option<String>>,
     /// User scripts downloaded after a click on a .user.js link.
     script_fetch: Arc<Mutex<Vec<Result<settings::UserScriptEntry, String>>>>,
+    /// Certificates read for the viewer, by (host, port), with when.
+    cert_cache: RefCell<HashMap<(String, u16), (Instant, certview::CertState)>>,
+    /// Certificates read on worker threads, waiting to go into the cache.
+    cert_done: Arc<Mutex<Vec<(String, u16, Result<certview::CertReport, String>)>>>,
     /// The one waiting for "Install" on its toast.
     pending_script: RefCell<Option<settings::UserScriptEntry>>,
     /// Toasts raised from callbacks, shown on the next frame.
@@ -2747,6 +2752,26 @@ impl Lumox {
 
     /// Updates, page sources, queued toasts, reader mode and per-site zoom (each frame).
     fn extras_sync(&self) {
+        // Certificates read for the viewer.
+        let certs: Vec<_> = self
+            .cert_done
+            .lock()
+            .map(|mut v| v.drain(..).collect())
+            .unwrap_or_default();
+        if !certs.is_empty() {
+            {
+                let mut cache = self.cert_cache.borrow_mut();
+                for (host, port, result) in certs {
+                    let state = match result {
+                        Ok(r) => certview::CertState::Ready(Arc::new(r)),
+                        Err(e) => certview::CertState::Failed(e),
+                    };
+                    cache.insert((host, port), (Instant::now(), state));
+                }
+            }
+            self.refresh_site_popover();
+        }
+
         // User scripts fetched after a click on a .user.js link.
         let fetched: Vec<_> = self
             .script_fetch
@@ -2942,6 +2967,36 @@ impl Lumox {
         }
     }
 
+    /// The site's certificate for the viewer: from the cache, or start reading
+    /// it (on a worker thread) and say it's loading.
+    fn certificate_for(&self, host: &str, port: u16) -> certview::CertState {
+        let key = (host.to_string(), port);
+        if let Some((at, state)) = self.cert_cache.borrow().get(&key) {
+            let fresh = match state {
+                certview::CertState::Loading => at.elapsed() < Duration::from_secs(30),
+                certview::CertState::Failed(_) => at.elapsed() < Duration::from_secs(20),
+                certview::CertState::Ready(_) => at.elapsed() < Duration::from_secs(600),
+            };
+            if fresh {
+                return state.clone();
+            }
+        }
+        self.cert_cache
+            .borrow_mut()
+            .insert(key, (Instant::now(), certview::CertState::Loading));
+        let out = self.cert_done.clone();
+        let waker = self.window_waker();
+        let host = host.to_string();
+        std::thread::spawn(move || {
+            let result = certview::fetch(&host, port);
+            if let Ok(mut v) = out.lock() {
+                v.push((host, port, result));
+            }
+            waker();
+        });
+        certview::CertState::Loading
+    }
+
     /// What the active site has stored, for the site-info popover.
     fn site_summary(&self, cleared: bool) -> Option<SiteSummary> {
         let url = self.active_webview()?.url()?;
@@ -2963,7 +3018,11 @@ impl Lumox {
         let cert_error = self
             .active_webview()
             .is_some_and(|w| self.cert_error_for(&w));
+        let https = url.scheme() == "https";
+        let cert = https.then(|| self.certificate_for(&host, url.port().unwrap_or(443)));
         Some(SiteSummary {
+            https,
+            cert,
             secure: url.scheme() == "https" && !cert_error,
             cert_error,
             site: site.map(|s| s.name()).or_else(|| Some(bare.clone())),
@@ -5608,6 +5667,8 @@ impl ApplicationHandler<WakerEvent> for App {
             update_offer: RefCell::new(None),
             pending_app: RefCell::new(None),
             script_fetch: Arc::new(Mutex::new(Vec::new())),
+            cert_cache: RefCell::new(HashMap::new()),
+            cert_done: Arc::new(Mutex::new(Vec::new())),
             pending_script: RefCell::new(None),
             toast_queue: Rc::new(RefCell::new(Vec::new())),
             last_screenshot: Rc::new(RefCell::new(None)),
