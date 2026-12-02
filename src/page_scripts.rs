@@ -56,6 +56,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         CERT_PAGE.to_string(),
         NET_ERROR_PAGE.to_string(),
         TRACK_SHIMS.to_string(),
+        VIDEO_SAVER.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -529,6 +530,100 @@ const ICE_SERVERS: &str = r#"(function () {
   }
   window.RTCPeerConnection = Wrapped;
   if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
+})();"#;
+
+/// Servo decodes every <video> on a page at once, in full (GitHub's home page
+/// has about 20 looping 4K videos: gigabytes of decoded frames, then a crash).
+/// Keep muted or paused videos that are far off screen unloaded, and load
+/// them again as they come near. A video that's playing with sound is never
+/// touched, nor one showing a camera or stream (srcObject).
+const VIDEO_SAVER: &str = r#"(function () {
+  if (window.__lumoxVideoSaver) return;
+  window.__lumoxVideoSaver = true;
+  var busy = false;
+  function sources(v) {
+    var list = [v];
+    var kids = v.querySelectorAll('source');
+    for (var i = 0; i < kids.length; i++) list.push(kids[i]);
+    return list;
+  }
+  function near(v) {
+    var r = v.getBoundingClientRect();
+    var h = window.innerHeight || 800, w = window.innerWidth || 1200;
+    if (r.width === 0 && r.height === 0) return false;
+    return r.bottom > -h && r.top < h * 2 && r.right > -w && r.left < w * 2;
+  }
+  function park(v) {
+    if (v.__lumoxParked || v.srcObject) return;
+    if (!v.paused && !v.muted && v.volume > 0) return;
+    var had = false;
+    sources(v).forEach(function (el) {
+      var src = el.getAttribute('src');
+      if (src && src.indexOf('blob:') !== 0) {
+        el.setAttribute('data-lumox-src', src);
+        el.removeAttribute('src');
+        had = true;
+      }
+    });
+    if (!had) return;
+    v.__lumoxParked = true;
+    v.__lumoxWasPlaying = !v.paused || v.autoplay;
+    try { v.load(); } catch (e) {}
+  }
+  function wake(v) {
+    if (!v.__lumoxParked) return;
+    v.__lumoxParked = false;
+    sources(v).forEach(function (el) {
+      var src = el.getAttribute('data-lumox-src');
+      if (src) {
+        el.setAttribute('src', src);
+        el.removeAttribute('data-lumox-src');
+      }
+    });
+    try { v.load(); } catch (e) {}
+    if (v.__lumoxWasPlaying) {
+      try { var p = v.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+    }
+  }
+  var queued = false;
+  function check() {
+    queued = false;
+    busy = true;
+    try {
+      var vids = document.getElementsByTagName('video');
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        if (near(v)) wake(v); else park(v);
+      }
+    } finally { busy = false; }
+  }
+  function soon() {
+    if (queued) return;
+    queued = true;
+    setTimeout(check, 120);
+  }
+  window.addEventListener('scroll', soon, { passive: true, capture: true });
+  window.addEventListener('resize', soon);
+  try {
+    new MutationObserver(function (records) {
+      if (busy) return;
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        if (r.type === 'attributes') { soon(); return; }
+        for (var k = 0; k < r.addedNodes.length; k++) {
+          var n = r.addedNodes[k];
+          if (n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'SOURCE' || (n.getElementsByTagName && n.getElementsByTagName('video').length))) {
+            // Straight away for new videos, before they start loading.
+            check();
+            return;
+          }
+        }
+      }
+    }).observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+  } catch (e) {}
+  document.addEventListener('DOMContentLoaded', check);
+  window.addEventListener('load', check);
+  setInterval(check, 2000);
 })();"#;
 
 /// MediaStreamTrack methods Servo doesn't have yet (getSettings, stop…),

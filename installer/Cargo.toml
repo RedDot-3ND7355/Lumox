@@ -1,6 +1,6 @@
 [package]
 name = "lumox-setup"
-version = "0.14.13"
+version = "0.14.14"
 edition = "2021"
 rust-version = "1.88"
 description = "LumoxSetup: the Lumox installer, in neon liquid glass"

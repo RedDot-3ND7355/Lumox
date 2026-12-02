@@ -626,6 +626,10 @@ struct Lumox {
     lists_pending: Cell<bool>,
     /// Last live-metrics sample: when, and Lumox's CPU seconds at that time.
     last_metrics: Cell<Option<(Instant, f64)>>,
+    /// Recent memory readings for the memory guard (commit size, bytes).
+    mem_samples: RefCell<std::collections::VecDeque<(Instant, u64)>>,
+    /// When the memory guard last stopped a page.
+    mem_guard_at: Cell<Option<Instant>>,
     /// CPU cap currently applied (None = none), to notice changes.
     applied_cpu_cap: Cell<Option<Option<u32>>>,
     /// The settings as last written to disk, to notice changes.
@@ -1422,6 +1426,7 @@ impl Lumox {
             stats.finished_downloads = self.downloads.borrow().finished_count();
         }
         self.last_metrics.set(Some((now, cpu)));
+        self.memory_guard(now);
 
         let (cap, net) = {
             let s = self.settings.borrow();
@@ -1435,6 +1440,65 @@ impl Lumox {
             self.applied_cpu_cap.set(Some(cap));
         }
         downloads::set_speed_limit(net.map(|m| m as u64 * 1_000_000).unwrap_or(0));
+    }
+
+    /// A page that eats memory without end (GitHub's home page decoding a
+    /// dozen 4K videos at once) takes all of Lumox down when an allocation
+    /// fails. Over 2.5 GB, and up by 1 GB in the last 30 s: stop the active
+    /// tab's page (its memory is freed) and show the crash page instead.
+    fn memory_guard(&self, now: Instant) {
+        const LIMIT: u64 = 2560 * 1024 * 1024;
+        const GROWTH: u64 = 1024 * 1024 * 1024;
+        let bytes = system::commit_bytes();
+        if bytes == 0 {
+            return;
+        }
+        let low = {
+            let mut samples = self.mem_samples.borrow_mut();
+            samples.push_back((now, bytes));
+            while samples
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(30))
+            {
+                samples.pop_front();
+            }
+            samples.iter().map(|(_, b)| *b).min().unwrap_or(bytes)
+        };
+        if bytes < LIMIT || bytes.saturating_sub(low) < GROWTH {
+            return;
+        }
+        if self
+            .mem_guard_at
+            .get()
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(20))
+        {
+            return;
+        }
+        self.mem_guard_at.set(Some(now));
+        self.mem_samples.borrow_mut().clear();
+        let index = self.active.get();
+        let original = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(index) else { return };
+            let Some(url) = tab.webview.as_ref().and_then(|w| w.url()) else {
+                return;
+            };
+            if !matches!(url.scheme(), "http" | "https" | "file") {
+                return;
+            }
+            url.to_string()
+        };
+        let gb = bytes as f64 / 1_073_741_824.0;
+        warn!("Memory guard: {gb:.1} GB and climbing fast, stopping {original}");
+        let reason = format!(
+            "This page used too much memory ({gb:.1} GB and climbing), so Lumox stopped it before it could take the other tabs down with it."
+        );
+        let page = self.new_webview(extra_pages::crash_page(&original, &reason));
+        // Dropping the old page frees what it held.
+        self.tabs.borrow_mut()[index].webview = Some(page);
+        self.active.set(usize::MAX);
+        self.activate(index);
+        self.window.request_redraw();
     }
 
     /// Periodic work: freezer rules, cleaner counters, CPU priority.
@@ -5736,6 +5800,8 @@ impl ApplicationHandler<WakerEvent> for App {
             smooth_point: Cell::new(Point2D::zero()),
             lists_pending: Cell::new(false),
             last_metrics: Cell::new(None),
+            mem_samples: RefCell::new(std::collections::VecDeque::new()),
+            mem_guard_at: Cell::new(None),
             applied_cpu_cap: Cell::new(None),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),

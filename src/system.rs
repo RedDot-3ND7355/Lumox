@@ -56,6 +56,31 @@ pub fn memory_bytes() -> u64 {
     }
 }
 
+/// Memory Lumox has committed (private bytes): what runs out first when a
+/// page allocates without end.
+pub fn commit_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: as in memory_bytes.
+        unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+                return counters.PagefileUsage as u64;
+            }
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Total CPU time Lumox has used so far (kernel + user), in seconds.
 pub fn cpu_seconds() -> f64 {
     #[cfg(windows)]
