@@ -544,6 +544,9 @@ struct Lumox {
     tab_usage: Rc<RefCell<HashMap<u64, ui::TabUsage>>>,
     /// A page screenshot for the eyedropper: (width, height, RGBA).
     color_shot: Rc<RefCell<Option<(usize, usize, Vec<u8>)>>>,
+    /// The frame (its origin) whose card or sign-in field was reported last;
+    /// None: the top page's.
+    fill_target: RefCell<Option<String>>,
     /// Windows Hello's answer for a card fill: (card index, result).
     hello_result: Arc<Mutex<Option<(usize, system::Hello)>>>,
     /// Find in page: the answer from the page ("3/12").
@@ -992,6 +995,8 @@ impl Lumox {
 
     /// Fill a saved login into the page's sign-in form (https only).
     fn autofill(&self, webview: &WebView) {
+        // A new page: fields reported from an old page's frames are gone.
+        *self.fill_target.borrow_mut() = None;
         // Saved cards: watch for checkout fields getting focus.
         if self.settings.borrow().autofill
             && storage::mode() != storage::Mode::Guest
@@ -1012,7 +1017,13 @@ impl Lumox {
         if !self.settings.borrow().autofill || storage::mode() == storage::Mode::Guest {
             return Vec::new();
         }
-        let Some(url) = webview.url() else {
+        // A sign-in field in a frame: that frame's site's logins.
+        let target = self.fill_target.borrow().clone();
+        let Some(url) = target
+            .as_deref()
+            .and_then(|o| Url::parse(o).ok())
+            .or_else(|| webview.url())
+        else {
             return Vec::new();
         };
         if url.scheme() != "https" {
@@ -1065,7 +1076,21 @@ impl Lumox {
                 serde_json::to_string(&format!("{:02}", card.exp_month)).unwrap_or_default(),
                 serde_json::to_string(&card.exp_year.to_string()).unwrap_or_default(),
             ];
-            webview.evaluate_javascript(format!("{CARD_FILL_JS}({})", args.join(",")), |_| {});
+            match self.fill_target.borrow().clone() {
+                Some(origin) => self.deliver_to_frame(
+                    &webview,
+                    &origin,
+                    serde_json::json!({
+                        "__lumoxFill": "card",
+                        "n": card.name,
+                        "num": card.number,
+                        "m": format!("{:02}", card.exp_month),
+                        "y": card.exp_year.to_string(),
+                    }),
+                ),
+                None => webview
+                    .evaluate_javascript(format!("{CARD_FILL_JS}({})", args.join(",")), |_| {}),
+            }
         }
         if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
             chrome.close_cards();
@@ -1094,11 +1119,77 @@ impl Lumox {
             serde_json::to_string(user).unwrap_or_default(),
             serde_json::to_string(pass).unwrap_or_default(),
         );
+        if let Some(origin) = self.fill_target.borrow().clone() {
+            self.deliver_to_frame(
+                webview,
+                &origin,
+                serde_json::json!({ "__lumoxFill": "login", "u": user, "p": pass }),
+            );
+            return;
+        }
         webview.evaluate_javascript(format!("{AUTOFILL_JS}({u},{p})"), |_| {});
     }
 
     /// The page found an empty sign-in field (see AUTOFILL_WATCH_JS): fill the
     /// only login, or offer a picker when there are several.
+    /// Where a reported card or sign-in field is, and which frame it's in.
+    /// A field in a frame (`frame=1`) gives its frame's origin: Lumox will
+    /// only send details to that origin, and only when it may have them (a
+    /// payment provider or the page's own site for cards; logins are looked
+    /// up for that origin). Its position is relative to the frame, so the
+    /// picker opens at the pointer instead. None: ignore the report.
+    fn reported_field(
+        &self,
+        webview: &WebView,
+        pairs: &HashMap<String, String>,
+        card: bool,
+    ) -> Option<egui::Rect> {
+        let num = |k: &str| {
+            pairs
+                .get(k)
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        };
+        if pairs.get("frame").map(String::as_str) != Some("1") {
+            *self.fill_target.borrow_mut() = None;
+            return Some(egui::Rect::from_min_size(
+                egui::pos2(num("x"), num("y")),
+                egui::vec2(num("w"), num("h")),
+            ));
+        }
+        let origin = Url::parse(pairs.get("origin")?).ok()?;
+        if origin.scheme() != "https" {
+            return None;
+        }
+        let host = origin.host_str()?.to_ascii_lowercase();
+        let page_host = webview.url()?.host_str()?.to_ascii_lowercase();
+        if card && !payment_frame_ok(&host, &page_host) {
+            info!("Card field in a frame from {host} on {page_host}: not a known payment provider");
+            return None;
+        }
+        let origin = origin.origin().ascii_serialization();
+        *self.fill_target.borrow_mut() = Some(origin);
+        let (px, py) = self.chrome.try_borrow().ok()?.pointer_in_page()?;
+        Some(egui::Rect::from_min_size(
+            egui::pos2(px - 40.0, py - 14.0),
+            egui::vec2(260.0, 28.0),
+        ))
+    }
+
+    /// Send fill details to the frame that reported the field, and only to
+    /// frames of its origin (the browser enforces postMessage's target).
+    fn deliver_to_frame(&self, webview: &WebView, origin: &str, message: serde_json::Value) {
+        let origin = serde_json::to_string(origin).unwrap_or_default();
+        let message = message.to_string();
+        webview.evaluate_javascript(
+            format!(
+                "(function(o,m){{function walk(w){{for(var i=0;i<w.length;i++){{var f=w[i];\
+try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);}})({origin},{message})"
+            ),
+            |_| {},
+        );
+    }
+
     fn sign_in_field(&self, webview: &WebView, field: egui::Rect) {
         let logins = self.logins_for(webview);
         match logins.len() {
@@ -5388,16 +5479,9 @@ impl WebViewDelegate for Lumox {
                     request.url.as_url().query_pairs().into_owned().collect();
                 let response = WebResourceResponse::new(request.url.as_url().clone());
                 load.intercept(response).cancel();
-                let num = |k: &str| {
-                    pairs
-                        .get(k)
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(0.0)
+                let Some(field) = self.reported_field(&webview, &pairs, true) else {
+                    return;
                 };
-                let field = egui::Rect::from_min_size(
-                    egui::pos2(num("x"), num("y")),
-                    egui::vec2(num("w"), num("h")),
-                );
                 let (faces, has_pin) = {
                     let vault = self.vault.borrow();
                     (
@@ -5423,16 +5507,9 @@ impl WebViewDelegate for Lumox {
                     request.url.as_url().query_pairs().into_owned().collect();
                 let response = WebResourceResponse::new(request.url.as_url().clone());
                 load.intercept(response).cancel();
-                let num = |k: &str| {
-                    pairs
-                        .get(k)
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(0.0)
+                let Some(field) = self.reported_field(&webview, &pairs, false) else {
+                    return;
                 };
-                let field = egui::Rect::from_min_size(
-                    egui::pos2(num("x"), num("y")),
-                    egui::vec2(num("w"), num("h")),
-                );
                 self.sign_in_field(&webview, field);
                 return;
             }
@@ -5748,6 +5825,7 @@ impl ApplicationHandler<WakerEvent> for App {
             saved_session: RefCell::new(Vec::new()),
             find_result: Rc::new(RefCell::new(None)),
             hello_result: Arc::new(Mutex::new(None)),
+            fill_target: RefCell::new(None),
             tab_usage: Rc::new(RefCell::new(HashMap::new())),
             color_shot: Rc::new(RefCell::new(None)),
             scroll_memory: Rc::new(RefCell::new(HashMap::new())),
@@ -5918,9 +5996,11 @@ impl ApplicationHandler<WakerEvent> for App {
 /// Fill a sign-in form: `(username, password)`, with a violet ring on each
 /// filled field. Fields the user already typed in are left alone. A step
 /// that only asks for the username (two-step sign-ins) gets just that.
-const AUTOFILL_JS: &str = r#"(function(u,p){
+pub(crate) const AUTOFILL_JS: &str = r#"(function(u,p){
 function ring(el){el.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';}
-function put(el,v){el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));ring(el);}
+function setv(el,v){var pr=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:el.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;
+var d=Object.getOwnPropertyDescriptor(pr,'value');if(d&&d.set)d.set.call(el,v);else el.value=v;}
+function put(el,v){setv(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));ring(el);}
 function shown(el){var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}
 var pw=[].slice.call(document.querySelectorAll('input[type=password]')).filter(shown)[0];
 var inputs=[].slice.call(document.querySelectorAll('input')).filter(shown);
@@ -5958,6 +6038,45 @@ new Image().src='https://lumox.internal/zap?host='+encodeURIComponent(location.h
 function key(e){if(e.key==='Escape'){e.preventDefault();stop();}}
 document.addEventListener('mousemove',move,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);})()"#;
 
+/// Payment providers whose card-field frames Lumox may fill.
+const PAYMENT_HOSTS: &[&str] = &[
+    "stripe.com",
+    "braintreegateway.com",
+    "braintree-api.com",
+    "adyen.com",
+    "adyenpayments.com",
+    "paypal.com",
+    "shopifycs.com",
+    "shopify.com",
+    "squareup.com",
+    "squarecdn.com",
+    "checkout.com",
+    "recurly.com",
+    "chargebee.com",
+    "worldpay.com",
+    "authorize.net",
+    "mollie.com",
+    "klarna.com",
+    "paddle.com",
+    "razorpay.com",
+    "2checkout.com",
+    "bluesnap.com",
+    "globalpay.com",
+    "cybersource.com",
+];
+
+/// May a card be filled into a frame from `frame_host` on a page at
+/// `page_host`? The page's own site (and its subdomains), or a known
+/// payment provider.
+fn payment_frame_ok(frame_host: &str, page_host: &str) -> bool {
+    let under = |host: &str, domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let site = |h: &str| {
+        let parts: Vec<&str> = h.trim_start_matches("www.").split('.').collect();
+        parts[parts.len().saturating_sub(2)..].join(".")
+    };
+    PAYMENT_HOSTS.iter().any(|d| under(frame_host, d)) || site(frame_host) == site(page_host)
+}
+
 /// Tells Lumox when an empty card-number field (or a card-name field next to
 /// one) gets focus on a checkout page, and where it is.
 const CARD_WATCH_JS: &str = r#"(function(){if(window.__lumoxCards)return;window.__lumoxCards=1;
@@ -5967,17 +6086,19 @@ var r=f.getBoundingClientRect();new Image().src='https://lumox.internal/ccfield?
 
 /// Fill a checkout form with a card: `(name, number, "MM", "YYYY")`. Handles one
 /// expiry field ("MM / YY") or month and year fields/menus. Never the CVC.
-const CARD_FILL_JS: &str = r#"(function(n,num,m,y){
+pub(crate) const CARD_FILL_JS: &str = r#"(function(n,num,m,y){
+function setv(el,v){var pr=el.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;
+var d=Object.getOwnPropertyDescriptor(pr,'value');if(d&&d.set)d.set.call(el,v);else el.value=v;}
 function put(el,v){if(!el||el.value&&el.tagName!=='SELECT')return;
 if(el.tagName==='SELECT'){for(var i=0;i<el.options.length;i++){var o=el.options[i];
-if(o.value==v||o.text.trim()==v||parseInt(o.value,10)==parseInt(v,10)||parseInt(o.text,10)==parseInt(v,10)){el.value=o.value;break;}}}
-else el.value=v;
+if(o.value==v||o.text.trim()==v||parseInt(o.value,10)==parseInt(v,10)||parseInt(o.text,10)==parseInt(v,10)){setv(el,o.value);break;}}}
+else setv(el,v);
 el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
 el.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';}
 function q(s){return document.querySelector(s);}
 put(q('[autocomplete=cc-name],[name*=cardholder i],[name*=ccname i],[id*=cardholder i],[name*=nameoncard i]'),n);
-put(q('[autocomplete=cc-number],[name*=cardnumber i],[name*=card_number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i]'),num);
-var exp=q('[autocomplete=cc-exp],[name*=expiry i]:not([name*=month i]):not([name*=year i]),[name*=exp-date i],[id*=expiry i]');
+put(q('[autocomplete=cc-number],[name*=cardnumber i],[name*=card_number i],[name*=card-number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i],[data-fieldtype=encryptedCardNumber]'),num);
+var exp=q('[autocomplete=cc-exp],[name*=expiry i]:not([name*=month i]):not([name*=year i]),[name*=exp-date i],[name=expiration],[id*=expiry i],[data-fieldtype=encryptedExpiryDate]');
 if(exp&&exp.tagName!=='SELECT'){put(exp,m+' / '+y.slice(-2));}
 else{put(q('[autocomplete=cc-exp-month],[name*=month i],[id*=month i]'),m);
 var ye=q('[autocomplete=cc-exp-year],[name*=year i],[id*=year i]');

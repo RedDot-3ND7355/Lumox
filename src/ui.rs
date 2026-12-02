@@ -777,6 +777,12 @@ impl Chrome {
         self.egui.egui_ctx.input(|i| i.time)
     }
 
+    /// The pointer, relative to the web page's top-left (logical px).
+    pub fn pointer_in_page(&self) -> Option<(f32, f32)> {
+        let p = self.egui.egui_ctx.input(|i| i.pointer.latest_pos())?;
+        Some((p.x - self.content_rect.min.x, p.y - self.content_rect.min.y))
+    }
+
     /// Top-left corner of the web page, in logical px.
     pub fn content_origin(&self) -> (f32, f32) {
         (self.content_rect.min.x, self.content_rect.min.y)

@@ -58,6 +58,13 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         TRACK_SHIMS.to_string(),
         VIDEO_SAVER.to_string(),
     ];
+    if s.autofill {
+        out.push(
+            FRAME_AUTOFILL
+                .replace("__CARD_FILL__", crate::CARD_FILL_JS)
+                .replace("__LOGIN_FILL__", crate::AUTOFILL_JS),
+        );
+    }
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
     }
@@ -530,6 +537,41 @@ const ICE_SERVERS: &str = r#"(function () {
   }
   window.RTCPeerConnection = Wrapped;
   if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
+})();"#;
+
+/// Autofill inside frames (Stripe, Braintree, Adyen… put card fields in a
+/// frame of their own; some sign-ins too). Lumox's own fill scripts only
+/// reach the top page, so in frames this reports focused card and sign-in
+/// fields, with the frame's origin, and fills them when Lumox sends the
+/// details. Lumox sends them only to that origin (postMessage's target
+/// origin), after it has checked it: a payment provider or the page's own
+/// site for cards, the saved login's site for passwords.
+const FRAME_AUTOFILL: &str = r#"(function () {
+  if (window === window.top || window.__lumoxFrameFill) return;
+  window.__lumoxFrameFill = true;
+  var CARD = '[autocomplete=cc-number],[autocomplete=cc-name],[autocomplete=cc-exp],[name*=cardnumber i],[name*=card_number i],[name*=card-number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i],[data-fieldtype=encryptedCardNumber]';
+  var LOGIN = 'input[type=password],input[autocomplete~=username],input[type=email],input[name*=user i],input[name*=login i]';
+  function report(kind, f) {
+    var r = f.getBoundingClientRect();
+    new Image().src = 'https://lumox.internal/' + kind + '?frame=1&origin=' + encodeURIComponent(location.origin) +
+      '&x=' + r.left + '&y=' + r.top + '&w=' + r.width + '&h=' + r.height + '&t=' + Date.now();
+  }
+  document.addEventListener('focusin', function (e) {
+    var f = e.target;
+    if (!f || !f.matches || f.value) return;
+    if (f.matches(CARD)) report('ccfield', f);
+    else if (f.matches(LOGIN)) report('pwfield', f);
+  }, true);
+  var cardFill = __CARD_FILL__;
+  var loginFill = __LOGIN_FILL__;
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (e.source !== window.top || !d || typeof d !== 'object' || !d.__lumoxFill) return;
+    try {
+      if (d.__lumoxFill === 'card') cardFill(d.n, d.num, d.m, d.y);
+      else if (d.__lumoxFill === 'login') loginFill(d.u, d.p);
+    } catch (err) {}
+  });
 })();"#;
 
 /// Servo decodes every <video> on a page at once, in full (GitHub's home page
