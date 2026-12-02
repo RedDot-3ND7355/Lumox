@@ -255,7 +255,19 @@ pub fn horizontal(
         slot_left[i] = x;
         x += gap_after(widths[i]);
     }
-    let strip_w = (x - start.x - GAP).max(0.0).min(avail);
+    let target_strip = (x - start.x - GAP).max(0.0).min(avail);
+    // When a tab closes, the strip (and the "+" after it) slides in instead
+    // of jumping, so the tabs and the indicator settling back stay visible.
+    // Growing follows the new tab's own grow-in exactly.
+    let strip_w = spring_value(
+        &ctx,
+        Id::new("lumox_strip_w"),
+        target_strip,
+        0.45,
+        target_strip,
+    )
+    .max(target_strip)
+    .min(avail);
     let (strip, _) = ui.allocate_exact_size(vec2(strip_w, TAB_H), Sense::hover());
     // Safety net: nothing of the strip ever draws past its room.
     let old_clip = ui.clip_rect();
