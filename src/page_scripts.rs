@@ -263,8 +263,13 @@ const PASSWORD_CAPTURE: &str = r#"(function () {
       var t = (inputs[i].type || 'text').toLowerCase();
       if ((t === 'text' || t === 'email' || t === 'tel') && inputs[i].value) { user = inputs[i].value; break; }
     }
-    window.__lumoxPending = JSON.stringify({ site: location.hostname, user: user, pass: pw.value });
-    new Image().src = 'https://lumox.internal/pw?t=' + Date.now();
+    // The details go in the request itself (Lumox intercepts it; it never
+    // leaves the PC): sign-ins usually navigate away at once, and a page
+    // variable would be gone before Lumox could read it.
+    if (window.__lumoxPwSent === pw.value + '\u0000' + user) return;
+    window.__lumoxPwSent = pw.value + '\u0000' + user;
+    new Image().src = 'https://lumox.internal/pw?s=' + encodeURIComponent(location.hostname) +
+      '&u=' + encodeURIComponent(user) + '&p=' + encodeURIComponent(pw.value) + '&t=' + Date.now();
   }
   document.addEventListener('submit', function (e) { grab(e.target); }, true);
   document.addEventListener('click', function (e) {

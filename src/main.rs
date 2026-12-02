@@ -5514,8 +5514,34 @@ impl WebViewDelegate for Lumox {
                 return;
             }
             if request.url.as_url().path() == "/pw" {
+                let pairs: HashMap<String, String> =
+                    request.url.as_url().query_pairs().into_owned().collect();
                 let response = WebResourceResponse::new(request.url.as_url().clone());
                 load.intercept(response).cancel();
+                if let (Some(site), Some(pass)) = (pairs.get("s"), pairs.get("p")) {
+                    // Only for the page's own site (a page can't offer to save
+                    // a login for another one).
+                    let page_host = webview
+                        .url()
+                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                        .unwrap_or_default();
+                    let site_l = site.to_ascii_lowercase();
+                    let related = !page_host.is_empty()
+                        && (page_host == site_l
+                            || page_host.ends_with(&format!(".{site_l}"))
+                            || site_l.ends_with(&format!(".{page_host}")));
+                    if related && !pass.is_empty() {
+                        let json = serde_json::json!({
+                            "site": site,
+                            "user": pairs.get("u").cloned().unwrap_or_default(),
+                            "pass": pass,
+                        })
+                        .to_string();
+                        self.pw_queue.borrow_mut().push((webview.clone(), json));
+                        self.window.request_redraw();
+                    }
+                    return;
+                }
                 let queue = self.pw_queue.clone();
                 let page = webview.clone();
                 webview.evaluate_javascript(
