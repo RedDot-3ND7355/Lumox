@@ -253,8 +253,19 @@ const ZAPPED: &str = r#"(function () {
 const PASSWORD_CAPTURE: &str = r#"(function () {
   if (window.__lumoxPw) return;
   window.__lumoxPw = true;
-  function grab(scope) {
-    scope = scope || document;
+  // Told to Lumox through the console (Lumox takes these messages; they
+  // never show in DevTools or leave the PC). A console message goes out at
+  // once, even when the sign-in navigates away straight after; an image
+  // request was cancelled with the page.
+  var send = console.debug.bind(console);
+  var sent = '';
+  function tell(kind, data) {
+    var text = kind + ':' + JSON.stringify(data);
+    if (text === sent) return;
+    sent = text;
+    try { send('__lumox_dt__:' + text); } catch (e) {}
+  }
+  function login(scope) {
     var pw = scope.querySelector ? scope.querySelector('input[type=password]') : null;
     if (!pw || !pw.value) return;
     var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
@@ -263,21 +274,40 @@ const PASSWORD_CAPTURE: &str = r#"(function () {
       var t = (inputs[i].type || 'text').toLowerCase();
       if ((t === 'text' || t === 'email' || t === 'tel') && inputs[i].value) { user = inputs[i].value; break; }
     }
-    // The details go in the request itself (Lumox intercepts it; it never
-    // leaves the PC): sign-ins usually navigate away at once, and a page
-    // variable would be gone before Lumox could read it.
-    if (window.__lumoxPwSent === pw.value + '\u0000' + user) return;
-    window.__lumoxPwSent = pw.value + '\u0000' + user;
-    new Image().src = 'https://lumox.internal/pw?s=' + encodeURIComponent(location.hostname) +
-      '&u=' + encodeURIComponent(user) + '&p=' + encodeURIComponent(pw.value) + '&t=' + Date.now();
+    tell('pw', { s: location.hostname, u: user, p: pw.value });
+  }
+  function card(scope) {
+    function q(sel) { return scope.querySelector ? scope.querySelector(sel) : null; }
+    var num = q('[autocomplete=cc-number],[name*=cardnumber i],[name*=card_number i],[name*=card-number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i]');
+    if (!num || !num.value) return;
+    var digits = num.value.replace(/[\s-]/g, '');
+    if (!/^\d{12,19}$/.test(digits)) return;
+    var nameEl = q('[autocomplete=cc-name],[name*=cardholder i],[name*=ccname i],[id*=cardholder i],[name*=nameoncard i]');
+    var m = '', y = '';
+    var exp = q('[autocomplete=cc-exp],[name*=expiry i]:not([name*=month i]):not([name*=year i]),[name*=exp-date i],[name=expiration],[id*=expiry i]');
+    if (exp && exp.tagName !== 'SELECT' && exp.value) {
+      var parts = exp.value.split(/\s*[\/\-]\s*|\s+/);
+      m = parts[0] || ''; y = parts[1] || '';
+    } else {
+      var me = q('[autocomplete=cc-exp-month],[name*=month i],[id*=month i]');
+      var ye = q('[autocomplete=cc-exp-year],[name*=year i],[id*=year i]');
+      m = me ? me.value : ''; y = ye ? ye.value : '';
+    }
+    tell('card', { s: location.hostname, n: nameEl ? nameEl.value : '', num: digits, m: m, y: y });
+  }
+  function grab(scope) {
+    scope = scope || document;
+    login(scope);
+    card(scope);
   }
   document.addEventListener('submit', function (e) { grab(e.target); }, true);
   document.addEventListener('click', function (e) {
-    var b = e.target && e.target.closest && e.target.closest('button, input[type=submit]');
+    var b = e.target && e.target.closest && e.target.closest('button, input[type=submit], [role=button]');
     if (b) grab(b.form || b.closest('form') || document);
   }, true);
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && e.target && e.target.type === 'password') grab(e.target.form || document);
+    var t = e.target;
+    if (e.key === 'Enter' && t && t.tagName === 'INPUT') grab(t.form || document);
   }, true);
 })();"#;
 

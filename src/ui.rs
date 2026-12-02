@@ -174,6 +174,8 @@ pub enum Command {
     CardSetPin(usize, String),
     /// Save (or update) a login from a sign-in form: site, username, password.
     SavePassword(String, String, String),
+    /// Save a card from a checkout form.
+    SaveCard(crate::vault::Card),
     /// Find in page.
     OpenFind,
     /// (query, direction: 0 = new search from the top, 1 = next, -1 = previous).
@@ -624,6 +626,12 @@ impl Chrome {
     }
 
     /// A sign-in form was sent: offer to save (or update) its password.
+    /// "Save card?" after a checkout form was sent.
+    pub fn offer_card_save(&mut self, card: crate::vault::Card, time: f64) {
+        let anchor = pos2(self.star_anchor.x - 340.0, self.star_anchor.y);
+        self.popovers.open(Popover::SaveCard(card), anchor, time);
+    }
+
     pub fn offer_password(
         &mut self,
         site: String,

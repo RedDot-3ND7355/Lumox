@@ -1132,6 +1132,91 @@ impl Lumox {
 
     /// The page found an empty sign-in field (see AUTOFILL_WATCH_JS): fill the
     /// only login, or offer a picker when there are several.
+    /// Is `site` (as a page reported it) the page's own site?
+    fn own_site(webview: &WebView, site: &str) -> bool {
+        let page = webview
+            .url()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let site = site.to_ascii_lowercase();
+        !page.is_empty()
+            && (page == site
+                || page.ends_with(&format!(".{site}"))
+                || site.ends_with(&format!(".{page}")))
+    }
+
+    /// A sign-in form was sent: offer to save (or update) the login.
+    fn captured_login(&self, webview: &WebView, json: &str) {
+        if !self.settings.borrow().offer_passwords || storage::mode() != storage::Mode::Normal {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let (site, pass) = (get("s"), get("p"));
+        if pass.is_empty() || !Self::own_site(webview, &site) {
+            return;
+        }
+        let json = serde_json::json!({ "site": site, "user": get("u"), "pass": pass }).to_string();
+        self.pw_queue.borrow_mut().push((webview.clone(), json));
+        self.window.request_redraw();
+    }
+
+    /// A checkout form was sent with a card that isn't saved: offer to save
+    /// it (never the security code, which the page never reports).
+    fn captured_card(&self, webview: &WebView, json: &str) {
+        if !self.settings.borrow().offer_passwords || storage::mode() != storage::Mode::Normal {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        let get = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        if !Self::own_site(webview, &get("s"))
+            || webview.url().is_none_or(|u| u.scheme() != "https")
+        {
+            return;
+        }
+        let number: String = get("num").chars().filter(|c| c.is_ascii_digit()).collect();
+        if !vault::card_number_ok(&number)
+            || self
+                .vault
+                .borrow()
+                .cards()
+                .iter()
+                .any(|c| c.number == number)
+        {
+            return;
+        }
+        let month = get("m").trim_start_matches('0').parse::<u8>().unwrap_or(0);
+        let year = match get("y").parse::<u16>().unwrap_or(0) {
+            y if y < 100 => 2000 + y,
+            y => y,
+        };
+        if !(1..=12).contains(&month) || !(2000..=2100).contains(&year) {
+            return;
+        }
+        let card = vault::Card {
+            name: get("n"),
+            number,
+            exp_month: month,
+            exp_year: year,
+            nickname: String::new(),
+        };
+        if let Ok(mut chrome) = self.chrome.try_borrow_mut() {
+            let time = chrome.time();
+            chrome.offer_card_save(card, time);
+        }
+        self.window.request_redraw();
+    }
+
     /// Where a reported card or sign-in field is, and which frame it's in.
     /// A field in a frame (`frame=1`) gives its frame's origin: Lumox will
     /// only send details to that origin, and only when it may have them (a
@@ -1824,6 +1909,15 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
 
     /// Messages Lumox's page scripts send through the console.
     fn dev_signal(&self, webview: &WebView, signal: &str) {
+        // A sign-in or checkout form was sent (see page_scripts' capture).
+        if let Some(json) = signal.strip_prefix("pw:") {
+            self.captured_login(webview, json);
+            return;
+        }
+        if let Some(json) = signal.strip_prefix("card:") {
+            self.captured_card(webview, json);
+            return;
+        }
         if let Some(json) = signal.strip_prefix("shot:") {
             // Only the area picker Lumox opened may take a screenshot.
             if !self.shot_armed.replace(false) {
@@ -3540,6 +3634,12 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
             Command::SplitTab(index) => self.open_split(index),
             Command::MoveTab(from, to) => self.move_tab(from, to),
+            Command::SaveCard(card) => {
+                let mut vault = self.vault.borrow_mut();
+                if !vault.cards().iter().any(|c| c.number == card.number) {
+                    vault.add_card(card);
+                }
+            }
             Command::SavePassword(site, username, password) => {
                 let mut vault = self.vault.borrow_mut();
                 let existing = vault

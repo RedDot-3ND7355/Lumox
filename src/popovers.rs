@@ -53,6 +53,8 @@ pub enum Popover {
     Profile {
         adding: Option<String>,
     },
+    /// "Save card?" after a checkout form was sent.
+    SaveCard(crate::vault::Card),
     /// "Save password?" after a sign-in form was sent.
     SavePassword {
         site: String,
@@ -132,6 +134,7 @@ impl Popovers {
             Popover::Bookmark { .. } => 250.0,
             Popover::Downloads => 300.0,
             Popover::SavePassword { .. } => 214.0,
+            Popover::SaveCard(_) => 214.0,
             Popover::Profile { adding } => {
                 let n = crate::storage::profile_book().profiles.len() as f32;
                 200.0 + n * 46.0 + if adding.is_some() { 52.0 } else { 0.0 } + 40.0
@@ -826,6 +829,102 @@ impl Popovers {
                             close = true;
                         }
                         if pages::ghost_pill(ui, never, "lumox_pw_never", "Not now", true).clicked()
+                        {
+                            close = true;
+                        }
+                    }
+                    Some(Popover::SaveCard(card)) => {
+                        let badge = Rect::from_min_size(inner.min, vec2(40.0, 40.0));
+                        let violet = Color32::from_rgb(139, 92, 246);
+                        let g = egui::epaint::Shadow {
+                            offset: [0, 0],
+                            blur: 18,
+                            spread: 0,
+                            color: crate::ui::with_alpha(violet, 90),
+                        };
+                        painter.add(g.as_shape(badge, 12u8));
+                        painter.rect_filled(
+                            badge,
+                            CornerRadius::same(12),
+                            crate::ui::with_alpha(violet, 40),
+                        );
+                        // A small card.
+                        let c = badge.center();
+                        let cardr = Rect::from_center_size(c, vec2(20.0, 14.0));
+                        let ink = Color32::from_rgb(221, 214, 254);
+                        painter.rect_stroke(
+                            cardr,
+                            CornerRadius::same(3),
+                            Stroke::new(1.6_f32, ink),
+                            StrokeKind::Middle,
+                        );
+                        painter.line_segment(
+                            [
+                                cardr.left_top() + vec2(0.0, 4.5),
+                                cardr.right_top() + vec2(0.0, 4.5),
+                            ],
+                            Stroke::new(1.6_f32, ink),
+                        );
+                        painter.text(
+                            pos2(badge.right() + 14.0, badge.top() + 2.0),
+                            Align2::LEFT_TOP,
+                            "Save card?",
+                            FontId::new(15.0, semibold()),
+                            PAGE_TEXT,
+                        );
+                        painter.text(
+                            pos2(badge.right() + 14.0, badge.top() + 24.0),
+                            Align2::LEFT_TOP,
+                            "Encrypted with your Windows account",
+                            FontId::proportional(11.5),
+                            MUTED,
+                        );
+                        let row = |y: f32, label: &str, value: &str| {
+                            painter.text(
+                                pos2(inner.left(), y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::monospace(11.0),
+                                LABEL,
+                            );
+                            painter.text(
+                                pos2(inner.left() + 90.0, y),
+                                Align2::LEFT_CENTER,
+                                value,
+                                FontId::proportional(13.5),
+                                PAGE_TEXT,
+                            );
+                        };
+                        row(
+                            inner.top() + 66.0,
+                            "CARD",
+                            &format!(
+                                "•••• {}  ·  {:02}/{:02}",
+                                card.last4(),
+                                card.exp_month,
+                                card.exp_year % 100
+                            ),
+                        );
+                        row(
+                            inner.top() + 94.0,
+                            "NAME",
+                            if card.name.is_empty() {
+                                "(none)"
+                            } else {
+                                card.name.as_str()
+                            },
+                        );
+                        let y = inner.bottom() - 38.0;
+                        let save =
+                            Rect::from_min_size(pos2(inner.right() - 96.0, y), vec2(96.0, 38.0));
+                        let never =
+                            Rect::from_min_size(pos2(save.left() - 106.0, y), vec2(96.0, 38.0));
+                        if pages::white_pill(ui, save, "lumox_card_save", "Save").clicked() {
+                            commands.push(Command::SaveCard(card.clone()));
+                            close = true;
+                        }
+                        if pages::ghost_pill(ui, never, "lumox_card_never", "Not now", true)
+                            .clicked()
                         {
                             close = true;
                         }
