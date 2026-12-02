@@ -121,13 +121,28 @@ pub fn fetch(host: &str, port: u16) -> Result<CertReport, String> {
         .map_err(|_| "That isn't a valid host name".to_string())?;
     let mut conn =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
-    let addr = (bare.as_str(), port)
+    // Every address the name has, IPv4 first: an IPv6 address on a network
+    // without IPv6 would only time out.
+    let mut addrs: Vec<std::net::SocketAddr> = (bare.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("Couldn't find {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Couldn't find {host}"))?;
-    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
-        .map_err(|e| format!("Couldn't connect to {host}: {e}"))?;
+        .collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    if addrs.is_empty() {
+        return Err(format!("Couldn't find {host}"));
+    }
+    let mut last = String::new();
+    let mut sock = None;
+    for addr in addrs.iter().take(6) {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(4)) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let mut sock = sock.ok_or_else(|| format!("Couldn't connect to {host}: {last}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(6)));
     while conn.is_handshaking() {

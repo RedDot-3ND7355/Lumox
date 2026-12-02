@@ -1068,6 +1068,7 @@ impl Popovers {
                         &mut self.cert_sel,
                         &mut self.cert_note,
                         time,
+                        commands,
                     );
                     self.cert_height = h;
                     if closed {
@@ -1175,6 +1176,7 @@ fn cert_panel(
     sel: &mut usize,
     note: &mut Option<String>,
     time: f64,
+    commands: &mut Vec<Command>,
 ) -> (f32, bool) {
     use crate::certview::{date, span, verdict, CertState};
     let mut closed = false;
@@ -1342,6 +1344,34 @@ fn cert_panel(
                 MUTED,
             );
             y += 80.0;
+        }
+        if matches!(site.cert, Some(CertState::Failed(_))) {
+            let font = FontId::proportional(12.5);
+            let bw = painter
+                .layout_no_wrap("Try again".into(), font.clone(), PAGE_TEXT)
+                .size()
+                .x
+                + 28.0;
+            let b = Rect::from_min_size(pos2(inner.right() - bw, y), vec2(bw, 32.0));
+            let r = ui.interact(b, Id::new("lumox_cert_retry"), Sense::click());
+            painter.rect(
+                b,
+                CornerRadius::same(16),
+                Color32::from_white_alpha(if r.hovered() { 20 } else { 10 }),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                "Try again",
+                font,
+                PAGE_TEXT,
+            );
+            if r.clicked() {
+                commands.push(Command::RetryCertificate);
+            }
+            y += 32.0 + 14.0;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             closed = true;

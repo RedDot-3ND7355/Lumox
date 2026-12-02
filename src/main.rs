@@ -3936,6 +3936,16 @@ impl Lumox {
                     waker();
                 });
             }
+            Command::RetryCertificate => {
+                if let Some(url) = self.active_webview().and_then(|w| w.url()) {
+                    if let Some(host) = url.host_str() {
+                        self.cert_cache
+                            .borrow_mut()
+                            .remove(&(host.to_string(), url.port().unwrap_or(443)));
+                    }
+                }
+                self.refresh_site_popover();
+            }
             Command::InstallPendingScript => {
                 if let Some(entry) = self.pending_script.borrow_mut().take() {
                     let name = entry.name.clone();

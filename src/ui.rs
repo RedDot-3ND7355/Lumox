@@ -107,6 +107,8 @@ pub enum Command {
     FocusTabKey(u64),
     /// Close the tab with this key (the page called window.close()).
     CloseTabKey(u64),
+    /// Read the site's certificate again (the viewer's "Try again").
+    RetryCertificate,
     /// Install the user script offered on a toast.
     InstallPendingScript,
     /// The pointer rests on this frozen tab: start loading it in the background.
