@@ -6081,7 +6081,7 @@ fn payment_frame_ok(frame_host: &str, page_host: &str) -> bool {
 /// one) gets focus on a checkout page, and where it is.
 const CARD_WATCH_JS: &str = r#"(function(){if(window.__lumoxCards)return;window.__lumoxCards=1;
 var SEL='[autocomplete=cc-number],[autocomplete=cc-name],[name*=cardnumber i],[name*=card_number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i],[name*=cardholder i]';
-document.addEventListener('focusin',function(e){var f=e.target;if(!f||!f.matches||!f.matches(SEL)||f.value)return;
+document.addEventListener('focusin',function(e){var f=e.target;if(!f||!f.matches||!f.matches(SEL)||f.value)return;window.__lumoxCardField=f;
 var r=f.getBoundingClientRect();new Image().src='https://lumox.internal/ccfield?x='+r.left+'&y='+r.top+'&w='+r.width+'&h='+r.height+'&t='+Date.now();},true);})()"#;
 
 /// Fill a checkout form with a card: `(name, number, "MM", "YYYY")`. Handles one
@@ -6095,7 +6095,8 @@ if(o.value==v||o.text.trim()==v||parseInt(o.value,10)==parseInt(v,10)||parseInt(
 else setv(el,v);
 el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
 el.style.boxShadow='0 0 0 2px #8b5cf6, 0 0 14px #8b5cf688';}
-function q(s){return document.querySelector(s);}
+var cf=window.__lumoxCardField,root=(cf&&cf.isConnected&&cf.form)||document;
+function q(s){return root.querySelector(s);}
 put(q('[autocomplete=cc-name],[name*=cardholder i],[name*=ccname i],[id*=cardholder i],[name*=nameoncard i]'),n);
 put(q('[autocomplete=cc-number],[name*=cardnumber i],[name*=card_number i],[name*=card-number i],[name*=ccnumber i],[id*=cardnumber i],[id*=card-number i],[data-fieldtype=encryptedCardNumber]'),num);
 var exp=q('[autocomplete=cc-exp],[name*=expiry i]:not([name*=month i]):not([name*=year i]),[name*=exp-date i],[name=expiration],[id*=expiry i],[data-fieldtype=encryptedExpiryDate]');

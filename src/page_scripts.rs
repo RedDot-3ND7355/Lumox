@@ -559,7 +559,7 @@ const FRAME_AUTOFILL: &str = r#"(function () {
   document.addEventListener('focusin', function (e) {
     var f = e.target;
     if (!f || !f.matches || f.value) return;
-    if (f.matches(CARD)) report('ccfield', f);
+    if (f.matches(CARD)) { window.__lumoxCardField = f; report('ccfield', f); }
     else if (f.matches(LOGIN)) report('pwfield', f);
   }, true);
   var cardFill = __CARD_FILL__;
