@@ -55,6 +55,7 @@ pub fn scripts(s: &Settings) -> Vec<String> {
         ICE_SERVERS.to_string(),
         CERT_PAGE.to_string(),
         NET_ERROR_PAGE.to_string(),
+        TRACK_SHIMS.to_string(),
     ];
     if s.block_popups {
         out.push(POPUPS.replace("__LEVEL__", &s.popup_level.min(1).to_string()));
@@ -528,6 +529,37 @@ const ICE_SERVERS: &str = r#"(function () {
   }
   window.RTCPeerConnection = Wrapped;
   if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = Wrapped;
+})();"#;
+
+/// MediaStreamTrack methods Servo doesn't have yet (getSettings, stop…),
+/// which camera and mic pages call straight after getUserMedia and then
+/// stop with an error. Only added where missing. stop() can't release the
+/// device, but marks the track ended and silences it.
+const TRACK_SHIMS: &str = r#"(function () {
+  var T = window.MediaStreamTrack;
+  if (!T || !T.prototype) return;
+  var P = T.prototype;
+  function def(name, fn) {
+    if (typeof P[name] === 'function') return;
+    try { Object.defineProperty(P, name, { value: fn, configurable: true, writable: true }); } catch (e) {}
+  }
+  def('getSettings', function () {
+    var s = { deviceId: 'default', groupId: 'default' };
+    if (this.kind === 'audio') {
+      s.sampleRate = 48000; s.channelCount = 1;
+      s.echoCancellation = false; s.autoGainControl = false; s.noiseSuppression = false;
+    } else if (this.kind === 'video') {
+      s.width = 640; s.height = 480; s.frameRate = 30; s.aspectRatio = 4 / 3; s.facingMode = 'user';
+    }
+    return s;
+  });
+  def('getCapabilities', function () { return {}; });
+  def('getConstraints', function () { return {}; });
+  def('applyConstraints', function () { return Promise.resolve(); });
+  def('stop', function () {
+    try { this.enabled = false; } catch (e) {}
+    try { Object.defineProperty(this, 'readyState', { value: 'ended', configurable: true }); } catch (e) {}
+  });
 })();"#;
 
 /// Servo's plain "Could not load the requested page: <reason>" page, restyled
