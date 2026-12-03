@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.14.21"
+version = "0.14.22"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -63,7 +63,7 @@ getrandom = "0.4"
 # Checks a downloaded update against the SHA-256 published with the release.
 sha2 = "0.11"
 # Reading certificates for the certificate viewer.
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [build-dependencies]
 # Embeds the Lumox icon (and version info) in lumox.exe.
