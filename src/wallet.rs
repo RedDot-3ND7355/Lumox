@@ -167,16 +167,45 @@ impl WalletView {
             FontId::new(13.5, semibold()),
             TEXT,
         );
-        painter.text(
-            pos2(pin_row.left() + 18.0, pin_row.center().y + 10.0),
-            Align2::LEFT_CENTER,
-            "Asked before a card is filled when Windows Hello isn't available",
-            FontId::proportional(11.5),
-            TEXT_DIM,
-        );
         let field = Rect::from_min_size(
             pos2(pin_row.right() - 300.0, pin_row.center().y - 17.0),
             vec2(150.0, 34.0),
+        );
+        // The description fits before the field (shorter when it's narrow).
+        let room = field.left() - pin_row.left() - 18.0 - 16.0;
+        let long = "Asked before a card is filled when Windows Hello isn't available";
+        let short = "Used when Windows Hello isn't available";
+        let font = FontId::proportional(11.5);
+        let fits = |t: &str| {
+            painter
+                .layout_no_wrap(t.into(), font.clone(), TEXT_DIM)
+                .size()
+                .x
+                <= room
+        };
+        let text = if fits(long) {
+            long.to_string()
+        } else if fits(short) {
+            short.to_string()
+        } else {
+            crate::ui::truncate(short, ((room / 6.5) as usize).max(8))
+        };
+        // "PIN saved" shows in its place for a moment.
+        let note = self
+            .pin_note
+            .as_ref()
+            .filter(|(_, at)| now - at < 3.0)
+            .map(|(n, _)| n.clone());
+        painter.text(
+            pos2(pin_row.left() + 18.0, pin_row.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            note.clone().unwrap_or(text),
+            font,
+            if note.is_some() {
+                Color32::from_rgb(196, 181, 253)
+            } else {
+                TEXT_DIM
+            },
         );
         painter.rect_filled(field, CornerRadius::same(17), Color32::from_black_alpha(80));
         painter.rect_stroke(
@@ -186,8 +215,9 @@ impl WalletView {
             StrokeKind::Inside,
         );
         ui.put(
-            field.shrink2(vec2(14.0, 6.0)),
+            field.shrink2(vec2(14.0, 0.0)),
             egui::TextEdit::singleline(&mut self.pin)
+                .vertical_align(egui::Align::Center)
                 .id(Id::new("lumox_wallet_pin"))
                 .password(true)
                 .frame(egui::Frame::NONE)
@@ -206,17 +236,6 @@ impl WalletView {
             vault.set_pin(&self.pin);
             self.pin.clear();
             self.pin_note = Some(("PIN saved".into(), now));
-        }
-        if let Some((note, at)) = &self.pin_note {
-            if now - at < 3.0 {
-                painter.text(
-                    pos2(field.left() - 12.0, pin_row.center().y),
-                    Align2::RIGHT_CENTER,
-                    note,
-                    FontId::proportional(12.0),
-                    Color32::from_rgb(196, 181, 253),
-                );
-            }
         }
         y = pin_row.bottom() + 20.0;
 
@@ -492,7 +511,8 @@ impl CardPicker {
         let mut out = PickerOut::None;
         let field = self.field.translate(content_origin);
         let width = 380.0;
-        let height = 380.0;
+        // Title, the card stack, the dots and the button, without overlaps.
+        let height = 440.0;
         self.rect = Rect::from_min_size(
             pos2(field.left(), field.bottom() + 8.0),
             vec2(width, height),
@@ -634,7 +654,10 @@ impl CardPicker {
                             x += w + 4.0;
                         }
                         let use_btn = Rect::from_min_size(
-                            pos2(inner.right() - 150.0, inner.bottom() - 40.0),
+                            pos2(
+                                inner.right() - 150.0,
+                                (dots_y + 18.0).max(inner.bottom() - 40.0),
+                            ),
                             vec2(150.0, 40.0),
                         );
                         if crate::pages::white_pill(ui, use_btn, "lumox_card_use", "Use this card")
