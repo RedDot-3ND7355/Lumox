@@ -17,6 +17,7 @@ mod auth;
 mod bookmarks;
 mod bookmarks_page;
 mod certview;
+mod cookie_vault;
 mod crash_log;
 mod devtools;
 mod download_page;
@@ -629,6 +630,8 @@ struct Lumox {
     lists_pending: Cell<bool>,
     /// Last live-metrics sample: when, and Lumox's CPU seconds at that time.
     last_metrics: Cell<Option<(Instant, f64)>>,
+    /// When the cookie vault was last saved.
+    cookie_saved_at: Cell<Instant>,
     /// Recent memory readings for the memory guard (commit size, bytes).
     mem_samples: RefCell<std::collections::VecDeque<(Instant, u64)>>,
     /// When the memory guard last stopped a page.
@@ -1685,6 +1688,10 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             return;
         }
         self.last_housekeeping.set(now);
+        // The cookie vault, every 5 minutes (a crash loses at most that).
+        if self.cookie_saved_at.get().elapsed() > Duration::from_secs(300) {
+            self.save_cookie_vault();
+        }
         // A tab pre-woken by hovering but never opened goes back to sleep.
         self.refreeze_prewoken(Duration::from_secs(20));
         system::refresh_power();
@@ -2647,6 +2654,47 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
     }
 
     /// Save everything before Lumox closes (and clear site data if asked to).
+    /// Save the cookie vault now (or delete it if it's turned off).
+    fn save_cookie_vault(&self) {
+        let (on, clear) = {
+            let s = self.settings.borrow();
+            (s.cookie_vault, s.clear_on_exit)
+        };
+        if !on || clear {
+            cookie_vault::delete();
+            return;
+        }
+        // Hosts under the sites with cookies: open tabs and recent history.
+        let mut hosts: Vec<String> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| {
+                t.webview
+                    .as_ref()
+                    .and_then(|w| w.url())
+                    .or_else(|| t.url.clone())
+                    .and_then(|u| u.host_str().map(str::to_string))
+            })
+            .collect();
+        hosts.extend(
+            self.history
+                .borrow()
+                .visits()
+                .iter()
+                .rev()
+                .take(3000)
+                .filter_map(|v| Url::parse(&v.url).ok()?.host_str().map(str::to_string)),
+        );
+        hosts.sort();
+        hosts.dedup();
+        match cookie_vault::save(&self.servo, &hosts) {
+            Ok(n) => info!("Cookie vault: saved {n} cookies"),
+            Err(e) => warn!("Cookie vault: couldn't save ({e})"),
+        }
+        self.cookie_saved_at.set(Instant::now());
+    }
+
     fn shutdown(&self) {
         for tab in self.tabs.borrow_mut().iter_mut() {
             tab.refresh();
@@ -2659,6 +2707,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
         self.history.borrow_mut().save_if_dirty();
         self.bookmarks.borrow_mut().save_if_dirty();
         self.downloads.borrow_mut().save_if_dirty();
+        self.save_cookie_vault();
         if self.settings.borrow().clear_on_exit || storage::mode() != storage::Mode::Normal {
             self.clean(false, true, true, false);
         }
@@ -3634,6 +3683,15 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
             Command::SplitTab(index) => self.open_split(index),
             Command::MoveTab(from, to) => self.move_tab(from, to),
+            Command::SignOutEverywhere => {
+                self.clean(false, true, false, false);
+                cookie_vault::delete();
+                self.toast_queue.borrow_mut().push(toast::Toast::new(
+                    "Signed out everywhere",
+                    "This profile's cookies were cleared and the saved ones deleted.",
+                    toast::ToastAction::Info,
+                ));
+            }
             Command::SaveCard(card) => {
                 let mut vault = self.vault.borrow_mut();
                 if !vault.cards().iter().any(|c| c.number == card.number) {
@@ -5925,6 +5983,11 @@ impl ApplicationHandler<WakerEvent> for App {
         servo.setup_logging();
 
         let settings = Settings::load();
+        // Signed in where you left off: the profile's saved cookies.
+        if settings.cookie_vault && !settings.clear_on_exit {
+            let n = cookie_vault::restore(&servo);
+            info!("Cookie vault: restored {n} cookies");
+        }
         let startup_settings = settings.clone();
         let content = Rc::new(servo::UserContentManager::new(&servo));
         let lumox = Rc::new(Lumox {
@@ -6005,6 +6068,7 @@ impl ApplicationHandler<WakerEvent> for App {
             lists_pending: Cell::new(false),
             last_metrics: Cell::new(None),
             mem_samples: RefCell::new(std::collections::VecDeque::new()),
+            cookie_saved_at: Cell::new(Instant::now()),
             mem_guard_at: Cell::new(None),
             applied_cpu_cap: Cell::new(None),
             stats: RefCell::new(Stats::default()),

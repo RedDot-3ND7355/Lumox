@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.14.22"
+version = "0.15.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -64,6 +64,8 @@ getrandom = "0.4"
 sha2 = "0.11"
 # Reading certificates for the certificate viewer.
 x509-parser = "0.18"
+# Cookies as Servo hands them over (the cookie vault).
+cookie = "0.18"
 
 [build-dependencies]
 # Embeds the Lumox icon (and version info) in lumox.exe.

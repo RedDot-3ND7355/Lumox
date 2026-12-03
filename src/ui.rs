@@ -176,6 +176,8 @@ pub enum Command {
     SavePassword(String, String, String),
     /// Save a card from a checkout form.
     SaveCard(crate::vault::Card),
+    /// Clear the profile's cookies and its cookie vault.
+    SignOutEverywhere,
     /// Find in page.
     OpenFind,
     /// (query, direction: 0 = new search from the top, 1 = next, -1 = previous).
@@ -1456,6 +1458,9 @@ impl Chrome {
                         }
                         Some(SettingsAction::NewWindow(kind)) => {
                             commands.push(Command::NewWindow(kind))
+                        }
+                        Some(SettingsAction::SignOutEverywhere) => {
+                            commands.push(Command::SignOutEverywhere)
                         }
                         Some(SettingsAction::OpenLegal(doc)) => {
                             commands.push(Command::OpenUrl(legal_url(doc)))

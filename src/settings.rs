@@ -100,6 +100,8 @@ pub struct Settings {
     /// Offer to save passwords from sign-in forms, and fill them in.
     pub offer_passwords: bool,
     pub autofill: bool,
+    /// Keep cookies between restarts, encrypted (cookies.vault).
+    pub cookie_vault: bool,
     /// Efficiency mode: no animations, tabs freeze after 5 minutes, low priority.
     pub efficiency: bool,
     /// Sites whose tabs never freeze (comma-separated hosts).
@@ -275,6 +277,7 @@ impl Default for Settings {
             search_suggestions: true,
             offer_passwords: true,
             autofill: true,
+            cookie_vault: true,
             efficiency: false,
             never_freeze: String::new(),
             battery_saver: true,

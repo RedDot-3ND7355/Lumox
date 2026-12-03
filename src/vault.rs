@@ -472,7 +472,7 @@ fn vault_path() -> Option<PathBuf> {
 
 /// Encryption with Windows DPAPI (CryptProtectData / CryptUnprotectData).
 #[cfg(windows)]
-mod protect {
+pub(crate) mod protect {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::LocalFree;
@@ -548,7 +548,7 @@ mod protect {
 }
 
 #[cfg(not(windows))]
-mod protect {
+pub(crate) mod protect {
     pub fn encrypt(_: &[u8]) -> Result<Vec<u8>, String> {
         Err("no secure storage on this system yet".into())
     }

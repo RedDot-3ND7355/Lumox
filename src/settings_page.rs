@@ -109,6 +109,7 @@ struct ProfileEditor {
 }
 
 pub enum SettingsAction {
+    SignOutEverywhere,
     /// LICENSE, BRAND, THIRD-PARTY-NOTICES or PRIVACY.
     OpenLegal(&'static str),
     OpenProfile(String),
@@ -267,6 +268,34 @@ impl SettingsPage {
             "You and sync" => {
                 action = self.profiles_section(ui);
                 ui.add_space(14.0);
+                if crate::storage::mode() == crate::storage::Mode::Normal {
+                    card(ui, |ui| {
+                        toggle_row(
+                            ui,
+                            "Cookie vault",
+                            if s.clear_on_exit {
+                                "Off while \"Clear cookies and site data when you close Lumox\" is on (Privacy and security)"
+                            } else {
+                                "Keeps you signed in to sites between restarts. Saved encrypted with your Windows account, every few minutes and when Lumox closes"
+                            },
+                            "lumox_set_cookie_vault",
+                            &mut s.cookie_vault,
+                            false,
+                        );
+                        row(
+                            ui,
+                            "Sign out everywhere",
+                            "Clears this profile's cookies now and deletes the saved ones",
+                            true,
+                            |ui| {
+                                if pill(ui, "Sign out", true) {
+                                    action = Some(SettingsAction::SignOutEverywhere);
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(14.0);
+                }
                 card(ui, |ui| {
                     row(
                         ui,
