@@ -705,6 +705,36 @@ impl Sidebar {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         ui.set_width(inner.width());
                         ui.spacing_mut().item_spacing = vec2(8.0, 14.0);
+                        // Panels taller than a small window scroll (the
+                        // freezer and extension panels scroll their own lists).
+                        let scrolls = matches!(
+                            open,
+                            Open::Panel(Panel::Control | Panel::Cleaner | Panel::Shields)
+                                | Open::PinManager
+                        );
+                        if scrolls {
+                            crate::pages::neon_scroll(
+                                ui,
+                                ("lumox_panel_scroll", format!("{open:?}")),
+                                None,
+                                |ui| {
+                                    ui.set_width(inner.width() - 12.0);
+                                    match open {
+                                        Open::Panel(Panel::Control) => {
+                                            control_panel(ui, settings, stats)
+                                        }
+                                        Open::Panel(Panel::Cleaner) => {
+                                            self.cleaner_panel(ui, stats, commands, now)
+                                        }
+                                        Open::Panel(Panel::Shields) => {
+                                            shields_panel(ui, settings, stats, commands)
+                                        }
+                                        _ => pin_manager(ui, settings),
+                                    }
+                                },
+                            );
+                            return;
+                        }
                         match open {
                             Open::Panel(Panel::Control) => control_panel(ui, settings, stats),
                             Open::Panel(Panel::Cleaner) => {

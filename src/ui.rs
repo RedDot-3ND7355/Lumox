@@ -3935,6 +3935,33 @@ pub(crate) fn gradient_capsule(painter: &egui::Painter, rect: Rect, colors: &[Co
 }
 
 /// A rounded rect filled with a CSS-style `linear-gradient(<angle>deg, …)`.
+/// Where a floating panel (menu, popover) goes when the window is too small
+/// for it: moved inside `bounds`, then scaled down — drawing and clicks
+/// alike — if it still doesn't fit. Identity when it fits as it is.
+pub(crate) fn fit_transform(rect: Rect, bounds: Rect) -> egui::emath::TSTransform {
+    if !rect.is_positive() || !bounds.is_positive() {
+        return egui::emath::TSTransform::IDENTITY;
+    }
+    let s = (bounds.width() / rect.width())
+        .min(bounds.height() / rect.height())
+        .clamp(0.45, 1.0);
+    let (w, h) = (rect.width() * s, rect.height() * s);
+    let x = rect.min.x.min(bounds.right() - w).max(bounds.left());
+    let y = rect.min.y.min(bounds.bottom() - h).max(bounds.top());
+    egui::emath::TSTransform::new(vec2(x - s * rect.min.x, y - s * rect.min.y), s)
+}
+
+/// Apply `fit` to these floating layers (every frame, so it also resets).
+pub(crate) fn fit_layers(
+    ctx: &egui::Context,
+    layers: &[(egui::Order, &str)],
+    fit: egui::emath::TSTransform,
+) {
+    for (order, id) in layers {
+        ctx.set_transform_layer(egui::LayerId::new(*order, Id::new(*id)), fit);
+    }
+}
+
 pub(crate) fn gradient_rect(
     painter: &egui::Painter,
     rect: Rect,

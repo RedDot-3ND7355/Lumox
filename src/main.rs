@@ -6295,7 +6295,9 @@ impl ApplicationHandler<WakerEvent> for App {
             // Lumox draws its own title-bar buttons in the tab strip (like the mockup).
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0))
+            // Small enough for a half-screen window on a 1366×768 laptop,
+            // big enough for the toolbar, tabs and panels to stay usable.
+            .with_min_inner_size(LogicalSize::new(860.0, 560.0))
             .with_visible(false); // shown once the chrome is ready
                                   // Windows 11: black title bar and a violet hairline border, to match Lumox.
         #[cfg(windows)]

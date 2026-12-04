@@ -78,6 +78,8 @@ pub struct Popovers {
     cert_note: Option<String>,
     /// Its height last frame (it's laid out as it's drawn).
     cert_height: f32,
+    /// Moves and shrinks it to fit a small window (see `fit_transform`).
+    fit: Option<egui::emath::TSTransform>,
 }
 
 const CERT_W: f32 = 452.0;
@@ -107,10 +109,11 @@ impl Popovers {
     /// certificate viewer beside it when that's open.
     pub fn rect(&self) -> Option<Rect> {
         let main = self.main_rect()?;
-        Some(match self.cert_rect() {
+        let r = match self.cert_rect() {
             Some(c) => main.union(c),
             None => main,
-        })
+        };
+        Some(self.fit.map(|f| f.mul_rect(r)).unwrap_or(r))
     }
 
     fn cert_rect(&self) -> Option<Rect> {
@@ -161,6 +164,22 @@ impl Popovers {
         commands: &mut Vec<Command>,
     ) {
         let Some(rect) = self.main_rect() else { return };
+        // Too big for the window (with the certificate viewer beside it):
+        // move it in, and shrink it if need be.
+        let whole = match self.cert_rect() {
+            Some(c) => rect.union(c),
+            None => rect,
+        };
+        let fit = crate::ui::fit_transform(whole, ctx.content_rect().shrink(8.0));
+        self.fit = Some(fit);
+        crate::ui::fit_layers(
+            ctx,
+            &[
+                (Order::Foreground, "lumox_popover"),
+                (Order::Foreground, "lumox_cert_view"),
+            ],
+            fit,
+        );
         let time = ctx.input(|i| i.time);
         // Pop in: drop 8 px and fade.
         let t =

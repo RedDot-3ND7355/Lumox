@@ -28,6 +28,8 @@ pub struct AppMenu {
     more_tools: bool,
     /// This profile has a PIN (read when the menu opens).
     has_pin: bool,
+    /// Moves and shrinks the menu to fit a small window (see `fit_transform`).
+    fit: Option<egui::emath::TSTransform>,
 }
 
 /// The lock row shows in normal and private windows (not guest ones).
@@ -116,7 +118,7 @@ impl AppMenu {
         if self.more_tools {
             r = r.union(self.tools_rect());
         }
-        Some(r)
+        Some(self.fit.map(|f| f.mul_rect(r)).unwrap_or(r))
     }
 
     fn panel_rect(&self) -> Rect {
@@ -156,6 +158,18 @@ impl AppMenu {
         let p =
             (((time - self.opened_at) as f32) / (0.4 * motion_scale().max(0.01))).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - p).powi(3);
+        // Too big for the window: move it in, and shrink it if need be.
+        let whole = self.panel_rect().union(self.tools_rect());
+        let fit = crate::ui::fit_transform(whole, ctx.content_rect().shrink(8.0));
+        self.fit = Some(fit);
+        crate::ui::fit_layers(
+            ctx,
+            &[
+                (Order::Foreground, "lumox_app_menu"),
+                (Order::Foreground, "lumox_app_menu_tools"),
+            ],
+            fit,
+        );
         let panel = self.panel_rect().translate(vec2(0.0, -8.0 * (1.0 - ease)));
         let mut close = false;
         egui::Area::new(Id::new("lumox_app_menu"))

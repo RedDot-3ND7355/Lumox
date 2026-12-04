@@ -641,6 +641,9 @@ fn context_menu(
         pos.y = (pos.y - height).max(content.top() + 8.0);
     }
     let rect = Rect::from_min_size(pos2(pos.x, pos.y - 8.0 * (1.0 - ease)), vec2(width, height));
+    // Taller than the window: shrink it to fit (drawing and clicks).
+    let fit = crate::ui::fit_transform(rect, content.shrink(8.0));
+    crate::ui::fit_layers(ctx, &[(Order::Tooltip, "lumox_page_menu")], fit);
     let mut out = None;
     let mut chosen: Option<Command> = None;
     egui::Area::new(Id::new("lumox_page_menu"))
@@ -691,7 +694,7 @@ fn context_menu(
     if let Some(cmd) = chosen {
         commands.push(cmd);
     }
-    if out.is_none() && dismissed(ctx, rect, ease) {
+    if out.is_none() && dismissed(ctx, fit.mul_rect(rect), ease) {
         out = Some(Resolve::Dismiss);
     }
     out
