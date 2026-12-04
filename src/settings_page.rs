@@ -1952,6 +1952,11 @@ impl SettingsPage {
             };
         let hint: Option<(String, Color32)> = if let Some(e) = &d.error {
             Some((e.clone(), red))
+        } else if need_old
+            && d.old.len() < 4
+            && (d.kind == PinKind::Off || pin_ok || pw_set || auth_set)
+        {
+            Some(("Enter the current PIN above first".into(), amber))
         } else if pin_step {
             if !d.p1.is_empty() && d.p1.len() < 4 {
                 Some(("At least 4 digits".into(), red))
@@ -1989,6 +1994,14 @@ impl SettingsPage {
         let mut close = false;
         let mut save = false;
         let mut back = false;
+        let typed = (
+            d.old.clone(),
+            d.p1.clone(),
+            d.p2.clone(),
+            d.r1.clone(),
+            d.r2.clone(),
+            d.code.clone(),
+        );
         pages::card_frame()
             .stroke(Stroke::new(1.0_f32, with_alpha(cyan, 110)))
             .show(ui, |ui| {
@@ -2113,7 +2126,8 @@ impl SettingsPage {
                                     .color(MUTED),
                                 );
                                 let key = grouped_key(&d.secret);
-                                ui.horizontal(|ui| {
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_min_height(32.0);
                                     ui.label(
                                         RichText::new(&key)
                                             .monospace()
@@ -2175,6 +2189,21 @@ impl SettingsPage {
                 });
                 ui.add_space(14.0);
             });
+        // Something was typed this frame: check it again on the next one, so
+        // Save turns on as soon as the last digit is in.
+        if typed
+            != (
+                d.old.clone(),
+                d.p1.clone(),
+                d.p2.clone(),
+                d.r1.clone(),
+                d.r2.clone(),
+                d.code.clone(),
+            )
+        {
+            d.error = None;
+            ui.ctx().request_repaint();
+        }
         if back {
             d.step = 0;
             d.error = None;

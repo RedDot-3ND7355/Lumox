@@ -479,7 +479,8 @@ fn hotp(secret: &[u8], counter: u64) -> u32 {
     bin % 1_000_000
 }
 
-/// Is `code` right now (or 30 s either side, for clock drift)?
+/// Is `code` right now (or up to a minute either side: PC and phone clocks
+/// drift)?
 pub fn totp_check(secret: &[u8], code: &str, at: u64) -> bool {
     let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     let Ok(n) = code.parse::<u32>() else {
@@ -489,9 +490,7 @@ pub fn totp_check(secret: &[u8], code: &str, at: u64) -> bool {
         return false;
     }
     let step = at / 30;
-    [step.saturating_sub(1), step, step + 1]
-        .iter()
-        .any(|&s| hotp(secret, s) == n)
+    (step.saturating_sub(2)..=step + 2).any(|s| hotp(secret, s) == n)
 }
 
 /// Check a code against a secret that isn't saved yet (setting it up).
