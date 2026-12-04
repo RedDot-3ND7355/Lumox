@@ -227,30 +227,19 @@ impl LockScreen {
     fn background(&self, ctx: &egui::Context, full: Rect) {
         let p = ctx.layer_painter(egui::LayerId::background());
         p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgb(5, 5, 7));
+        // Smooth radial gradients (a mesh, not blurred shadows: shadows
+        // much larger than their shape leave streaks).
         let c = pos2(full.center().x, full.top() + full.height() * 0.4);
-        glow(
+        radial(&p, c, 700.0 / 2.0, 420.0 / 2.0, with_alpha(self.color, 38));
+        radial(
             &p,
-            Rect::from_center_size(c, vec2(520.0, 240.0)),
-            120.0,
-            255,
-            with_alpha(self.color, 34),
-        );
-        glow(
-            &p,
-            Rect::from_center_size(c, vec2(220.0, 120.0)),
-            60.0,
-            160,
-            with_alpha(self.color, 26),
-        );
-        glow(
-            &p,
-            Rect::from_center_size(
-                pos2(full.left() + full.width() * 0.2, full.bottom() + 40.0),
-                vec2(700.0, 260.0),
+            pos2(
+                full.left() + full.width() * 0.2,
+                full.bottom() + 0.1 * full.height(),
             ),
-            130.0,
-            255,
-            with_alpha(CYAN, 16),
+            900.0 / 2.0,
+            500.0 / 2.0,
+            with_alpha(CYAN, 18),
         );
     }
 
@@ -313,15 +302,30 @@ impl LockScreen {
         let w = count as f32 * 26.0;
         let field = Rect::from_center_size(pos2(cx, y + 15.0), vec2(w + 40.0, 30.0));
         if interactive {
-            let edit = ui.put(
-                field,
-                egui::TextEdit::singleline(&mut self.pin)
-                    .id(Id::new("lumox_lock_pin"))
-                    .password(true)
-                    .frame(egui::Frame::NONE)
-                    .text_color(Color32::TRANSPARENT)
-                    .desired_width(field.width()),
-            );
+            // The field only takes the typing: no caret, selection or
+            // focus ring (the dots show what's typed).
+            let pin = &mut self.pin;
+            let edit = ui
+                .scope(|ui| {
+                    let v = ui.visuals_mut();
+                    v.text_cursor.stroke = Stroke::NONE;
+                    v.selection.bg_fill = Color32::TRANSPARENT;
+                    v.selection.stroke = Stroke::NONE;
+                    v.widgets.focused.bg_stroke = Stroke::NONE;
+                    v.widgets.hovered.bg_stroke = Stroke::NONE;
+                    v.widgets.active.bg_stroke = Stroke::NONE;
+                    v.extreme_bg_color = Color32::TRANSPARENT;
+                    ui.put(
+                        field,
+                        egui::TextEdit::singleline(pin)
+                            .id(Id::new("lumox_lock_pin"))
+                            .password(true)
+                            .frame(egui::Frame::NONE)
+                            .text_color(Color32::TRANSPARENT)
+                            .desired_width(field.width()),
+                    )
+                })
+                .inner;
             if edit.changed() {
                 self.message = None;
             }
@@ -342,13 +346,9 @@ impl LockScreen {
                 p.circle_stroke(c, 6.0, Stroke::new(1.5_f32, RED));
                 p.circle_filled(c, 6.0, RED);
             } else if on {
-                glow(
-                    p,
-                    Rect::from_center_size(c, vec2(14.0, 14.0)),
-                    7.0,
-                    12,
-                    with_alpha(self.color, 200),
-                );
+                for (r, a) in [(13.0, 18u8), (11.0, 30), (9.0, 60)] {
+                    p.circle_filled(c, r, with_alpha(self.color, a));
+                }
                 p.circle_filled(c, 7.0, self.color);
             } else {
                 p.circle_stroke(c, 6.0, Stroke::new(1.5_f32, Color32::from_white_alpha(58)));
@@ -987,6 +987,38 @@ fn initial(name: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default()
+}
+
+/// An elliptical radial gradient: `color` in the middle, fading to nothing
+/// at the edge (CSS `radial-gradient(rx ry at c, color, transparent)`).
+fn radial(p: &egui::Painter, c: Pos2, rx: f32, ry: f32, color: Color32) {
+    let n = 72;
+    let rings = 8;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(c, color);
+    for ring in 1..=rings {
+        let t = ring as f32 / rings as f32;
+        // Eased so the fade has no visible ring edges.
+        let fade = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t);
+        let col = color.gamma_multiply(fade);
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(c + vec2(a.cos() * rx * t, a.sin() * ry * t), col);
+        }
+    }
+    let idx = |ring: u32, i: u32| 1 + (ring - 1) * n + (i % n);
+    for i in 0..n {
+        mesh.add_triangle(0, idx(1, i), idx(1, i + 1));
+    }
+    for ring in 1..rings as u32 {
+        for i in 0..n {
+            let (a, b) = (idx(ring, i), idx(ring, i + 1));
+            let (c2, d) = (idx(ring + 1, i), idx(ring + 1, i + 1));
+            mesh.add_triangle(a, c2, b);
+            mesh.add_triangle(b, c2, d);
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
 }
 
 /// A soft blurred glow around `rect` (CSS box-shadow 0 0 `blur`).
