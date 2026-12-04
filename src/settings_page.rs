@@ -97,6 +97,9 @@ struct ProfilesUi {
     deleting: Option<String>,
     /// What just happened, or what went wrong.
     note: Option<String>,
+    /// Deleting a profile with a PIN: its PIN as typed, and what went wrong.
+    delete_pin: String,
+    delete_error: Option<String>,
     /// Messages from worker threads (desktop shortcuts).
     worker_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -178,6 +181,13 @@ pub enum SettingsAction {
 }
 
 impl SettingsPage {
+    /// The profile locked: forget anything typed into PIN dialogs.
+    pub fn forget_secrets(&mut self) {
+        self.pin = PinUi::default();
+        self.prof.delete_pin.clear();
+        self.prof.deleting = None;
+    }
+
     /// Open the "Set a PIN" dialog (the ⋮ menu's Lock, without a PIN).
     pub fn start_pin_setup(&mut self) {
         self.pin.lock = None;
@@ -2727,18 +2737,54 @@ impl SettingsPage {
                 .map(|p| p.label())
                 .unwrap_or_else(|| dir.clone());
             let mut close = false;
+            // A profile with a PIN can only be deleted with its PIN (nobody
+            // else at this PC can wipe it from another profile).
+            let folder = crate::storage::profile_folder(&dir);
+            let locked = folder
+                .as_ref()
+                .is_some_and(|f| crate::profile_lock::has_pin_in(f));
             pages::card_frame()
                 .stroke(Stroke::new(1.0_f32, with_alpha(red, 110)))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let size = size_of(&dir).map(|s| format!(" ({s})")).unwrap_or_default();
+                    if locked {
+                        st.delete_pin.retain(|c| c.is_ascii_digit());
+                        st.delete_pin.truncate(8);
+                        row(
+                            ui,
+                            &format!("{name}'s PIN"),
+                            st.delete_error.as_deref().unwrap_or("This profile is locked with a PIN"),
+                            false,
+                            |ui| {
+                                secret_field(ui, "lumox_prof_del_pin", &mut st.delete_pin, "PIN", 200.0);
+                            },
+                        );
+                    }
                     row(
                         ui,
                         &format!("Delete “{name}”?"),
                         &format!("Its bookmarks, history, saved passwords, cookies and settings{size} are removed from this PC. This can't be undone."),
                         true,
                         |ui| {
-                            if pill(ui, "Delete profile", true) {
+                            if pill(ui, "Delete profile", !locked || st.delete_pin.len() >= 4) {
+                                if locked {
+                                    let mut l = crate::profile_lock::LockFile::load_in(
+                                        folder.as_deref().unwrap_or(std::path::Path::new("")),
+                                    );
+                                    let wait = l.wait_left();
+                                    let ok = wait == 0 && l.unlock_pin(&st.delete_pin).is_some();
+                                    st.delete_pin.clear();
+                                    if !ok {
+                                        let wait = l.wait_left().max(wait);
+                                        st.delete_error = Some(if wait > 0 {
+                                            format!("Wrong PIN. Wait {wait} s, then try again")
+                                        } else {
+                                            "Wrong PIN".to_string()
+                                        });
+                                        return;
+                                    }
+                                }
                                 match crate::storage::delete_profile(&dir) {
                                     Ok(()) => st.note = Some(format!("Deleted {name}.")),
                                     Err(e) => st.note = Some(format!("Couldn't delete {name}: {e}")),
@@ -2754,6 +2800,8 @@ impl SettingsPage {
                 });
             if close {
                 st.deleting = None;
+                st.delete_pin.clear();
+                st.delete_error = None;
             }
         }
         if let Some(n) = &st.note {

@@ -806,6 +806,7 @@ impl Chrome {
         self.print = None;
         self.profile_picker = false;
         self.page_fullscreen = false;
+        self.settings_page.forget_secrets();
         self.lock = Some(screen);
     }
 

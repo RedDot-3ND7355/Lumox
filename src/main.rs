@@ -2570,23 +2570,21 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
     fn restart(&self) {
         crash_log::note("Restart chosen (settings toast)");
         self.shutdown();
-        if let Ok(exe) = std::env::current_exe() {
-            let mut args: Vec<String> = Vec::new();
-            match storage::mode() {
-                storage::Mode::Private => args.push("--private".into()),
-                storage::Mode::Guest => args.push("--guest".into()),
-                storage::Mode::Normal => args.push("--restore".into()),
-            }
-            if let Some(name) = storage::profile() {
-                args.push("--profile".into());
-                args.push(name);
-            } else {
-                args.push("--main".into());
-            }
-            if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
-                warn!("Couldn't restart Lumox: {e}");
-            }
+        let mut args: Vec<String> = Vec::new();
+        match storage::mode() {
+            storage::Mode::Private => args.push("--private".into()),
+            storage::Mode::Guest => args.push("--guest".into()),
+            storage::Mode::Normal => args.push("--restore".into()),
         }
+        if let Some(name) = storage::profile() {
+            args.push("--profile".into());
+            args.push(name);
+        } else {
+            args.push("--main".into());
+        }
+        // An unlocked profile comes back unlocked.
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        storage::launch_keyed(&args, vault::profile_key());
         std::process::exit(0);
     }
 
@@ -2859,6 +2857,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
         {
             let mut settings = self.settings.borrow_mut();
             settings.clear_private();
+            newtab::set_shortcuts(&settings.shortcuts);
             *self.saved_settings.borrow_mut() = settings.clone();
         }
         self.closed.borrow_mut().clear();
@@ -2884,7 +2883,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
         };
         // The cookies are in the vault: forget them until the PIN is entered.
         // (Without the vault they'd be lost, so they stay in memory.)
-        if on && !clear {
+        if on && !clear && storage::mode() == storage::Mode::Normal {
             self.servo.site_data_manager().clear_cookies(None);
         }
         vault::set_profile_key(None);
@@ -3047,7 +3046,14 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             tab.refresh();
         }
         self.save_session();
-        if let Some(dir) = storage::data_dir() {
+        // Closed on the lock screen after a crash: the tabs weren't brought
+        // back yet, so the next start still restores them.
+        let crash_pending = self
+            .deferred_start
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, crashed)| *crashed);
+        if let Some(dir) = storage::data_dir().filter(|_| !crash_pending) {
             let _ = std::fs::remove_file(dir.join("running"));
         }
         self.settings.borrow_mut().save();

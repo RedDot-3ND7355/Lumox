@@ -51,6 +51,10 @@ pub struct LockFile {
     /// When a window of this profile last locked (seconds since 1970): the
     /// profile's other windows lock too.
     pub locked_at: u64,
+    /// Another profile's folder (deleting it asks for its PIN); None: this
+    /// window's profile.
+    #[serde(skip)]
+    dir: Option<PathBuf>,
 }
 
 const CHECK: &[u8] = b"lumox-profile-key";
@@ -193,8 +197,20 @@ impl LockFile {
             .unwrap_or_default()
     }
 
+    /// The lock file of the profile in `dir`.
+    pub fn load_in(dir: &std::path::Path) -> Self {
+        let mut l: Self = std::fs::read(dir.join("lock.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        l.dir = Some(dir.to_path_buf());
+        l
+    }
+
     pub fn save(&self) {
-        let Some(p) = path() else { return };
+        let Some(p) = self.dir.as_ref().map(|d| d.join("lock.json")).or_else(path) else {
+            return;
+        };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -402,6 +418,7 @@ impl LockFile {
         *self = LockFile {
             idle_minutes: self.idle_minutes,
             locked_at: self.locked_at,
+            dir: self.dir.clone(),
             ..Default::default()
         };
         self.save();
