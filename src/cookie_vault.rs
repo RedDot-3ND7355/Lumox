@@ -112,7 +112,7 @@ pub fn save(servo: &Servo, hosts: &[String]) -> Result<usize, String> {
     };
     let count = file.cookies.len();
     let plain = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
-    let sealed = crate::vault::protect::encrypt(&plain)?;
+    let sealed = crate::vault::seal(&plain)?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -130,7 +130,7 @@ pub fn restore(servo: &Servo) -> usize {
     let Some(sealed) = path().and_then(|p| std::fs::read(p).ok()) else {
         return 0;
     };
-    let Ok(plain) = crate::vault::protect::decrypt(&sealed) else {
+    let Ok(plain) = crate::vault::unseal(&sealed) else {
         tracing::warn!("The cookie vault couldn't be decrypted (another Windows account?)");
         return 0;
     };

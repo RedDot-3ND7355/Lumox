@@ -173,7 +173,7 @@ impl Vault {
             return vault;
         };
         match std::fs::read(&path) {
-            Ok(encrypted) => match protect::decrypt(&encrypted).and_then(|plain| {
+            Ok(encrypted) => match unseal(&encrypted).and_then(|plain| {
                 serde_json::from_slice::<VaultFile>(&plain).map_err(|e| e.to_string())
             }) {
                 Ok(file) => {
@@ -201,6 +201,26 @@ impl Vault {
             }
         }
         vault
+    }
+
+    /// The vault of a locked profile: empty, and never written.
+    pub fn locked() -> Self {
+        Self {
+            logins: Vec::new(),
+            cards: Vec::new(),
+            pin: None,
+            problem: Some("The profile is locked.".into()),
+            load_failed: true,
+            base: VaultFile::default(),
+            disk_modified: None,
+        }
+    }
+
+    /// Write the vault again (the profile key changed: PIN on or off).
+    pub fn reseal(&mut self) {
+        if !self.load_failed {
+            self.save();
+        }
     }
 
     pub fn logins(&self) -> &[Login] {
@@ -363,7 +383,7 @@ impl Vault {
         if on_disk.is_some() && on_disk != self.disk_modified {
             let theirs = std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|enc| protect::decrypt(&enc))
+                .and_then(|enc| unseal(&enc))
                 .and_then(|plain| {
                     serde_json::from_slice::<VaultFile>(&plain).map_err(|e| e.to_string())
                 });
@@ -398,7 +418,7 @@ impl Vault {
         };
         let result = serde_json::to_vec(&file)
             .map_err(|e| e.to_string())
-            .and_then(|plain| protect::encrypt(&plain))
+            .and_then(|plain| seal(&plain))
             .and_then(|encrypted| {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -468,6 +488,52 @@ fn vault_path() -> Option<PathBuf> {
     }
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(base).join("Lumox").join("passwords.vault"))
+}
+
+/// The profile key while a PIN-locked profile is unlocked (see
+/// `profile_lock`). None: no PIN, or locked.
+static PROFILE_KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+pub fn set_profile_key(key: Option<[u8; 32]>) {
+    if let Ok(mut k) = PROFILE_KEY.lock() {
+        *k = key;
+    }
+}
+
+pub fn profile_key() -> Option<[u8; 32]> {
+    PROFILE_KEY.lock().ok().and_then(|k| *k)
+}
+
+/// Marks data encrypted with the profile key (inside the Windows layer).
+const KEYED: &[u8] = b"LMXK1";
+
+/// Encrypt saved data (passwords, cookies): with the profile key when the
+/// profile has a PIN, then with the Windows account.
+pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
+    match profile_key() {
+        Some(key) => {
+            let mut inner = KEYED.to_vec();
+            inner.extend(
+                crate::profile_lock::seal_with(&key, plain)
+                    .ok_or_else(|| "Couldn't encrypt with the profile key".to_string())?,
+            );
+            protect::encrypt(&inner)
+        }
+        None => protect::encrypt(plain),
+    }
+}
+
+/// Decrypt what `seal` made (needs the profile key if it was used).
+pub fn unseal(data: &[u8]) -> Result<Vec<u8>, String> {
+    let inner = protect::decrypt(data)?;
+    match inner.strip_prefix(KEYED) {
+        Some(rest) => {
+            let key = profile_key().ok_or_else(|| "The profile is locked".to_string())?;
+            crate::profile_lock::open_with(&key, rest)
+                .ok_or_else(|| "Wrong profile key".to_string())
+        }
+        None => Ok(inner),
+    }
 }
 
 /// Encryption with Windows DPAPI (CryptProtectData / CryptUnprotectData).

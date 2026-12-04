@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -66,6 +66,14 @@ sha2 = "0.11"
 x509-parser = "0.18"
 # Cookies as Servo hands them over (the cookie vault).
 cookie = "0.18"
+# Profile PIN lock: the PIN and recovery password wrap the profile key
+# (Argon2id + AES-256-GCM); authenticator codes (TOTP: HMAC-SHA1) and the
+# QR code to set one up.
+argon2 = "0.5"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+qrcode = { version = "0.14", default-features = false }
 
 [build-dependencies]
 # Embeds the Lumox icon (and version info) in lumox.exe.

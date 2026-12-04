@@ -397,6 +397,37 @@ pub fn desktop_shortcut(dir: &str, name: &str) -> Result<(), String> {
 
 /// Open another Lumox window as its own process.
 pub fn launch(args: &[&str]) {
+    launch_keyed(args, None);
+}
+
+/// Open a new window; `key`: this unlocked profile's key, handed over on
+/// the new window's standard input so it doesn't ask for the PIN again.
+pub fn launch_keyed(args: &[&str], key: Option<[u8; 32]>) {
+    let Some(key) = key else {
+        launch_plain(args);
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        launch_plain(args);
+        return;
+    };
+    let child = std::process::Command::new(exe)
+        .args(args)
+        .arg("--key-stdin")
+        .stdin(std::process::Stdio::piped())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            if let Some(mut input) = child.stdin.take() {
+                let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = std::io::Write::write_all(&mut input, format!("{hex}\n").as_bytes());
+            }
+        }
+        Err(e) => warn!("Couldn't open a new window: {e}"),
+    }
+}
+
+fn launch_plain(args: &[&str]) {
     match std::env::current_exe() {
         Ok(exe) => {
             if let Err(e) = std::process::Command::new(exe).args(args).spawn() {

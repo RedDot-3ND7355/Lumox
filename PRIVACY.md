@@ -21,6 +21,13 @@ Everything Lumox keeps stays on your computer, in
 - Saved passwords and payment cards, in `passwords.vault`, encrypted with
   your Windows account (Windows DPAPI). Filling a card can ask for Windows
   Hello.
+- Sign-in cookies (the cookie vault, `cookies.vault`), so you stay signed in
+  between restarts, encrypted the same way. Settings › You and sync can turn
+  it off or delete it.
+- With a profile PIN, `lock.json`: the profile key wrapped by your PIN and by
+  your recovery password (Argon2id and AES-256-GCM), and, if you set up an
+  authenticator app, its secret and a copy of the key encrypted with your
+  Windows account. Both vaults are then encrypted with the profile key too.
 - Error logs (`lumox.log`, `servo.log`, `gst.log`) only if you turn on
   Settings › About › Error logging, and `crash.log` when Lumox crashes. They
   can contain the addresses of pages you visited. They are never sent

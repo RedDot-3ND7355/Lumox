@@ -178,6 +178,13 @@ pub enum Command {
     SaveCard(crate::vault::Card),
     /// Clear the profile's cookies and its cookie vault.
     SignOutEverywhere,
+    /// Lock this profile (Ctrl+Shift+L, the ⋮ menu, Settings); without a
+    /// PIN, open Settings to set one.
+    LockProfile,
+    /// The lock screen's answer (PIN, recovery, code, new PIN, other profile).
+    LockAnswer(crate::lock_screen::LockOut),
+    /// The profile key changed (PIN on or off): save both vaults again.
+    ResealVaults,
     /// Find in page.
     OpenFind,
     /// (query, direction: 0 = new search from the top, 1 = next, -1 = previous).
@@ -344,6 +351,8 @@ pub struct Chrome {
     pub auth: Option<crate::auth::AuthPrompt>,
     /// "When Lumox starts: Ask me": the profile picker over the first window.
     pub profile_picker: bool,
+    /// The profile is locked: only the lock screen is drawn.
+    pub lock: Option<crate::lock_screen::LockScreen>,
     /// Address bar extras for the active page: reader mode on, and its zoom
     /// when it differs from the default.
     pub reader_active: bool,
@@ -456,6 +465,7 @@ impl Chrome {
             toast_rect: Rect::NOTHING,
             auth: None,
             profile_picker: false,
+            lock: None,
             reader_active: false,
             zoom_badge: None,
             cert_error: false,
@@ -783,6 +793,29 @@ impl Chrome {
         self.popovers.close();
     }
 
+    /// Lock: close everything that shows the profile, then the lock screen.
+    pub fn show_lock(&mut self, screen: crate::lock_screen::LockScreen) {
+        self.close_overlays();
+        self.app_menu.close();
+        self.find_open = false;
+        self.palette = None;
+        self.eyedropper = None;
+        self.login_picker = None;
+        self.card_picker = None;
+        self.auth = None;
+        self.print = None;
+        self.profile_picker = false;
+        self.page_fullscreen = false;
+        self.lock = Some(screen);
+    }
+
+    /// Settings › You and sync, with the "Set a PIN" dialog open.
+    pub fn open_pin_setup(&mut self) {
+        self.page = Some(PageKind::Settings);
+        self.settings_page.open_section("You and sync");
+        self.settings_page.start_pin_setup();
+    }
+
     pub fn time(&self) -> f64 {
         self.egui.egui_ctx.input(|i| i.time)
     }
@@ -923,6 +956,63 @@ impl Chrome {
         self.split_rects = None;
     }
 
+    /// The profile is locked: the lock screen over the whole window, with
+    /// the window's own buttons (and dragging) along the top.
+    fn update_locked(&mut self, window: &Window) -> Vec<Command> {
+        let mut commands = Vec::new();
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let full = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(size.width as f32 / scale, size.height as f32 / scale),
+        );
+        let Self { egui, lock, .. } = self;
+        let Some(screen) = lock.as_mut() else {
+            return commands;
+        };
+        egui.run(window, |ctx| {
+            if let Some(out) = screen.show(ctx, full) {
+                commands.push(Command::LockAnswer(out));
+            }
+            egui::Area::new(Id::new("lumox_lock_window"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                        let controls_w = 3.0 * 36.0 + 2.0 * 4.0 + 12.0;
+                        let free = (full.width() - controls_w - 4.0).max(0.0);
+                        let (_, drag) =
+                            ui.allocate_exact_size(vec2(free, 46.0), Sense::click_and_drag());
+                        if drag.double_clicked() {
+                            window.set_maximized(!window.is_maximized());
+                        } else if drag.drag_started() {
+                            let _ = window.drag_window();
+                        }
+                        if window_button(ui, 0, "Minimize").clicked() {
+                            window.set_minimized(true);
+                        }
+                        let max_label = if window.is_maximized() {
+                            "Restore"
+                        } else {
+                            "Maximize"
+                        };
+                        if window_button(ui, if window.is_maximized() { 2 } else { 1 }, max_label)
+                            .clicked()
+                        {
+                            window.set_maximized(!window.is_maximized());
+                        }
+                        if window_button(ui, 3, "Close").clicked() {
+                            commands.push(Command::Exit);
+                        }
+                    });
+                });
+        });
+        self.content_rect = Rect::NOTHING;
+        self.split_rects = None;
+        commands
+    }
+
     /// Lay out the chrome, size and paint the active web view, and collect commands.
     pub fn update(
         &mut self,
@@ -948,6 +1038,9 @@ impl Chrome {
             .make_current()
             .expect("Could not make RenderingContext current");
 
+        if self.lock.is_some() {
+            return self.update_locked(window);
+        }
         if self.page_fullscreen {
             self.update_fullscreen(window, active_webview);
             return Vec::new();
@@ -1462,6 +1555,8 @@ impl Chrome {
                         Some(SettingsAction::SignOutEverywhere) => {
                             commands.push(Command::SignOutEverywhere)
                         }
+                        Some(SettingsAction::LockNow) => commands.push(Command::LockProfile),
+                        Some(SettingsAction::ResealVaults) => commands.push(Command::ResealVaults),
                         Some(SettingsAction::OpenLegal(doc)) => {
                             commands.push(Command::OpenUrl(legal_url(doc)))
                         }

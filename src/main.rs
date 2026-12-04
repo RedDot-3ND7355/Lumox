@@ -31,6 +31,7 @@ mod history;
 mod history_window;
 mod hls;
 mod keyutils;
+mod lock_screen;
 mod neon;
 mod newtab;
 mod page_controls;
@@ -41,6 +42,7 @@ mod passwords;
 mod pdf_viewer;
 mod popovers;
 mod print;
+mod profile_lock;
 mod profile_picker;
 mod settings;
 mod settings_page;
@@ -188,6 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "--main" => chosen = true,
             "--restore" => RESTORE_SESSION.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--key-stdin" => profile_lock::read_handed_key(),
             _ if address.is_none() => address = Some(arg),
             _ => {}
         }
@@ -224,6 +227,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         start_url,
     };
     Ok(event_loop.run_app(&mut app)?)
+}
+
+/// Open a window of the profile in `dir` ("" = main). A window of this
+/// same, unlocked profile gets its key, so it doesn't ask for the PIN again.
+fn launch_profile(args: &[&str], dir: &str) {
+    let here = storage::profile().unwrap_or_default();
+    let key = (storage::mode() != storage::Mode::Guest && dir == here)
+        .then(vault::profile_key)
+        .flatten();
+    storage::launch_keyed(args, key);
 }
 
 /// The key of a Ctrl shortcut, lowercased. On Windows, Ctrl changes what
@@ -488,6 +501,25 @@ impl Tab {
         }
     }
 
+    /// A tab that isn't loaded yet (it loads when activated).
+    fn frozen(url: Url) -> Self {
+        let title = if newtab::is_new_tab(&url) {
+            "New Tab".to_string()
+        } else {
+            url.host_str().unwrap_or(url.as_str()).to_string()
+        };
+        Self {
+            webview: None,
+            url: Some(url),
+            title,
+            last_active: Instant::now(),
+            key: NEXT_TAB_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            load_started: None,
+            pinned: false,
+            space: active_space(),
+        }
+    }
+
     fn is_frozen(&self) -> bool {
         self.webview.is_none()
     }
@@ -632,6 +664,15 @@ struct Lumox {
     last_metrics: Cell<Option<(Instant, f64)>>,
     /// When the cookie vault was last saved.
     cookie_saved_at: Cell<Instant>,
+    /// The profile is locked (PIN): tabs unloaded, vaults closed.
+    locked: Cell<bool>,
+    /// The last lock signal from this profile's windows this one has seen.
+    lock_seen: Cell<u64>,
+    /// Keyboard or mouse input last came (for "Lock after").
+    last_input: Cell<Instant>,
+    /// Got back in with a recovery password or code: the key, until a new
+    /// PIN is chosen.
+    recovered_key: Cell<Option<[u8; 32]>>,
     /// Recent memory readings for the memory guard (commit size, bytes).
     mem_samples: RefCell<std::collections::VecDeque<(Instant, u64)>>,
     /// When the memory guard last stopped a page.
@@ -1688,6 +1729,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             return;
         }
         self.last_housekeeping.set(now);
+        self.check_lock();
         // The cookie vault, every 5 minutes (a crash loses at most that).
         if self.cookie_saved_at.get().elapsed() > Duration::from_secs(300) {
             self.save_cookie_vault();
@@ -2656,6 +2698,11 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
     /// Save everything before Lumox closes (and clear site data if asked to).
     /// Save the cookie vault now (or delete it if it's turned off).
     fn save_cookie_vault(&self) {
+        // Locked: Servo holds no cookies of this profile (and the vault's key
+        // is gone); the vault on disk is already up to date.
+        if self.locked.get() {
+            return;
+        }
         let (on, clear) = {
             let s = self.settings.borrow();
             (s.cookie_vault, s.clear_on_exit)
@@ -2693,6 +2740,208 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             Err(e) => warn!("Cookie vault: couldn't save ({e})"),
         }
         self.cookie_saved_at.set(Instant::now());
+    }
+
+    /// The lock screen for this profile.
+    fn lock_screen(&self, lock: &profile_lock::LockFile) -> lock_screen::LockScreen {
+        let (name, (r, g, b)) = storage::look();
+        let here = storage::profile().unwrap_or_default();
+        let others = storage::profile_book()
+            .all()
+            .into_iter()
+            .filter(|p| p.dir != here)
+            .map(|p| {
+                let locked =
+                    storage::profile_folder(&p.dir).is_some_and(|d| profile_lock::has_pin_in(&d));
+                let (r, g, b) = p.rgb();
+                (
+                    p.dir.clone(),
+                    p.label(),
+                    egui::Color32::from_rgb(r, g, b),
+                    locked,
+                )
+            })
+            .collect();
+        lock_screen::LockScreen::new(
+            name,
+            egui::Color32::from_rgb(r, g, b),
+            lock.has_recovery(),
+            lock.has_totp(),
+            others,
+        )
+    }
+
+    /// Lock the profile: save the cookie vault, unload every tab, forget
+    /// cookies and the profile key, and show the lock screen. Without a PIN,
+    /// open Settings to set one.
+    fn lock_profile(&self) {
+        if self.locked.get() || storage::mode() == storage::Mode::Guest {
+            return;
+        }
+        let lock = profile_lock::LockFile::load();
+        if !lock.has_pin() {
+            self.chrome.borrow_mut().open_pin_setup();
+            self.window.request_redraw();
+            return;
+        }
+        info!("Locking the profile");
+        self.save_cookie_vault();
+        self.exit_page_fullscreen();
+        self.stop_autoscroll();
+        if self.split.get().is_some() {
+            self.close_split();
+        }
+        self.prewoken.set(None);
+        self.switch_hold.set(None);
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            tab.refresh();
+        }
+        self.save_session();
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            for tab in tabs.iter_mut() {
+                if let Some(pos) = self.scroll_memory.borrow_mut().remove(&tab.key) {
+                    self.restore_scroll.borrow_mut().insert(tab.key, pos);
+                }
+                tab.webview = None; // the page and what it held are freed
+            }
+        }
+        // Nothing may keep a page (or what it asked) alive behind the lock.
+        *self.auth_pending.borrow_mut() = None;
+        *self.hovered_link.borrow_mut() = None;
+        *self.controls.borrow_mut() = page_controls::PageControls::default();
+        self.pw_queue.borrow_mut().clear();
+        self.shortcut_pages.borrow_mut().clear();
+        self.cosmetic_queue.borrow_mut().clear();
+        let (on, clear) = {
+            let s = self.settings.borrow();
+            (s.cookie_vault, s.clear_on_exit)
+        };
+        // The cookies are in the vault: forget them until the PIN is entered.
+        // (Without the vault they'd be lost, so they stay in memory.)
+        if on && !clear {
+            self.servo.site_data_manager().clear_cookies(None);
+        }
+        vault::set_profile_key(None);
+        *self.vault.borrow_mut() = Vault::locked();
+        self.recovered_key.set(None);
+        self.lock_seen.set(profile_lock::LockFile::signal_lock());
+        self.locked.set(true);
+        let screen = self.lock_screen(&lock);
+        self.chrome.borrow_mut().show_lock(screen);
+        self.window.request_redraw();
+    }
+
+    /// The PIN (or a way back in) was right: open the vaults and the tabs.
+    fn unlock_profile(&self, key: [u8; 32]) {
+        info!("Unlocked the profile");
+        vault::set_profile_key(Some(key));
+        *self.vault.borrow_mut() = Vault::load();
+        let (on, clear) = {
+            let s = self.settings.borrow();
+            (s.cookie_vault, s.clear_on_exit)
+        };
+        if on && !clear {
+            let n = cookie_vault::restore(&self.servo);
+            info!("Cookie vault: restored {n} cookies");
+        }
+        self.cookie_saved_at.set(Instant::now());
+        self.last_input.set(Instant::now());
+        self.lock_seen.set(profile_lock::LockFile::load().locked_at);
+        self.recovered_key.set(None);
+        self.locked.set(false);
+        self.chrome.borrow_mut().lock = None;
+        let len = self.tabs.borrow().len();
+        if len == 0 {
+            self.open_tab(newtab::new_tab_url());
+        } else {
+            let index = self.active.get().min(len - 1);
+            self.active.set(usize::MAX);
+            self.activate(index);
+        }
+        self.window.request_redraw();
+    }
+
+    /// What the lock screen asked: check it (slowly: Argon2id) and say how it went.
+    fn lock_answer(&self, answer: lock_screen::LockOut) {
+        use lock_screen::LockOut;
+        let mut lock = profile_lock::LockFile::load();
+        let result = match answer {
+            LockOut::Pin(pin) => match lock.unlock_pin(&pin) {
+                Some(key) => {
+                    self.unlock_profile(key);
+                    return;
+                }
+                None => None,
+            },
+            LockOut::Recovery(password) => lock.unlock_recovery(&password),
+            LockOut::Code(code) => lock.unlock_totp(&code),
+            LockOut::NewPin(pin) => {
+                if let Some(key) = self.recovered_key.get() {
+                    if !lock.change_pin(&key, &pin) {
+                        warn!("Couldn't save the new PIN");
+                    }
+                    self.unlock_profile(key);
+                }
+                return;
+            }
+            LockOut::OpenProfile(dir) => {
+                // Switch: open the other profile, close this locked window
+                // (its tabs come back the next time it's opened).
+                self.run(Command::OpenProfile(dir));
+                self.run(Command::Exit);
+                return;
+            }
+        };
+        let mut chrome = self.chrome.borrow_mut();
+        let now = chrome.time();
+        if let Some(screen) = chrome.lock.as_mut() {
+            match result {
+                Some(key) => {
+                    self.recovered_key.set(Some(key));
+                    screen.recovered();
+                }
+                None => screen.wrong(now, lock.fails(), lock.wait_left()),
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    /// Every few seconds: lock when another window of this profile locked,
+    /// or after "Lock after" without input.
+    fn check_lock(&self) {
+        if self.locked.get() || storage::mode() == storage::Mode::Guest {
+            return;
+        }
+        let lock = profile_lock::LockFile::load();
+        let key = vault::profile_key();
+        if !lock.has_pin() {
+            // Another window turned the PIN off: save without the key.
+            if key.is_some() {
+                vault::set_profile_key(None);
+                self.reseal_vaults();
+            }
+            return;
+        }
+        // Another window turned the PIN on (or set it up again): this one
+        // doesn't have the new key, so it locks and asks for it.
+        let current = key.is_some_and(|k| lock.check_key(&k));
+        let idle = lock.idle_minutes as u64 * 60;
+        if !current
+            || lock.locked_at > self.lock_seen.get()
+            || (idle > 0 && self.last_input.get().elapsed() >= Duration::from_secs(idle))
+        {
+            self.lock_profile();
+        }
+    }
+
+    /// The PIN was turned on or off: write both vaults again, with or
+    /// without the profile key.
+    fn reseal_vaults(&self) {
+        self.vault.borrow_mut().reseal();
+        self.save_cookie_vault();
+        self.lock_seen.set(profile_lock::LockFile::load().locked_at);
+        self.last_input.set(Instant::now());
     }
 
     fn shutdown(&self) {
@@ -3683,6 +3932,9 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             Command::CloseOverlays => self.chrome.borrow_mut().close_overlays(),
             Command::SplitTab(index) => self.open_split(index),
             Command::MoveTab(from, to) => self.move_tab(from, to),
+            Command::LockProfile => self.lock_profile(),
+            Command::LockAnswer(answer) => self.lock_answer(answer),
+            Command::ResealVaults => self.reseal_vaults(),
             Command::SignOutEverywhere => {
                 self.clean(false, true, false, false);
                 cookie_vault::delete();
@@ -4165,20 +4417,20 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             }
             Command::OpenProfile(dir) => {
                 if dir.is_empty() {
-                    storage::launch(&["--main"]);
+                    launch_profile(&["--main"], "");
                 } else {
-                    storage::launch(&["--profile", &dir]);
+                    launch_profile(&["--profile", &dir], &dir);
                 }
             }
             Command::NewWindow(kind) => match kind.as_str() {
-                "private" => storage::launch(&["--private"]),
+                "private" => launch_profile(&["--private"], ""),
                 "guest" => storage::launch(&["--guest"]),
-                "main" => storage::launch(&["--main"]),
+                "main" => launch_profile(&["--main"], ""),
                 "" => match storage::profile() {
-                    Some(p) => storage::launch(&["--profile", &p]),
-                    None => storage::launch(&["--main"]),
+                    Some(p) => launch_profile(&["--profile", &p], &p),
+                    None => launch_profile(&["--main"], ""),
                 },
-                name => storage::launch(&["--profile", name]),
+                name => launch_profile(&["--profile", name], name),
             },
             Command::OpenPrint => self.open_print(),
             Command::PrintFile(url) => {
@@ -4549,6 +4801,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             't' if shift => self.run(Command::ReopenClosed),
             't' => self.run(Command::NewTab),
             'w' => self.run(Command::CloseTab(self.active.get())),
+            'l' if shift => self.run(Command::LockProfile),
             'l' | 'e' => self.chrome.borrow_mut().focus_location(),
             'r' => self.run(Command::Reload),
             'h' => self.run(Command::OpenHistory),
@@ -4908,8 +5161,29 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                 }
                 return;
             }
+            _ if self.locked.get() => {}
             WindowEvent::KeyboardInput { event, .. } if self.handle_shortcut(event) => return,
             _ => {}
+        }
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }
+        ) {
+            self.last_input.set(Instant::now());
+        }
+        // Locked: only the lock screen gets input.
+        if self.locked.get() {
+            let response = self
+                .chrome
+                .borrow_mut()
+                .on_window_event(&self.window, &event);
+            if response.repaint {
+                self.window.request_redraw();
+            }
+            return;
         }
 
         // Decide whether egui (the chrome) or the web page gets this event.
@@ -5983,8 +6257,21 @@ impl ApplicationHandler<WakerEvent> for App {
         servo.setup_logging();
 
         let settings = Settings::load();
+        // A profile with a PIN starts locked, unless the window that opened
+        // this one handed over the key.
+        let lock_file = profile_lock::LockFile::load();
+        let lock_seen = lock_file.locked_at;
+        let start_locked = lock_file.has_pin()
+            && storage::mode() != storage::Mode::Guest
+            && match profile_lock::take_handed_key() {
+                Some(key) if lock_file.check_key(&key) => {
+                    vault::set_profile_key(Some(key));
+                    false
+                }
+                _ => true,
+            };
         // Signed in where you left off: the profile's saved cookies.
-        if settings.cookie_vault && !settings.clear_on_exit {
+        if settings.cookie_vault && !settings.clear_on_exit && !start_locked {
             let n = cookie_vault::restore(&servo);
             info!("Cookie vault: restored {n} cookies");
         }
@@ -6069,11 +6356,19 @@ impl ApplicationHandler<WakerEvent> for App {
             last_metrics: Cell::new(None),
             mem_samples: RefCell::new(std::collections::VecDeque::new()),
             cookie_saved_at: Cell::new(Instant::now()),
+            locked: Cell::new(start_locked),
+            lock_seen: Cell::new(lock_seen),
+            last_input: Cell::new(Instant::now()),
+            recovered_key: Cell::new(None),
             mem_guard_at: Cell::new(None),
             applied_cpu_cap: Cell::new(None),
             stats: RefCell::new(Stats::default()),
             shields: Shields::new(),
-            vault: RefCell::new(Vault::load()),
+            vault: RefCell::new(if start_locked {
+                Vault::locked()
+            } else {
+                Vault::load()
+            }),
             me: RefCell::new(Weak::new()),
             mouse_in_page: Cell::new(Point2D::zero()),
             page_buttons: Cell::new(0),
@@ -6117,7 +6412,28 @@ impl ApplicationHandler<WakerEvent> for App {
                 _ => Vec::new(),
             }
         };
-        if restored.is_empty() {
+        if start_locked {
+            // Locked: the tabs come back unloaded, behind the lock screen.
+            let urls: Vec<Url> = if restored.is_empty() {
+                vec![start_url.clone()]
+            } else {
+                restored.iter().map(|u| newtab::resolve_input(u)).collect()
+            };
+            let meta: Vec<(usize, bool)> =
+                storage::load_json("session_meta.json").unwrap_or_default();
+            let spaces = lumox.settings.borrow().spaces.len().max(1);
+            for (k, url) in urls.into_iter().enumerate() {
+                let mut tab = Tab::frozen(url);
+                if let Some(&(space, pinned)) = meta.get(k) {
+                    tab.space = space.min(spaces - 1);
+                    tab.pinned = pinned;
+                }
+                lumox.tabs.borrow_mut().push(tab);
+            }
+            lumox.active.set(0);
+            let screen = lumox.lock_screen(&lock_file);
+            lumox.chrome.borrow_mut().show_lock(screen);
+        } else if restored.is_empty() {
             lumox.open_tab(start_url.clone());
         } else {
             // Spaces and pins come back with the tabs.

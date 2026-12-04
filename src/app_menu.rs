@@ -11,6 +11,8 @@ use crate::ui::{motion_scale, Command};
 const WIDTH: f32 = 320.0;
 const ROW: f32 = 36.0;
 const SEP: f32 = 13.0;
+/// The "Lock profile" row at the top (and its separator).
+const LOCK_ROW: f32 = 52.0;
 const ROW_TEXT: Color32 = Color32::from_rgb(244, 244, 245);
 const KEY_TEXT: Color32 = Color32::from_rgba_premultiplied(160, 160, 160, 160);
 
@@ -24,6 +26,21 @@ pub struct AppMenu {
     /// mustn't open it again.
     closed_at: f64,
     more_tools: bool,
+    /// This profile has a PIN (read when the menu opens).
+    has_pin: bool,
+}
+
+/// The lock row shows in normal and private windows (not guest ones).
+fn lock_row_shown() -> bool {
+    crate::storage::mode() != crate::storage::Mode::Guest
+}
+
+fn lock_extra() -> f32 {
+    if lock_row_shown() {
+        LOCK_ROW + SEP
+    } else {
+        0.0
+    }
 }
 
 /// What the menu asks the chrome to do besides plain commands.
@@ -80,6 +97,10 @@ impl AppMenu {
         self.anchor = anchor;
         self.opened_at = time;
         self.more_tools = false;
+        if self.open {
+            self.has_pin =
+                crate::storage::data_dir().is_some_and(|d| crate::profile_lock::has_pin_in(&d));
+        }
     }
 
     pub fn close(&mut self) {
@@ -107,14 +128,15 @@ impl AppMenu {
                 Item::Zoom => 40.0,
             })
             .sum::<f32>()
-            + 16.0;
+            + 16.0
+            + lock_extra();
         Rect::from_min_size(pos2(self.anchor.x - WIDTH, self.anchor.y), vec2(WIDTH, h))
     }
 
     fn tools_rect(&self) -> Rect {
         let panel = self.panel_rect();
         Rect::from_min_size(
-            pos2(panel.left() - 236.0, panel.top() + 511.0),
+            pos2(panel.left() - 236.0, panel.top() + 511.0 + lock_extra()),
             vec2(228.0, 7.0 * ROW + 16.0),
         )
     }
@@ -147,6 +169,24 @@ impl AppMenu {
                 let mut y = panel.top() + 8.0;
                 let x0 = panel.left() + 8.0;
                 let w = panel.width() - 16.0;
+                // Lock this profile (mockup LockMenu): set a PIN first if it has none.
+                if lock_row_shown() {
+                    let r = Rect::from_min_size(pos2(x0, y), vec2(w, LOCK_ROW));
+                    if lock_row(ui, r, self.has_pin) {
+                        commands.push(Command::LockProfile);
+                        close = true;
+                    }
+                    y += LOCK_ROW;
+                    let ly = y + SEP / 2.0;
+                    painter.line_segment(
+                        [pos2(x0 + 8.0, ly), pos2(x0 + w - 8.0, ly)],
+                        egui::Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+                        ),
+                    );
+                    y += SEP;
+                }
                 for (i, item) in ITEMS.iter().enumerate() {
                     match item {
                         Item::Sep => {
@@ -325,6 +365,85 @@ impl AppMenu {
         }
         out
     }
+}
+
+/// The cyan "Lock “Work”" row with its padlock tile.
+fn lock_row(ui: &mut egui::Ui, r: Rect, has_pin: bool) -> bool {
+    let cyan = Color32::from_rgb(34, 211, 238);
+    let resp = ui.interact(r, Id::new("lumox_menu_lock"), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(Id::new("lumox_menu_lock_h"), resp.hovered(), 0.25);
+    let painter = ui.painter();
+    painter.rect_filled(
+        r,
+        CornerRadius::same(12),
+        crate::ui::with_alpha(cyan, (18.0 + 20.0 * hover) as u8),
+    );
+    if hover > 0.01 {
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(12),
+            egui::Stroke::new(1.0_f32, crate::ui::with_alpha(cyan, (102.0 * hover) as u8)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let tile = Rect::from_center_size(pos2(r.left() + 27.0, r.center().y), vec2(30.0, 30.0));
+    painter.rect_filled(
+        tile,
+        CornerRadius::same(10),
+        crate::ui::with_alpha(cyan, 36),
+    );
+    painter.rect_stroke(
+        tile,
+        CornerRadius::same(10),
+        egui::Stroke::new(1.0_f32, crate::ui::with_alpha(cyan, 102)),
+        egui::StrokeKind::Inside,
+    );
+    // Padlock.
+    let ink = Color32::from_rgb(103, 232, 249);
+    let c = tile.center();
+    let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(11.0, 8.0));
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(2),
+        egui::Stroke::new(1.6_f32, ink),
+        egui::StrokeKind::Middle,
+    );
+    let pts: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+            c + vec2(a.cos() * 3.5, a.sin() * 4.0 - 1.5)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, ink)));
+    let name = crate::ui::truncate(&crate::storage::look().0, 18);
+    painter.text(
+        pos2(tile.right() + 12.0, r.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        format!("Lock “{name}”"),
+        FontId::new(13.5, crate::ui::semibold()),
+        Color32::from_rgb(250, 250, 250),
+    );
+    painter.text(
+        pos2(tile.right() + 12.0, r.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        if has_pin {
+            "Hides everything until the PIN is entered"
+        } else {
+            "Set a PIN first to lock this profile"
+        },
+        FontId::proportional(11.5),
+        Color32::from_rgb(139, 139, 149),
+    );
+    painter.text(
+        pos2(r.right() - 12.0, r.center().y),
+        Align2::RIGHT_CENTER,
+        "Ctrl ⇧ L",
+        FontId::monospace(11.0),
+        KEY_TEXT,
+    );
+    resp.clicked()
 }
 
 /// Chromium's zoom steps.

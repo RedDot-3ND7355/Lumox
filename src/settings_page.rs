@@ -77,6 +77,8 @@ pub struct SettingsPage {
     >,
     /// You and sync: the profile list and its dialogs.
     prof: ProfilesUi,
+    /// You and sync: the profile PIN and its dialogs.
+    pin: PinUi,
     /// New search engine being typed: name, keyword, address.
     engine_draft: [String; 3],
     engine_error: Option<String>,
@@ -99,6 +101,56 @@ struct ProfilesUi {
     worker_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
+/// Settings › You and sync › Lock this profile with a PIN.
+#[derive(Default)]
+struct PinUi {
+    lock: Option<crate::profile_lock::LockFile>,
+    loaded_at: f64,
+    dialog: Option<PinDialog>,
+    /// What just happened.
+    note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum PinKind {
+    /// Turn the PIN on: the PIN, then a way back in.
+    #[default]
+    Set,
+    Change,
+    Ways,
+    Off,
+}
+
+#[derive(Default)]
+struct PinDialog {
+    kind: PinKind,
+    step: u8,
+    old: String,
+    p1: String,
+    p2: String,
+    /// 0: recovery password, 1: authenticator app.
+    tab: usize,
+    r1: String,
+    r2: String,
+    /// A new authenticator secret being set up, and the code typed for it.
+    secret: Vec<u8>,
+    code: String,
+    /// Ways dialog: remove the recovery password / the authenticator.
+    drop_recovery: bool,
+    drop_totp: bool,
+    error: Option<String>,
+}
+
+impl PinDialog {
+    fn new(kind: PinKind) -> Self {
+        Self {
+            kind,
+            secret: crate::profile_lock::new_totp_secret(),
+            ..Default::default()
+        }
+    }
+}
+
 struct ProfileEditor {
     /// None: a new profile.
     dir: Option<String>,
@@ -110,6 +162,10 @@ struct ProfileEditor {
 
 pub enum SettingsAction {
     SignOutEverywhere,
+    /// Lock this profile now.
+    LockNow,
+    /// The profile key changed: save both vaults again.
+    ResealVaults,
     /// LICENSE, BRAND, THIRD-PARTY-NOTICES or PRIVACY.
     OpenLegal(&'static str),
     OpenProfile(String),
@@ -122,6 +178,15 @@ pub enum SettingsAction {
 }
 
 impl SettingsPage {
+    /// Open the "Set a PIN" dialog (the ⋮ menu's Lock, without a PIN).
+    pub fn start_pin_setup(&mut self) {
+        self.pin.lock = None;
+        self.pin.note = None;
+        if !crate::profile_lock::LockFile::load().has_pin() {
+            self.pin.dialog = Some(PinDialog::new(PinKind::Set));
+        }
+    }
+
     pub fn open_section(&mut self, name: &str) {
         if let Some(i) = SECTIONS.iter().position(|s| *s == name) {
             self.go(i);
@@ -268,13 +333,22 @@ impl SettingsPage {
             "You and sync" => {
                 action = self.profiles_section(ui);
                 ui.add_space(14.0);
+                if crate::storage::mode() != crate::storage::Mode::Guest {
+                    if let Some(a) = self.pin_section(ui) {
+                        action = Some(a);
+                    }
+                    ui.add_space(14.0);
+                }
                 if crate::storage::mode() == crate::storage::Mode::Normal {
+                    let keyed = crate::vault::profile_key().is_some();
                     card(ui, |ui| {
                         toggle_row(
                             ui,
                             "Cookie vault",
                             if s.clear_on_exit {
                                 "Off while \"Clear cookies and site data when you close Lumox\" is on (Privacy and security)"
+                            } else if keyed {
+                                "Keeps you signed in to sites between restarts. Saved encrypted with your PIN and Windows account, every few minutes and when Lumox closes"
                             } else {
                                 "Keeps you signed in to sites between restarts. Saved encrypted with your Windows account, every few minutes and when Lumox closes"
                             },
@@ -1717,6 +1791,473 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 impl SettingsPage {
+    /// Lock this profile with a PIN (mockup ProfilePin): the switch, Lock
+    /// now, Change PIN, Lock after, Ways back in, and their dialog.
+    fn pin_section(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
+        use crate::profile_lock::{self as pl, LockFile};
+        let mut action = None;
+        let now = ui.input(|i| i.time);
+        let st = &mut self.pin;
+        if st.lock.is_none() || now - st.loaded_at > 3.0 {
+            st.lock = Some(LockFile::load());
+            st.loaded_at = now;
+        }
+        let lock = st.lock.clone().unwrap_or_default();
+        let on = lock.has_pin();
+        let mut reload = false;
+        card(ui, |ui| {
+            let mut toggled = on;
+            toggle_row(
+                ui,
+                "Lock this profile with a PIN",
+                if on {
+                    "On · asked when this profile opens, and it encrypts its cookies and saved passwords"
+                } else {
+                    "Ask for a PIN before this profile opens"
+                },
+                "lumox_set_pin",
+                &mut toggled,
+                !on,
+            );
+            if toggled != on {
+                st.note = None;
+                st.dialog = Some(PinDialog::new(if on { PinKind::Off } else { PinKind::Set }));
+            }
+            if on {
+                row(
+                    ui,
+                    "Lock now",
+                    "Hides this profile behind the lock screen until the PIN is entered (also Ctrl+Shift+L)",
+                    false,
+                    |ui| {
+                        if pill(ui, "Change PIN", true) {
+                            st.note = None;
+                            st.dialog = Some(PinDialog::new(PinKind::Change));
+                        }
+                        if pill(ui, "Lock", true) {
+                            action = Some(SettingsAction::LockNow);
+                        }
+                    },
+                );
+                row(
+                    ui,
+                    "Lock after",
+                    "Lock when Lumox has had no keyboard or mouse input this long",
+                    false,
+                    |ui| {
+                        for (minutes, label) in [
+                            (240, "4 hours"),
+                            (60, "1 hour"),
+                            (15, "15 min"),
+                            (0, "Never"),
+                        ] {
+                            if choice(ui, label, lock.idle_minutes == minutes) {
+                                let mut l = LockFile::load();
+                                l.idle_minutes = minutes;
+                                l.save();
+                                reload = true;
+                            }
+                        }
+                    },
+                );
+                let mut ways = Vec::new();
+                if lock.has_recovery() {
+                    ways.push("recovery password");
+                }
+                if lock.has_totp() {
+                    ways.push("authenticator app");
+                }
+                let sub = if ways.is_empty() {
+                    "None set up: a forgotten PIN can't be reset".to_string()
+                } else {
+                    format!("If you forget the PIN: {}", ways.join(" or "))
+                };
+                row(ui, "Ways back in", &sub, true, |ui| {
+                    if pill(ui, "Manage", true) {
+                        st.note = None;
+                        st.dialog = Some(PinDialog::new(PinKind::Ways));
+                    }
+                });
+            }
+            if let Some(n) = &st.note {
+                note(ui, n);
+                ui.add_space(12.0);
+            }
+        });
+
+        let Some(d) = st.dialog.as_mut() else {
+            if reload {
+                st.lock = None;
+            }
+            return action;
+        };
+        ui.add_space(14.0);
+        let cyan = Color32::from_rgb(34, 211, 238);
+        let red = Color32::from_rgb(252, 165, 165);
+        let green = Color32::from_rgb(110, 231, 183);
+        let amber = Color32::from_rgb(251, 191, 36);
+        let name = crate::storage::look().0;
+        let pin_step = (d.kind == PinKind::Set && d.step == 0) || d.kind == PinKind::Change;
+        let ways_step = (d.kind == PinKind::Set && d.step == 1) || d.kind == PinKind::Ways;
+        let need_old = matches!(d.kind, PinKind::Change | PinKind::Ways | PinKind::Off);
+        let (title, sub) = match d.kind {
+            PinKind::Set if d.step == 0 => ("Set a PIN for this profile".to_string(), name.clone()),
+            PinKind::Set => ("A way back in".to_string(), name.clone()),
+            PinKind::Change => ("Change PIN".to_string(), name.clone()),
+            PinKind::Ways => (
+                "Ways back in".to_string(),
+                "Used only when the PIN is forgotten".to_string(),
+            ),
+            PinKind::Off => (
+                "Turn the PIN off".to_string(),
+                "This profile will open without asking, and its vaults will be encrypted with your Windows account only".to_string(),
+            ),
+        };
+
+        for v in [&mut d.old, &mut d.p1, &mut d.p2] {
+            v.retain(|c| c.is_ascii_digit());
+            v.truncate(8);
+        }
+        d.code.retain(|c| c.is_ascii_digit());
+        d.code.truncate(6);
+        let old_ok = !need_old || d.old.len() >= 4;
+        let pin_ok = d.p1.len() >= 4 && d.p1 == d.p2;
+        let r_ok = d.r1.chars().count() >= 10 && d.r1 == d.r2 && d.r1 != d.p1;
+        let code_ok = d.code.len() == 6 && pl::totp_check_now(&d.secret, &d.code);
+        let keeps_recovery = d.kind == PinKind::Ways && lock.has_recovery() && !d.drop_recovery;
+        let keeps_totp = d.kind == PinKind::Ways && lock.has_totp() && !d.drop_totp;
+        let pw_set = r_ok || keeps_recovery;
+        let auth_set = code_ok || keeps_totp;
+        let ready = old_ok
+            && if pin_step {
+                pin_ok
+            } else if ways_step {
+                pw_set || auth_set
+            } else {
+                true
+            };
+        let hint: Option<(String, Color32)> = if let Some(e) = &d.error {
+            Some((e.clone(), red))
+        } else if pin_step {
+            if !d.p1.is_empty() && d.p1.len() < 4 {
+                Some(("At least 4 digits".into(), red))
+            } else if !d.p2.is_empty() && d.p1 != d.p2 {
+                Some(("The two PINs don't match".into(), red))
+            } else if pin_ok {
+                Some(("Looks good".into(), green))
+            } else {
+                None
+            }
+        } else if ways_step {
+            if d.tab == 0 && !d.r1.is_empty() && d.r1.chars().count() < 10 {
+                Some(("At least 10 characters".into(), red))
+            } else if d.tab == 0 && !d.r1.is_empty() && d.r1 == d.p1 {
+                Some(("Use something other than the PIN".into(), red))
+            } else if d.tab == 0 && !d.r2.is_empty() && d.r1 != d.r2 {
+                Some(("The two don't match".into(), red))
+            } else if d.tab == 1 && d.code.len() == 6 && !code_ok {
+                Some((
+                    "That code doesn't match. Check the app shows Lumox, and try the next one"
+                        .into(),
+                    red,
+                ))
+            } else if d.tab == 1 && !d.code.is_empty() && d.code.len() < 6 {
+                Some(("Enter the 6 digits the app shows".into(), MUTED))
+            } else if !pw_set && !auth_set {
+                Some(("Set up at least one way back in".into(), amber))
+            } else {
+                Some(("Ready".into(), green))
+            }
+        } else {
+            None
+        };
+
+        let mut close = false;
+        let mut save = false;
+        let mut back = false;
+        pages::card_frame()
+            .stroke(Stroke::new(1.0_f32, with_alpha(cyan, 110)))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                        ui.label(
+                            RichText::new(&title)
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::from_rgb(250, 250, 250)),
+                        );
+                        ui.label(RichText::new(&sub).size(12.5).color(MUTED));
+                    });
+                    if d.kind == PinKind::Set {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Step {} of 2", d.step + 1))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(MUTED),
+                            );
+                        });
+                    }
+                });
+                if need_old {
+                    row(ui, "Current PIN", "", false, |ui| {
+                        secret_field(ui, "lumox_pin_old", &mut d.old, "PIN", 220.0);
+                    });
+                }
+                if pin_step {
+                    row(ui, "New PIN", "4 to 8 digits", false, |ui| {
+                        secret_field(ui, "lumox_pin_p1", &mut d.p1, "New PIN", 220.0);
+                    });
+                    row(ui, "Type it again", "", true, |ui| {
+                        secret_field(ui, "lumox_pin_p2", &mut d.p2, "Same PIN", 220.0);
+                    });
+                }
+                if ways_step {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(
+                            "If you forget the PIN, one of these lets you back in to choose a new one. Set up at least one. Nobody can reset the profile from the lock screen.",
+                        )
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if choice(ui, "Recovery password", d.tab == 0) {
+                            d.tab = 0;
+                            d.error = None;
+                        }
+                        if choice(ui, "Authenticator app", d.tab == 1) {
+                            d.tab = 1;
+                            d.error = None;
+                        }
+                    });
+                    if d.tab == 0 {
+                        if d.kind == PinKind::Ways && lock.has_recovery() {
+                            row(
+                                ui,
+                                if d.drop_recovery {
+                                    "The recovery password will be removed"
+                                } else {
+                                    "A recovery password is set"
+                                },
+                                "Type a new one below to replace it",
+                                false,
+                                |ui| {
+                                    let label = if d.drop_recovery { "Keep it" } else { "Remove" };
+                                    if pill(ui, label, true) {
+                                        d.drop_recovery = !d.drop_recovery;
+                                    }
+                                },
+                            );
+                        }
+                        row(ui, "Recovery password", "At least 10 characters", false, |ui| {
+                            secret_field(ui, "lumox_pin_r1", &mut d.r1, "Recovery password", 260.0);
+                        });
+                        row(
+                            ui,
+                            "Type it again",
+                            "Make it different from your PIN and your Windows password, and keep it somewhere safe",
+                            true,
+                            |ui| {
+                                secret_field(ui, "lumox_pin_r2", &mut d.r2, "Same password", 260.0);
+                            },
+                        );
+                    } else {
+                        if d.kind == PinKind::Ways && lock.has_totp() {
+                            row(
+                                ui,
+                                if d.drop_totp {
+                                    "The authenticator will be removed"
+                                } else {
+                                    "An authenticator app is set up"
+                                },
+                                "Scan the code below to replace it",
+                                false,
+                                |ui| {
+                                    let label = if d.drop_totp { "Keep it" } else { "Remove" };
+                                    if pill(ui, label, true) {
+                                        d.drop_totp = !d.drop_totp;
+                                    }
+                                },
+                            );
+                        }
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(18.0, 0.0);
+                            qr_code(ui, &pl::totp_uri(&d.secret, &name), 168.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Scan with Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden…, or type the key:",
+                                    )
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                                let key = grouped_key(&d.secret);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&key)
+                                            .monospace()
+                                            .size(13.5)
+                                            .color(Color32::from_rgb(196, 181, 253)),
+                                    );
+                                    if pill(ui, "Copy", true) {
+                                        ui.ctx().copy_text(key.replace(' ', ""));
+                                    }
+                                });
+                                text_field(ui, "lumox_pin_code", &mut d.code, "Code from the app", 200.0);
+                                ui.label(
+                                    RichText::new(
+                                        "So a code can unlock it, a copy of the profile key is kept encrypted with your Windows account. The lock screen still guards it, but someone signed in to your Windows account with the right tools could reach it. A recovery password alone doesn't need that copy.",
+                                    )
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        way_chip(ui, "Recovery password", pw_set);
+                        way_chip(ui, "Authenticator app", auth_set);
+                    });
+                }
+                if d.kind == PinKind::Off {
+                    ui.add_space(4.0);
+                }
+                ui.add_space(12.0);
+                if let Some((text, color)) = &hint {
+                    ui.label(RichText::new(text).size(12.0).color(*color));
+                }
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = match d.kind {
+                        PinKind::Set if d.step == 0 => "Next",
+                        PinKind::Set => "Turn on PIN",
+                        PinKind::Off => "Turn off",
+                        _ => "Save",
+                    };
+                    if pill(ui, label, ready) {
+                        save = true;
+                    }
+                    let other = if d.kind == PinKind::Set && d.step == 1 {
+                        "Back"
+                    } else {
+                        "Cancel"
+                    };
+                    if pill(ui, other, true) {
+                        if other == "Back" {
+                            back = true;
+                        } else {
+                            close = true;
+                        }
+                    }
+                });
+                ui.add_space(14.0);
+            });
+        if back {
+            d.step = 0;
+            d.error = None;
+        }
+        if save && ready {
+            d.error = None;
+            let recovery = r_ok.then(|| d.r1.clone());
+            let totp = code_ok.then(|| d.secret.clone());
+            match d.kind {
+                PinKind::Set if d.step == 0 => d.step = 1,
+                PinKind::Set => {
+                    let mut l = LockFile::load();
+                    match l.enable(&d.p1, recovery.as_deref(), totp.as_deref()) {
+                        Some(key) => {
+                            crate::vault::set_profile_key(Some(key));
+                            action = Some(SettingsAction::ResealVaults);
+                            st.note = Some(
+                                "PIN on. This profile asks for it when it opens, and its cookies and passwords are now encrypted with it.".into(),
+                            );
+                            close = true;
+                        }
+                        None => d.error = Some("Couldn't save the PIN".into()),
+                    }
+                }
+                kind => {
+                    let mut l = LockFile::load();
+                    if l.wait_left() > 0 {
+                        d.error = Some(format!(
+                            "Too many wrong PINs. Wait {} s, then try again",
+                            l.wait_left()
+                        ));
+                    } else {
+                        match l.unlock_pin(&d.old) {
+                            None => {
+                                d.old.clear();
+                                d.error = Some(if l.wait_left() > 0 {
+                                    format!("Wrong PIN. Wait {} s, then try again", l.wait_left())
+                                } else {
+                                    "The current PIN is wrong".into()
+                                });
+                            }
+                            Some(key) => match kind {
+                                PinKind::Change => {
+                                    if l.change_pin(&key, &d.p1) {
+                                        st.note = Some("PIN changed.".into());
+                                        close = true;
+                                    } else {
+                                        d.error = Some("Couldn't save the PIN".into());
+                                    }
+                                }
+                                PinKind::Ways => {
+                                    let r = if recovery.is_some() {
+                                        Some(recovery.as_deref())
+                                    } else if d.drop_recovery {
+                                        Some(None)
+                                    } else {
+                                        None
+                                    };
+                                    let t = if totp.is_some() {
+                                        Some(totp.as_deref())
+                                    } else if d.drop_totp {
+                                        Some(None)
+                                    } else {
+                                        None
+                                    };
+                                    if l.set_ways(&key, r, t) {
+                                        st.note = Some("Ways back in saved.".into());
+                                        close = true;
+                                    } else {
+                                        d.error = Some("Couldn't save them".into());
+                                    }
+                                }
+                                _ => {
+                                    l.disable();
+                                    crate::vault::set_profile_key(None);
+                                    action = Some(SettingsAction::ResealVaults);
+                                    st.note = Some(
+                                        "PIN off. This profile opens without asking; its vaults use your Windows account only.".into(),
+                                    );
+                                    close = true;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        if close {
+            st.dialog = None;
+            reload = true;
+        }
+        if reload {
+            st.lock = None;
+        }
+        action
+    }
+
     fn profiles_section(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
         let mut action = None;
         let now = ui.input(|i| i.time);
@@ -2508,6 +3049,22 @@ fn radio(ui: &mut egui::Ui, id: (&str, usize), selected: bool) -> bool {
 
 /// A single-line field in the dark capsule style.
 fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width: f32) {
+    text_field_ex(ui, id, text, hint, width, false);
+}
+
+/// A text field that shows dots (PINs, the recovery password).
+fn secret_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width: f32) {
+    text_field_ex(ui, id, text, hint, width, true);
+}
+
+fn text_field_ex(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
     let id = Id::new(id);
     let focused = ui.ctx().memory(|m| m.has_focus(id));
@@ -2548,13 +3105,97 @@ fn text_field(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, width:
             inner,
             egui::TextEdit::singleline(text)
                 .id(id)
+                .password(password)
                 .font(FontId::monospace(12.5))
                 .margin(egui::Margin::ZERO)
                 .vertical_align(egui::Align::Center)
                 .hint_text(crate::ui::truncate(hint, 40)),
         );
-        crate::page_controls::text_menu(&r, id, text, false, false);
+        crate::page_controls::text_menu(&r, id, text, false, password);
     });
+}
+
+/// One of several choices, as a chip (true when it was picked just now).
+fn choice(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let mut on = selected;
+    chip(ui, label, &mut on, None);
+    on != selected && !selected
+}
+
+/// A QR code, dark on white, about `size` points wide.
+fn qr_code(ui: &mut egui::Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+        return;
+    };
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 3;
+    let total = (n + 2 * quiet) as f32;
+    let m = (size / total).floor().max(2.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(m * total), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(r, CornerRadius::same(10), Color32::WHITE);
+    for y in 0..n {
+        for x in 0..n {
+            if matches!(colors[y * n + x], qrcode::Color::Dark) {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        r.min + vec2((x + quiet) as f32 * m, (y + quiet) as f32 * m),
+                        Vec2::splat(m),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(10, 10, 13),
+                );
+            }
+        }
+    }
+}
+
+/// "✓ Recovery password" / "Recovery password · not set".
+fn way_chip(ui: &mut egui::Ui, label: &str, set: bool) {
+    let text = if set {
+        format!("✓ {label}")
+    } else {
+        format!("{label} · not set")
+    };
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.clone(), FontId::proportional(12.0), Color32::WHITE)
+        .size()
+        .x
+        + 24.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+    let (border, ink) = if set {
+        (
+            Color32::from_rgba_unmultiplied(52, 211, 153, 136),
+            Color32::from_rgb(110, 231, 183),
+        )
+    } else {
+        (Color32::from_rgba_unmultiplied(255, 255, 255, 36), MUTED)
+    };
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(12.0),
+        ink,
+    );
+}
+
+/// The authenticator key, in groups of four.
+fn grouped_key(secret: &[u8]) -> String {
+    let b = crate::profile_lock::base32(secret);
+    b.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The mockup's `.sw` rim swatch: a 40 px conic disc; chosen = coloured ring,
