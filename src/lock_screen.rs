@@ -311,7 +311,6 @@ impl LockScreen {
                     v.text_cursor.stroke = Stroke::NONE;
                     v.selection.bg_fill = Color32::TRANSPARENT;
                     v.selection.stroke = Stroke::NONE;
-                    v.widgets.focused.bg_stroke = Stroke::NONE;
                     v.widgets.hovered.bg_stroke = Stroke::NONE;
                     v.widgets.active.bg_stroke = Stroke::NONE;
                     v.extreme_bg_color = Color32::TRANSPARENT;

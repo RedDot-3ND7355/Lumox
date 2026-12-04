@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.16.5"
+version = "0.16.6"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
