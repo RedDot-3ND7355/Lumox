@@ -980,11 +980,20 @@ impl Chrome {
                 .fixed_pos(pos2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_min_height(44.0);
+                        ui.add_space(6.0);
+                        // The Lumox logo and name, like the mockup's top bar.
+                        lumox_logo(ui);
+                        ui.label(
+                            egui::RichText::new("Lumox")
+                                .size(12.5)
+                                .color(Color32::from_rgb(161, 161, 170)),
+                        );
                         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                         let controls_w = 3.0 * 36.0 + 2.0 * 4.0 + 12.0;
-                        let free = (full.width() - controls_w - 4.0).max(0.0);
+                        let free = (full.width() - ui.cursor().left() - controls_w).max(0.0);
                         let (_, drag) =
-                            ui.allocate_exact_size(vec2(free, 46.0), Sense::click_and_drag());
+                            ui.allocate_exact_size(vec2(free, 44.0), Sense::click_and_drag());
                         if drag.double_clicked() {
                             window.set_maximized(!window.is_maximized());
                         } else if drag.drag_started() {
