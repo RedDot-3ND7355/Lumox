@@ -449,6 +449,77 @@ fn legacy_data_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/lumox"))
 }
 
+/// Files that say what you did (history, bookmarks, open tabs, downloads,
+/// the site lists from settings). With a profile PIN they're encrypted with
+/// the profile key (see `vault::seal`); without one they stay plain JSON.
+const PROTECTED: [&str; 6] = [
+    "history.json",
+    "bookmarks.json",
+    "session.json",
+    "session_meta.json",
+    "downloads.json",
+    "private.json",
+];
+
+fn protected(name: &str) -> bool {
+    PROTECTED.contains(&name)
+}
+
+/// The profile is locked: protected files are neither read nor written.
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_locked(on: bool) {
+    LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_locked() -> bool {
+    LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Delete `name` from the data folder.
+pub fn remove(name: &str) {
+    if let Some(dir) = data_dir() {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+fn looks_like_json(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_none_or(|b| matches!(b, b'{' | b'[' | b'"'))
+}
+
+/// The JSON in a file as read: plain, or decrypted. `None`: encrypted and
+/// can't be opened now (locked, or another window's newer key), which is
+/// not the same as broken.
+fn decode(name: &str, raw: Vec<u8>) -> Option<Vec<u8>> {
+    if !protected(name) || looks_like_json(&raw) {
+        return Some(raw);
+    }
+    match crate::vault::unseal(&raw) {
+        Ok(plain) => Some(plain),
+        Err(e) => {
+            warn!("{name} is encrypted and can't be opened now ({e})");
+            None
+        }
+    }
+}
+
+/// What to write for `name`: plain JSON, or encrypted with the profile key
+/// when it has a PIN. `None`: don't write (it has a PIN but this window
+/// doesn't hold its key).
+fn encode(name: &str, json: Vec<u8>) -> Option<Vec<u8>> {
+    if !protected(name) {
+        return Some(json);
+    }
+    match crate::profile_lock::key_state() {
+        crate::profile_lock::KeyState::NoPin => Some(json),
+        crate::profile_lock::KeyState::Current(_) => crate::vault::seal(&json).ok(),
+        crate::profile_lock::KeyState::Missing => None,
+    }
+}
+
 /// What this window last read or wrote for each file: its modified time and
 /// contents. Several Lumox windows of the same profile share these files;
 /// before saving, a window merges in what the others wrote since (see
@@ -483,7 +554,11 @@ pub fn merge_disk<T: Serialize + DeserializeOwned>(name: &str, ours: &T) -> Opti
     if seen.modified == Some(now) {
         return None;
     }
-    let theirs: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    if protected(name) && is_locked() {
+        return None;
+    }
+    let theirs: serde_json::Value =
+        serde_json::from_slice(&decode(name, std::fs::read(&path).ok()?)?).ok()?;
     let ours = serde_json::to_value(ours).ok()?;
     let merged = merge3(&seen.value, &ours, &theirs);
     // From now on their version is part of what we've seen.
@@ -512,8 +587,11 @@ pub fn merge3(
 
 /// Read `name` from the data folder. Missing or unreadable files give `None`.
 pub fn load_json<T: DeserializeOwned>(name: &str) -> Option<T> {
+    if protected(name) && is_locked() {
+        return None;
+    }
     let path = data_dir()?.join(name);
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = decode(name, std::fs::read(&path).ok()?)?;
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         remember(name, modified(&path), value);
     }
@@ -541,13 +619,20 @@ pub fn load_json<T: DeserializeOwned>(name: &str) -> Option<T> {
 /// never leaves a half-written file).
 pub fn save_json<T: Serialize>(name: &str, value: &T) {
     let Some(dir) = data_dir() else { return };
+    if protected(name) && is_locked() {
+        return;
+    }
     let result = std::fs::create_dir_all(&dir)
         .and_then(|_| serde_json::to_vec_pretty(value).map_err(std::io::Error::other))
         .and_then(|bytes| {
             let path = dir.join(name);
             // Unique per process: two Lumox windows may save at once.
             let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, &bytes)?;
+            let Some(out) = encode(name, bytes.clone()) else {
+                warn!("Not saving {name}: the profile's PIN key isn't open in this window");
+                return Ok(());
+            };
+            std::fs::write(&tmp, &out)?;
             std::fs::rename(&tmp, &path)?;
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 remember(name, modified(&path), value);

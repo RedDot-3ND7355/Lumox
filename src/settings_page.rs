@@ -1596,7 +1596,11 @@ impl SettingsPage {
                     toggle_row(
                         ui,
                         "Error logging",
-                        "Saves lumox.log, servo.log and gst.log (media) for bug reports (the sites you visit are in them; private windows never log). Lumox offers to restart when you change it",
+                        if crate::vault::profile_key().is_some() {
+                            "Saves lumox.log, servo.log and gst.log (media) for bug reports. The sites you visit are in them, and they aren't encrypted with this profile's PIN: turn it off again once the report is sent"
+                        } else {
+                            "Saves lumox.log, servo.log and gst.log (media) for bug reports (the sites you visit are in them; private windows never log). Lumox offers to restart when you change it"
+                        },
                         "lumox_set_error_log",
                         &mut s.error_log,
                         false,
@@ -1811,7 +1815,7 @@ impl SettingsPage {
                 ui,
                 "Lock this profile with a PIN",
                 if on {
-                    "On · asked when this profile opens, and it encrypts its cookies and saved passwords"
+                    "On · asked when this profile opens. It also encrypts the profile's passwords, cookies, history, bookmarks, open tabs and downloads list"
                 } else {
                     "Ask for a PIN before this profile opens"
                 },
@@ -1910,7 +1914,7 @@ impl SettingsPage {
             ),
             PinKind::Off => (
                 "Turn the PIN off".to_string(),
-                "This profile will open without asking, and its vaults will be encrypted with your Windows account only".to_string(),
+                "This profile will open without asking. Passwords and cookies stay encrypted with your Windows account; history, bookmarks and tabs are saved unencrypted".to_string(),
             ),
         };
 
@@ -2178,7 +2182,7 @@ impl SettingsPage {
                             crate::vault::set_profile_key(Some(key));
                             action = Some(SettingsAction::ResealVaults);
                             st.note = Some(
-                                "PIN on. This profile asks for it when it opens, and its cookies and passwords are now encrypted with it.".into(),
+                                "PIN on. This profile asks for it when it opens, and its passwords, cookies, history, bookmarks, tabs and site settings are now encrypted with it.".into(),
                             );
                             close = true;
                         }
@@ -2238,7 +2242,7 @@ impl SettingsPage {
                                     crate::vault::set_profile_key(None);
                                     action = Some(SettingsAction::ResealVaults);
                                     st.note = Some(
-                                        "PIN off. This profile opens without asking; its vaults use your Windows account only.".into(),
+                                        "PIN off. This profile opens without asking. Its passwords and cookies use your Windows account only, and its history and bookmarks are saved unencrypted again.".into(),
                                     );
                                     close = true;
                                 }

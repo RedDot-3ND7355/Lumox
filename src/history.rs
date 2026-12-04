@@ -38,6 +38,12 @@ impl History {
         crate::storage::load_json(FILE).unwrap_or_default()
     }
 
+    /// Save on the next save (the PIN key changed, or a save was held back
+    /// while the profile was locked).
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn visits(&self) -> &[Visit] {
         &self.visits
     }

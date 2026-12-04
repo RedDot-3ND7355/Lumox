@@ -84,6 +84,27 @@ pub fn take_handed_key() -> Option<[u8; 32]> {
     HANDED.lock().ok().and_then(|mut k| k.take())
 }
 
+/// Whether saved data gets the profile key.
+pub enum KeyState {
+    /// No PIN: the Windows account only.
+    NoPin,
+    /// A PIN, and this window holds its key.
+    Current([u8; 32]),
+    /// A PIN, but this window doesn't hold its (current) key: don't write.
+    Missing,
+}
+
+pub fn key_state() -> KeyState {
+    let lock = LockFile::load();
+    if !lock.has_pin() {
+        return KeyState::NoPin;
+    }
+    match crate::vault::profile_key() {
+        Some(k) if lock.check_key(&k) => KeyState::Current(k),
+        _ => KeyState::Missing,
+    }
+}
+
 /// Does the profile in `dir` have a PIN?
 pub fn has_pin_in(dir: &std::path::Path) -> bool {
     std::fs::read(dir.join("lock.json"))

@@ -27,13 +27,18 @@ Everything Lumox keeps stays on your computer, in
 - With a profile PIN, `lock.json`: the profile key wrapped by your PIN and by
   your recovery password (Argon2id and AES-256-GCM), and, if you set up an
   authenticator app, its secret and a copy of the key encrypted with your
-  Windows account. Both vaults are then encrypted with the profile key too.
+  Windows account. Both vaults are then encrypted with the profile key too,
+  and so are the history, bookmarks, open tabs, downloads list and the
+  settings that name sites (`private.json`: site permissions and zoom, new-tab
+  shortcuts, user scripts and the like). Without a PIN these stay plain JSON.
 - Error logs (`lumox.log`, `servo.log`, `gst.log`) only if you turn on
-  Settings › About › Error logging, and `crash.log` when Lumox crashes. They
+  Settings › About › Error logging, and `crash.log` when Lumox crashes (each
+  in the profile's own folder; error logs aren't encrypted, even with a PIN). They
   can contain the addresses of pages you visited. They are never sent
   anywhere; you choose whether to share them, for example in a bug report.
 
 Private windows keep no history, cookies or site data after they close.
+They belong to the profile they were opened from (its bookmarks, its PIN).
 Guest windows start empty and are deleted when they close.
 
 You can delete this data at any time: Settings › Privacy and security

@@ -125,6 +125,12 @@ impl Bookmarks {
         }
     }
 
+    /// Save on the next save (the PIN key changed, or a save was held back
+    /// while the profile was locked).
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn total(&self) -> usize {
         self.folders.iter().map(|f| f.items.len()).sum()
     }

@@ -216,6 +216,12 @@ impl Downloads {
         }
     }
 
+    /// Save on the next save (the PIN key changed, or a save was held back
+    /// while the profile was locked).
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
     /// Combined speed of everything downloading now, bytes per second.
     pub fn speed(&self) -> f64 {
         self.items

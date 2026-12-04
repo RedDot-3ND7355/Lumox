@@ -510,8 +510,10 @@ const KEYED: &[u8] = b"LMXK1";
 /// Encrypt saved data (passwords, cookies): with the profile key when the
 /// profile has a PIN, then with the Windows account.
 pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
-    match profile_key() {
-        Some(key) => {
+    use crate::profile_lock::KeyState;
+    match crate::profile_lock::key_state() {
+        KeyState::Missing => Err("The profile is locked".to_string()),
+        KeyState::Current(key) => {
             let mut inner = KEYED.to_vec();
             inner.extend(
                 crate::profile_lock::seal_with(&key, plain)
@@ -519,7 +521,7 @@ pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
             );
             protect::encrypt(&inner)
         }
-        None => protect::encrypt(plain),
+        KeyState::NoPin => protect::encrypt(plain),
     }
 }
 

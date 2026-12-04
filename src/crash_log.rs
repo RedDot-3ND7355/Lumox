@@ -1,6 +1,7 @@
 //! When Lumox stops unexpectedly, leave a note saying why: Rust panics and
 //! Windows crashes (access violations and the like) are written to
-//! `crash.log` in Lumox's data folder (%LOCALAPPDATA%\Lumox), and a message
+//! `crash.log` in the profile's data folder (%LOCALAPPDATA%\Lumox, or its
+//! folder under `profiles\`), and a message
 //! box says where it is.
 
 use std::io::Write;
@@ -58,8 +59,10 @@ fn message_box(text: &str) {
     eprintln!("{text}");
 }
 
-pub fn install() {
-    let Some(dir) = crate::storage::root_dir() else {
+/// Keep the log in this window's profile folder (once the profile is known),
+/// so a profile's crashes and closes stay with that profile.
+pub fn use_folder(dir: Option<PathBuf>) {
+    let Some(dir) = dir else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
@@ -73,7 +76,10 @@ pub fn install() {
     }
     let _ = LOG.set(file);
     write(&format!("Lumox {} started", env!("CARGO_PKG_VERSION")));
+}
 
+/// Catch panics and Windows crashes (the log file is chosen by `use_folder`).
+pub fn install() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();

@@ -5,6 +5,22 @@
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "settings.json";
+/// With a profile PIN: the settings below, encrypted (see `storage`).
+const PRIVATE_FILE: &str = "private.json";
+/// Settings that name sites (or say what you do on them).
+const PRIVATE_FIELDS: [&str; 11] = [
+    "site_permissions",
+    "never_freeze",
+    "shields_off_sites",
+    "dark_off_sites",
+    "zapped",
+    "shortcuts",
+    "site_zoom",
+    "custom_engines",
+    "external_allowed",
+    "user_scripts",
+    "startup_url",
+];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,16 +343,84 @@ impl Settings {
 
     /// The saved settings, or the defaults on first run.
     pub fn load() -> Self {
-        crate::storage::load_json(FILE).unwrap_or_default()
+        let mut s: Self = crate::storage::load_json(FILE).unwrap_or_default();
+        s.load_private();
+        s
+    }
+
+    /// With a profile PIN, the settings that name sites live encrypted in
+    /// `private.json`: read them in (once the profile is unlocked).
+    pub fn load_private(&mut self) {
+        let Some(serde_json::Value::Object(private)) =
+            crate::storage::load_json::<serde_json::Value>(PRIVATE_FILE)
+        else {
+            return;
+        };
+        self.set_fields(private);
+    }
+
+    /// Forget the site lists (the profile locked).
+    pub fn clear_private(&mut self) {
+        let Ok(serde_json::Value::Object(defaults)) = serde_json::to_value(Self::default()) else {
+            return;
+        };
+        let fields = defaults
+            .into_iter()
+            .filter(|(k, _)| PRIVATE_FIELDS.contains(&k.as_str()))
+            .collect();
+        self.set_fields(fields);
+    }
+
+    fn set_fields(&mut self, fields: serde_json::Map<String, serde_json::Value>) {
+        let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&*self) else {
+            return;
+        };
+        for (k, v) in fields {
+            if PRIVATE_FIELDS.contains(&k.as_str()) {
+                all.insert(k, v);
+            }
+        }
+        if let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) {
+            *self = s;
+        }
     }
 
     /// Save, keeping changes another Lumox window made meanwhile (they're
-    /// merged into `self` too).
+    /// merged into `self` too). With a PIN, the site lists go to the
+    /// encrypted `private.json` instead of `settings.json`.
     pub fn save(&mut self) {
         if let Some(merged) = crate::storage::merge_disk(FILE, &*self) {
             *self = merged;
         }
-        crate::storage::save_json(FILE, self);
+        let pin = crate::storage::data_dir().is_some_and(|d| crate::profile_lock::has_pin_in(&d));
+        if !pin {
+            crate::storage::save_json(FILE, self);
+            if !crate::storage::is_locked() {
+                crate::storage::remove(PRIVATE_FILE);
+            }
+            return;
+        }
+        let Ok(serde_json::Value::Object(mut open)) = serde_json::to_value(&*self) else {
+            return;
+        };
+        let mut private = serde_json::Map::new();
+        for k in PRIVATE_FIELDS {
+            if let Some(v) = open.remove(k) {
+                private.insert(k.to_string(), v);
+            }
+        }
+        // Locked: the site lists in memory are empty; leave the file alone.
+        if !crate::storage::is_locked() {
+            let mut private = serde_json::Value::Object(private);
+            if let Some(merged) = crate::storage::merge_disk(PRIVATE_FILE, &private) {
+                private = merged;
+                if let serde_json::Value::Object(m) = private.clone() {
+                    self.set_fields(m);
+                }
+            }
+            crate::storage::save_json(PRIVATE_FILE, &private);
+        }
+        crate::storage::save_json(FILE, &serde_json::Value::Object(open));
     }
 }
 

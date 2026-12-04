@@ -209,6 +209,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     storage::init(mode, profile);
+    // Guest folders are deleted when the window closes: their notes go to
+    // the main folder.
+    crash_log::use_folder(if mode == storage::Mode::Guest {
+        storage::root_dir()
+    } else {
+        storage::data_dir()
+    });
     storage::mark_profile_used();
     newtab::set_mode(mode);
     newtab::set_shortcuts(&Settings::load().shortcuts);
@@ -670,6 +677,9 @@ struct Lumox {
     lock_seen: Cell<u64>,
     /// Keyboard or mouse input last came (for "Lock after").
     last_input: Cell<Instant>,
+    /// Started locked: the start address and whether the last run crashed,
+    /// for opening the first tabs once unlocked.
+    deferred_start: RefCell<Option<(Url, bool)>>,
     /// Got back in with a recovery password or code: the key, until a new
     /// PIN is chosen.
     recovered_key: Cell<Option<[u8; 32]>>,
@@ -2742,6 +2752,46 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
         self.cookie_saved_at.set(Instant::now());
     }
 
+    /// The first tabs: an address given on the command line, the last
+    /// session after a crash, else Settings › On startup.
+    fn open_start_tabs(&self, start_url: Url, crashed: bool) {
+        let explicit = EXPLICIT_ADDRESS.load(std::sync::atomic::Ordering::Relaxed)
+            || storage::mode() != storage::Mode::Normal;
+        let (startup, startup_url) = {
+            let s = self.settings.borrow();
+            (s.startup, s.startup_url.clone())
+        };
+        let restored: Vec<String> = if explicit {
+            Vec::new()
+        } else if crashed {
+            info!("Lumox didn't close cleanly: restoring the last session");
+            storage::load_json::<Vec<String>>("session.json").unwrap_or_default()
+        } else {
+            match startup {
+                1 => storage::load_json::<Vec<String>>("session.json").unwrap_or_default(),
+                2 if !startup_url.trim().is_empty() => vec![startup_url],
+                _ => Vec::new(),
+            }
+        };
+        if restored.is_empty() {
+            self.open_tab(start_url);
+            return;
+        }
+        // Spaces and pins come back with the tabs.
+        let meta: Vec<(usize, bool)> = storage::load_json("session_meta.json").unwrap_or_default();
+        let spaces = self.settings.borrow().spaces.len().max(1);
+        for (k, url) in restored.iter().enumerate() {
+            self.open_tab(newtab::resolve_input(url));
+            if let Some(&(space, pinned)) = meta.get(k) {
+                if let Some(tab) = self.tabs.borrow_mut().last_mut() {
+                    tab.space = space.min(spaces - 1);
+                    tab.pinned = pinned;
+                }
+            }
+        }
+        self.activate(0);
+    }
+
     /// The lock screen for this profile.
     fn lock_screen(&self, lock: &profile_lock::LockFile) -> lock_screen::LockScreen {
         let (name, (r, g, b)) = storage::look();
@@ -2797,6 +2847,21 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
             tab.refresh();
         }
         self.save_session();
+        // Everything that says what was done in this profile is written now
+        // (encrypted) and forgotten until the PIN is entered.
+        self.history.borrow_mut().save_if_dirty();
+        self.bookmarks.borrow_mut().save_if_dirty();
+        self.downloads.borrow_mut().save_if_dirty();
+        self.settings.borrow_mut().save();
+        storage::set_locked(true);
+        *self.history.borrow_mut() = History::load();
+        *self.bookmarks.borrow_mut() = Bookmarks::load();
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.clear_private();
+            *self.saved_settings.borrow_mut() = settings.clone();
+        }
+        self.closed.borrow_mut().clear();
         {
             let mut tabs = self.tabs.borrow_mut();
             for tab in tabs.iter_mut() {
@@ -2836,7 +2901,25 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
     fn unlock_profile(&self, key: [u8; 32]) {
         info!("Unlocked the profile");
         vault::set_profile_key(Some(key));
+        storage::set_locked(false);
         *self.vault.borrow_mut() = Vault::load();
+        *self.history.borrow_mut() = History::load();
+        *self.bookmarks.borrow_mut() = Bookmarks::load();
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.load_private();
+            newtab::set_shortcuts(&settings.shortcuts);
+            *self.saved_settings.borrow_mut() = settings.clone();
+        }
+        let deferred = self.deferred_start.borrow_mut().take();
+        if deferred.is_some() {
+            // Started locked: the downloads list couldn't be read until now.
+            *self.downloads.borrow_mut() = Downloads::load();
+        } else {
+            // Anything that finished while locked wasn't saved yet.
+            self.downloads.borrow_mut().touch();
+        }
+        self.sync_extensions(true);
         let (on, clear) = {
             let s = self.settings.borrow();
             (s.cookie_vault, s.clear_on_exit)
@@ -2852,7 +2935,12 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
         self.locked.set(false);
         self.chrome.borrow_mut().lock = None;
         let len = self.tabs.borrow().len();
-        if len == 0 {
+        if let Some((start_url, crashed)) = deferred {
+            // The placeholder tab makes way for the real first tabs.
+            self.tabs.borrow_mut().clear();
+            self.active.set(0);
+            self.open_start_tabs(start_url, crashed);
+        } else if len == 0 {
             self.open_tab(newtab::new_tab_url());
         } else {
             let index = self.active.get().min(len - 1);
@@ -2940,6 +3028,16 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
     fn reseal_vaults(&self) {
         self.vault.borrow_mut().reseal();
         self.save_cookie_vault();
+        // History, bookmarks, tabs, downloads and the site lists too.
+        self.history.borrow_mut().touch();
+        self.history.borrow_mut().save_if_dirty();
+        self.bookmarks.borrow_mut().touch();
+        self.bookmarks.borrow_mut().save_if_dirty();
+        self.downloads.borrow_mut().touch();
+        self.downloads.borrow_mut().save_if_dirty();
+        self.saved_session.borrow_mut().clear();
+        self.save_session();
+        self.settings.borrow_mut().save();
         self.lock_seen.set(profile_lock::LockFile::load().locked_at);
         self.last_input.set(Instant::now());
     }
@@ -3078,7 +3176,12 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                 let command = match get("how") {
                     "split" => Command::SplitWithUrl(url.to_string()),
                     "private" => {
-                        storage::launch(&["--private", url.as_str()]);
+                        match storage::profile() {
+                            Some(p) => {
+                                launch_profile(&["--private", "--profile", &p, url.as_str()], &p)
+                            }
+                            None => launch_profile(&["--private", "--main", url.as_str()], ""),
+                        }
                         return;
                     }
                     _ => Command::OpenUrl(url.to_string()),
@@ -4423,7 +4526,11 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                 }
             }
             Command::NewWindow(kind) => match kind.as_str() {
-                "private" => launch_profile(&["--private"], ""),
+                // A private window of this profile (its bookmarks, its PIN).
+                "private" => match storage::profile() {
+                    Some(p) => launch_profile(&["--private", "--profile", &p], &p),
+                    None => launch_profile(&["--private", "--main"], ""),
+                },
                 "guest" => storage::launch(&["--guest"]),
                 "main" => launch_profile(&["--main"], ""),
                 "" => match storage::profile() {
@@ -6256,7 +6363,7 @@ impl ApplicationHandler<WakerEvent> for App {
             .build();
         servo.setup_logging();
 
-        let settings = Settings::load();
+        let mut settings = Settings::load();
         // A profile with a PIN starts locked, unless the window that opened
         // this one handed over the key.
         let lock_file = profile_lock::LockFile::load();
@@ -6270,6 +6377,13 @@ impl ApplicationHandler<WakerEvent> for App {
                 }
                 _ => true,
             };
+        // Locked: history, bookmarks, tabs and the site lists stay encrypted
+        // on disk until the PIN is entered.
+        storage::set_locked(start_locked);
+        if !start_locked {
+            settings.load_private();
+            newtab::set_shortcuts(&settings.shortcuts);
+        }
         // Signed in where you left off: the profile's saved cookies.
         if settings.cookie_vault && !settings.clear_on_exit && !start_locked {
             let n = cookie_vault::restore(&servo);
@@ -6360,6 +6474,7 @@ impl ApplicationHandler<WakerEvent> for App {
             lock_seen: Cell::new(lock_seen),
             last_input: Cell::new(Instant::now()),
             recovered_key: Cell::new(None),
+            deferred_start: RefCell::new(None),
             mem_guard_at: Cell::new(None),
             applied_cpu_cap: Cell::new(None),
             stats: RefCell::new(Stats::default()),
@@ -6385,13 +6500,6 @@ impl ApplicationHandler<WakerEvent> for App {
         });
         *lumox.me.borrow_mut() = Rc::downgrade(&lumox);
         lumox.sync_extensions(true);
-        // On startup: an address given on the command line, else Settings › On startup.
-        let explicit = EXPLICIT_ADDRESS.load(std::sync::atomic::Ordering::Relaxed)
-            || storage::mode() != storage::Mode::Normal;
-        let (startup, startup_url) = {
-            let s = lumox.settings.borrow();
-            (s.startup, s.startup_url.clone())
-        };
         // Lumox didn't close cleanly last time: bring the tabs back.
         let marker = storage::data_dir().map(|d| d.join("running"));
         let crashed = storage::mode() == storage::Mode::Normal
@@ -6400,56 +6508,19 @@ impl ApplicationHandler<WakerEvent> for App {
         if let (Some(m), storage::Mode::Normal) = (&marker, storage::mode()) {
             let _ = std::fs::write(m, b"1");
         }
-        let restored: Vec<String> = if explicit {
-            Vec::new()
-        } else if crashed {
-            info!("Lumox didn't close cleanly: restoring the last session");
-            storage::load_json::<Vec<String>>("session.json").unwrap_or_default()
-        } else {
-            match startup {
-                1 => storage::load_json::<Vec<String>>("session.json").unwrap_or_default(),
-                2 if !startup_url.trim().is_empty() => vec![startup_url],
-                _ => Vec::new(),
-            }
-        };
         if start_locked {
-            // Locked: the tabs come back unloaded, behind the lock screen.
-            let urls: Vec<Url> = if restored.is_empty() {
-                vec![start_url.clone()]
-            } else {
-                restored.iter().map(|u| newtab::resolve_input(u)).collect()
-            };
-            let meta: Vec<(usize, bool)> =
-                storage::load_json("session_meta.json").unwrap_or_default();
-            let spaces = lumox.settings.borrow().spaces.len().max(1);
-            for (k, url) in urls.into_iter().enumerate() {
-                let mut tab = Tab::frozen(url);
-                if let Some(&(space, pinned)) = meta.get(k) {
-                    tab.space = space.min(spaces - 1);
-                    tab.pinned = pinned;
-                }
-                lumox.tabs.borrow_mut().push(tab);
-            }
+            // Locked: the last session is encrypted, so which tabs open is
+            // decided once the PIN is entered.
+            *lumox.deferred_start.borrow_mut() = Some((start_url.clone(), crashed));
+            lumox
+                .tabs
+                .borrow_mut()
+                .push(Tab::frozen(newtab::new_tab_url()));
             lumox.active.set(0);
             let screen = lumox.lock_screen(&lock_file);
             lumox.chrome.borrow_mut().show_lock(screen);
-        } else if restored.is_empty() {
-            lumox.open_tab(start_url.clone());
         } else {
-            // Spaces and pins come back with the tabs.
-            let meta: Vec<(usize, bool)> =
-                storage::load_json("session_meta.json").unwrap_or_default();
-            let spaces = lumox.settings.borrow().spaces.len().max(1);
-            for (k, url) in restored.iter().enumerate() {
-                lumox.open_tab(newtab::resolve_input(url));
-                if let Some(&(space, pinned)) = meta.get(k) {
-                    if let Some(tab) = lumox.tabs.borrow_mut().last_mut() {
-                        tab.space = space.min(spaces - 1);
-                        tab.pinned = pinned;
-                    }
-                }
-            }
-            lumox.activate(0);
+            lumox.open_start_tabs(start_url.clone(), crashed);
         }
         if lumox.settings.borrow().check_updates && storage::mode() == storage::Mode::Normal {
             lumox.run(Command::CheckUpdates(false));
