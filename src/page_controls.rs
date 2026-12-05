@@ -651,6 +651,8 @@ fn context_menu(
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             ui.set_opacity(ease);
+            // Shrunk to fit: clip after the shrink, not before it.
+            ui.set_clip_rect(rect.expand(48.0));
             let (r, _) = ui.allocate_exact_size(rect.size(), Sense::click());
             glass(ui.painter(), r, 20.0);
             let mut y = r.top() + 8.0;

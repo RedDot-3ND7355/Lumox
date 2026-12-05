@@ -28,8 +28,10 @@ pub struct AppMenu {
     more_tools: bool,
     /// This profile has a PIN (read when the menu opens).
     has_pin: bool,
-    /// Moves and shrinks the menu to fit a small window (see `fit_transform`).
-    fit: Option<egui::emath::TSTransform>,
+    /// A window too short for the whole menu: how far it's scrolled, and
+    /// the lowest point it may reach (window bottom, logical px).
+    scroll: f32,
+    bottom: f32,
 }
 
 /// The lock row shows in normal and private windows (not guest ones).
@@ -99,6 +101,7 @@ impl AppMenu {
         self.anchor = anchor;
         self.opened_at = time;
         self.more_tools = false;
+        self.scroll = 0.0;
         if self.open {
             self.has_pin =
                 crate::storage::data_dir().is_some_and(|d| crate::profile_lock::has_pin_in(&d));
@@ -114,11 +117,25 @@ impl AppMenu {
         if !self.open {
             return None;
         }
-        let mut r = self.panel_rect();
+        let mut r = self.visible_rect();
         if self.more_tools {
             r = r.union(self.tools_rect());
         }
-        Some(self.fit.map(|f| f.mul_rect(r)).unwrap_or(r))
+        Some(r)
+    }
+
+    /// The part of the menu that fits above the window's bottom edge (it
+    /// scrolls when that's less than the whole menu).
+    fn visible_rect(&self) -> Rect {
+        let full = self.panel_rect();
+        if self.bottom <= full.top() + 120.0 {
+            return full;
+        }
+        Rect::from_min_max(full.min, pos2(full.right(), full.bottom().min(self.bottom)))
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.panel_rect().height() - self.visible_rect().height()).max(0.0)
     }
 
     fn panel_rect(&self) -> Rect {
@@ -137,10 +154,13 @@ impl AppMenu {
 
     fn tools_rect(&self) -> Rect {
         let panel = self.panel_rect();
-        Rect::from_min_size(
-            pos2(panel.left() - 236.0, panel.top() + 511.0 + lock_extra()),
-            vec2(228.0, 7.0 * ROW + 16.0),
-        )
+        let h = 7.0 * ROW + 16.0;
+        // Beside "More tools" (wherever the menu is scrolled to), kept inside the window.
+        let mut top = panel.top() + 511.0 + lock_extra() - self.scroll;
+        if self.bottom > panel.top() + 120.0 {
+            top = top.min(self.bottom - h).max(panel.top());
+        }
+        Rect::from_min_size(pos2(panel.left() - 236.0, top), vec2(228.0, h))
     }
 
     pub fn show(
@@ -158,19 +178,25 @@ impl AppMenu {
         let p =
             (((time - self.opened_at) as f32) / (0.4 * motion_scale().max(0.01))).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - p).powi(3);
-        // Too big for the window: move it in, and shrink it if need be.
-        let whole = self.panel_rect().union(self.tools_rect());
-        let fit = crate::ui::fit_transform(whole, ctx.content_rect().shrink(8.0));
-        self.fit = Some(fit);
-        crate::ui::fit_layers(
-            ctx,
-            &[
-                (Order::Foreground, "lumox_app_menu"),
-                (Order::Foreground, "lumox_app_menu_tools"),
-            ],
-            fit,
-        );
-        let panel = self.panel_rect().translate(vec2(0.0, -8.0 * (1.0 - ease)));
+        // A window too short for the whole menu: it ends at the window's
+        // bottom edge and scrolls (wheel), at full size.
+        self.bottom = ctx.content_rect().bottom() - 8.0;
+        let max_scroll = self.max_scroll();
+        let visible = self.visible_rect();
+        if max_scroll > 0.0
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| visible.contains(p))
+        {
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 {
+                self.scroll -= wheel;
+                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        let scroll = self.scroll;
+        let panel = visible.translate(vec2(0.0, -8.0 * (1.0 - ease)));
         let mut close = false;
         egui::Area::new(Id::new("lumox_app_menu"))
             .order(Order::Foreground)
@@ -178,9 +204,23 @@ impl AppMenu {
             .show(ctx, |ui| {
                 ui.set_opacity(ease);
                 let (panel, _) = ui.allocate_exact_size(panel.size(), Sense::click());
+                glass(ui.painter(), panel, 20.0);
+                // Rows outside the visible part are neither drawn nor clickable.
+                ui.set_clip_rect(panel.shrink2(vec2(0.0, 6.0)));
                 let painter = ui.painter().clone();
-                glass(&painter, panel, 20.0);
-                let mut y = panel.top() + 8.0;
+                if max_scroll > 0.0 {
+                    let track = panel.shrink2(vec2(0.0, 16.0));
+                    let h =
+                        (panel.height() / (panel.height() + max_scroll) * track.height()).max(24.0);
+                    let ty = track.top() + scroll / max_scroll * (track.height() - h);
+                    let bar = Rect::from_min_size(pos2(panel.right() - 6.0, ty), vec2(3.0, h));
+                    ui.painter().with_clip_rect(panel).rect_filled(
+                        bar,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(167, 139, 250),
+                    );
+                }
+                let mut y = panel.top() + 8.0 - scroll;
                 let x0 = panel.left() + 8.0;
                 let w = panel.width() - 16.0;
                 // Lock this profile (mockup LockMenu): set a PIN first if it has none.

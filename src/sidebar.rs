@@ -352,7 +352,44 @@ impl Sidebar {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 34),
                 );
                 let cx = rect.center().x;
-                let mut y = rect.top() + 14.0;
+                // Everything above the push-pin scrolls when the window is too
+                // short for it (panels, shortcuts, pinned extensions, "+"); the
+                // push-pin always stays visible.
+                let region = Rect::from_min_max(
+                    pos2(rect.left(), rect.top() + 4.0),
+                    pos2(rect.right(), rect.bottom() - 14.0 - ICON - 10.0),
+                );
+                let sid = Id::new("lumox_rail_scroll");
+                let content_h: f32 = ctx.data(|d| d.get_temp(sid.with("h"))).unwrap_or(0.0);
+                let max_off = (content_h - region.height()).max(0.0);
+                let mut off: f32 = ctx.data(|d| d.get_temp(sid)).unwrap_or(0.0);
+                if ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| region.contains(p))
+                {
+                    off -= ctx.input(|i| i.smooth_scroll_delta.y);
+                }
+                let off = off.clamp(0.0, max_off);
+                ctx.data_mut(|d| d.insert_temp(sid, off));
+                let full_painter = painter.clone();
+                let painter = painter.with_clip_rect(region);
+                if max_off > 0.0 {
+                    // Slim neon indicator of where the rail is scrolled to.
+                    let track = region.shrink2(vec2(0.0, 10.0));
+                    let h = (region.height() / content_h * track.height()).max(18.0);
+                    let ty = track.top() + off / max_off * (track.height() - h);
+                    let bar = Rect::from_min_size(pos2(rect.right() - 5.0, ty), vec2(2.5, h));
+                    let g = egui::epaint::Shadow {
+                        offset: [0, 0],
+                        blur: 8,
+                        spread: 0,
+                        color: with_alpha(LILAC, 120),
+                    };
+                    full_painter.add(g.as_shape(bar, 2u8));
+                    full_painter.rect_filled(bar, CornerRadius::same(2), LILAC);
+                }
+                let start = rect.top() + 14.0 - off;
+                let mut y = start;
 
                 // Gooey highlight behind the selected panel icon: a fast 46 px
                 // blob and a slow 32 px one, joined like the mockup's goo filter.
@@ -391,7 +428,11 @@ impl Sidebar {
                 for (i, (panel, name, color)) in PANELS.iter().enumerate() {
                     let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
                     let response = ui
-                        .interact(r, Id::new(("lumox_rail_icon", i)), Sense::click())
+                        .interact(
+                            r.intersect(region),
+                            Id::new(("lumox_rail_icon", i)),
+                            Sense::click(),
+                        )
                         .on_hover_text(*name);
                     let on = selected == Some(i);
                     let grow = hover_grow(ui, response.id, response.hovered());
@@ -436,7 +477,11 @@ impl Sidebar {
                 for (shortcut, name) in SHORTCUTS {
                     let r = Rect::from_min_size(pos2(cx - ICON / 2.0, y), Vec2::splat(ICON));
                     let response = ui
-                        .interact(r, Id::new(("lumox_rail_shortcut", name)), Sense::click())
+                        .interact(
+                            r.intersect(region),
+                            Id::new(("lumox_rail_shortcut", name)),
+                            Sense::click(),
+                        )
                         .on_hover_text(name);
                     let on = current == Some(shortcut);
                     let grow = hover_grow(ui, response.id, response.hovered());
@@ -493,47 +538,6 @@ impl Sidebar {
                 }
 
                 divider(&painter, cx, &mut y);
-
-                // Pinned extensions and "+" scroll in the space above the push-pin,
-                // which always stays visible.
-                let region = Rect::from_min_max(
-                    pos2(rect.left(), y - 4.0),
-                    pos2(rect.right(), rect.bottom() - 14.0 - ICON - 10.0),
-                );
-                let pinned_n = EXTENSIONS
-                    .iter()
-                    .filter(|e| settings.pinned_ext.iter().any(|p| p == e.0))
-                    .count();
-                let content_h = pinned_n as f32 * (ICON + GAP) + 48.0;
-                let max_off = (content_h - region.height()).max(0.0);
-                let sid = Id::new("lumox_rail_scroll");
-                let mut off: f32 = ctx.data(|d| d.get_temp(sid)).unwrap_or(0.0);
-                if ctx
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| region.contains(p))
-                {
-                    off -= ctx.input(|i| i.smooth_scroll_delta.y);
-                }
-                let off = off.clamp(0.0, max_off);
-                ctx.data_mut(|d| d.insert_temp(sid, off));
-                let full_painter = painter.clone();
-                let painter = painter.with_clip_rect(region);
-                if max_off > 0.0 {
-                    // Slim neon indicator of where the list is scrolled to.
-                    let track = region.shrink2(vec2(0.0, 6.0));
-                    let h = (region.height() / content_h * track.height()).max(18.0);
-                    let ty = track.top() + off / max_off * (track.height() - h);
-                    let bar = Rect::from_min_size(pos2(rect.right() - 5.0, ty), vec2(2.5, h));
-                    let g = egui::epaint::Shadow {
-                        offset: [0, 0],
-                        blur: 8,
-                        spread: 0,
-                        color: with_alpha(LILAC, 120),
-                    };
-                    full_painter.add(g.as_shape(bar, 2u8));
-                    full_painter.rect_filled(bar, CornerRadius::same(2), LILAC);
-                }
-                let mut y = y - off;
 
                 // Pinned extensions: glowing letter tiles.
                 for (k, (key, name, letter, color, _)) in EXTENSIONS.iter().enumerate() {
@@ -632,6 +636,9 @@ impl Sidebar {
                     let next = if on { None } else { Some(Open::PinManager) };
                     self.set_open(next, now);
                 }
+                // How tall the scrolling part was (for next frame's scrolling).
+                let measured = (y + 50.0) - (start - 10.0);
+                ctx.data_mut(|d| d.insert_temp(sid.with("h"), measured));
 
                 let painter = full_painter;
                 // Push-pin at the bottom: keep the sidebar open.

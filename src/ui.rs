@@ -3944,7 +3944,7 @@ pub(crate) fn fit_transform(rect: Rect, bounds: Rect) -> egui::emath::TSTransfor
     }
     let s = (bounds.width() / rect.width())
         .min(bounds.height() / rect.height())
-        .clamp(0.45, 1.0);
+        .clamp(0.7, 1.0);
     let (w, h) = (rect.width() * s, rect.height() * s);
     let x = rect.min.x.min(bounds.right() - w).max(bounds.left());
     let y = rect.min.y.min(bounds.bottom() - h).max(bounds.top());

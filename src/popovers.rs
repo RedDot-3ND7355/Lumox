@@ -192,6 +192,9 @@ impl Popovers {
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
                 ui.set_opacity(ease);
+                // Shrunk to fit (fit_transform): the window's edge is applied
+                // after the shrink, not before it.
+                ui.set_clip_rect(rect.expand(48.0));
                 let (rect, _) = ui.allocate_exact_size(rect.size(), Sense::click());
                 let painter = ui.painter().clone();
                 glass(&painter, rect, 22.0);
@@ -1179,6 +1182,7 @@ impl Popovers {
                 .order(Order::Foreground)
                 .fixed_pos(crect.min)
                 .show(ctx, |ui| {
+                    ui.set_clip_rect(crect.expand(48.0).with_max_y(crect.top() + 2000.0));
                     let (h, closed) = cert_panel(
                         ui,
                         crect,
