@@ -16,10 +16,13 @@
 use std::path::PathBuf;
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use serde::{Deserialize, Serialize};
 
 use crate::storage;
+
+/// AES-256-GCM's 96-bit nonce.
+type Nonce = aes_gcm::aead::Nonce<Aes256Gcm>;
 
 /// A key wrapped by a secret (PIN or recovery password).
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -148,7 +151,7 @@ fn derive(secret: &str, salt: &[u8]) -> Option<[u8; 32]> {
 fn seal(kek: &[u8; 32], data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let cipher = Aes256Gcm::new_from_slice(kek).ok()?;
     let nonce = random::<12>();
-    let ct = cipher.encrypt(Nonce::from_slice(&nonce), data).ok()?;
+    let ct = cipher.encrypt(&Nonce::from(nonce), data).ok()?;
     Some((nonce.to_vec(), ct))
 }
 
@@ -157,7 +160,7 @@ fn open(kek: &[u8; 32], nonce: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let cipher = Aes256Gcm::new_from_slice(kek).ok()?;
-    cipher.decrypt(Nonce::from_slice(nonce), ct).ok()
+    cipher.decrypt(<&Nonce>::try_from(nonce).ok()?, ct).ok()
 }
 
 fn wrap(secret: &str, key: &[u8; 32]) -> Option<Wrapped> {
@@ -465,8 +468,8 @@ pub fn totp_uri(secret: &[u8], profile: &str) -> String {
 }
 
 fn hotp(secret: &[u8], counter: u64) -> u32 {
-    use hmac::{Hmac, Mac};
-    let Ok(mut mac) = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret) else {
+    use hmac::{Hmac, KeyInit, Mac};
+    let Ok(mut mac) = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(secret) else {
         return u32::MAX;
     };
     mac.update(&counter.to_be_bytes());
