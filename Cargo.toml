@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.16.9"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -12,13 +12,13 @@ build = "build.rs"
 # DevicePixel, input events, rendering contexts, …).
 # media-gstreamer: <video>, <audio> and Web Audio (GStreamer, shipped next to
 # lumox.exe); default_web_features: WebGL, WebGPU, gamepads and the rest of
-# what servoshell 0.8 turns on.
-servo = { version = "=0.8.0", features = ["media-gstreamer", "default_web_features"] }
+# what servoshell 0.9 turns on.
+servo = { version = "=0.9.0", features = ["media-gstreamer", "default_web_features"] }
 
-# Windowing + event loop (same version Servo 0.8 is built and tested with)
+# Windowing + event loop (same version Servo 0.9 is built and tested with)
 winit = "0.30.13"
 
-# Browser chrome UI — the versions servoshell 0.8 uses, so the OpenGL
+# Browser chrome UI — the versions servoshell 0.9 uses (still 0.34), so the OpenGL
 # types line up with Servo's (glow 0.17).
 egui = "0.34.3"
 egui-winit = "0.34.3"
@@ -83,7 +83,7 @@ winresource = "0.1"
 # Like servoshell on Windows: ANGLE (Direct3D) instead of WGL. WebGL turns on
 # surfman's EGL path, and no-wgl builds the libEGL/libGLESv2 DLLs it loads
 # (CI copies them beside lumox.exe).
-servo = { version = "=0.8.0", features = ["no-wgl"] }
+servo = { version = "=0.9.0", features = ["no-wgl"] }
 # CPU limiter (process priority) and the password vault's DPAPI encryption.
 # Windows Hello (UserConsentVerifier) before filling a saved card.
 windows = { version = "0.101", features = ["Security_Credentials_UI", "Foundation", "Devices_Geolocation"] }

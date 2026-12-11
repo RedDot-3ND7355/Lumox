@@ -1,6 +1,6 @@
 //! Lumox's download engine.
 //!
-//! Servo 0.8 has no download API, so Lumox recognises links to files (by
+//! Servo (0.9) has no download API, so Lumox recognises links to files (by
 //! their extension) before Servo loads them, cancels that load, and fetches
 //! the file itself on a background thread. Downloads can be paused and
 //! resumed (with an HTTP `Range` request), cancelled and retried. Up to four
@@ -582,7 +582,7 @@ fn fetch(url: &str, path: &Path, from: u64, shared: &Shared) -> Result<PathBuf, 
         .into();
     let mut request = agent.get(url).header(
         "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox/0.9 Servo/0.8",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox/0.9 Servo/0.9",
     );
     if from > 0 {
         request = request.header("Range", format!("bytes={from}-"));

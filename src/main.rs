@@ -2282,7 +2282,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                             .get(&url)
                             .header(
                                 "User-Agent",
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.8",
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.9",
                             )
                             .call()
                             .map_err(|e| e.to_string())?
@@ -3741,6 +3741,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                         mode: WheelMode::DeltaPixel,
                     },
                     self.smooth_point.get().into(),
+                    crate::keyutils::keyboard_modifiers_from_winit_modifiers(self.modifiers.get()),
                 )));
             }
         }
@@ -4729,7 +4730,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                             .get(&url)
                             .header(
                                 "User-Agent",
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.8",
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.9",
                             )
                             .call()
                             .map_err(|e| e.to_string())?
@@ -5079,6 +5080,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                     mode: WheelMode::DeltaPixel,
                 },
                 state.anchor.into(),
+                servo::Modifiers::empty(),
             )));
         }
         self.window.request_redraw();
@@ -5490,6 +5492,7 @@ try{{f.postMessage(m,o);}}catch(e){{}}try{{walk(f);}}catch(e){{}}}}walk(window);
                         mode: WheelMode::DeltaPixel,
                     },
                     self.mouse_in_page.get().into(),
+                    crate::keyutils::keyboard_modifiers_from_winit_modifiers(self.modifiers.get()),
                 )));
             }
             _ => {}
@@ -5661,6 +5664,8 @@ impl WebViewDelegate for Lumox {
                     .map(|f| f.0.clone())
                     .collect();
                 let multiple = picker.allow_select_multiple();
+                // `<input type=file webkitdirectory>`: pick one folder (Servo 0.9).
+                let folder = picker.select_directory();
                 let slot = result.clone();
                 let waker = self.window_waker();
                 std::thread::spawn(move || {
@@ -5668,7 +5673,9 @@ impl WebViewDelegate for Lumox {
                     if !exts.is_empty() {
                         dialog = dialog.add_filter("Allowed files", &exts);
                     }
-                    let picked = if multiple {
+                    let picked = if folder {
+                        dialog.pick_folder().map(|p| vec![p])
+                    } else if multiple {
                         dialog.pick_files()
                     } else {
                         dialog.pick_file().map(|p| vec![p])
@@ -5702,6 +5709,12 @@ impl WebViewDelegate for Lumox {
                 }
             }
             E::InputMethod(_) => return,
+            // `title="…"` on page elements (Servo 0.9): a liquid-glass tip by the pointer.
+            E::Tooltip(tip) => {
+                self.controls.borrow_mut().set_tooltip(id, tip.text, now);
+                self.window.request_redraw();
+                return;
+            }
         };
         self.controls.borrow_mut().add(id, item, now);
         self.window.request_redraw();

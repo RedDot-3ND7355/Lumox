@@ -88,6 +88,9 @@ pub fn answer_page_permission(webview: &servo::WebView, id: u64, allow: bool) {
 pub struct PageControls {
     pub items: Vec<(EmbedderControlId, PageControl, f64)>,
     pub permissions: Vec<PermissionPrompt>,
+    /// The page's `title="…"` tooltip (Servo 0.9): control id, text, when it
+    /// was asked for.
+    pub tooltip: Option<(EmbedderControlId, String, f64)>,
 }
 
 /// What a permission decision should do (remember it per site).
@@ -123,6 +126,24 @@ impl PageControls {
     /// Servo closed a control itself (e.g. the page navigated).
     pub fn hide(&mut self, id: EmbedderControlId) {
         self.items.retain(|(i, _, _)| *i != id);
+        if self.tooltip.as_ref().is_some_and(|(i, _, _)| *i == id) {
+            self.tooltip = None;
+        }
+    }
+
+    /// The pointer rests on an element with a `title`: show it after a beat.
+    pub fn set_tooltip(&mut self, id: EmbedderControlId, text: String, time: f64) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            self.tooltip = None;
+            return;
+        }
+        // Same text again (the pointer moved within the element): keep the timer.
+        let since = match &self.tooltip {
+            Some((_, old, since)) if *old == text => *since,
+            _ => time,
+        };
+        self.tooltip = Some((id, text, since));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,6 +270,13 @@ impl PageControls {
             }
         }
 
+        // The page's tooltip, unless a picker, menu or dialog is up.
+        if !self.blocks_page() {
+            if let Some((_, text, since)) = &self.tooltip {
+                page_tooltip(ctx, content, text, now - since);
+            }
+        }
+
         // Permission prompt (one at a time), hanging under the address bar.
         let mut decisions = Vec::new();
         if let Some(prompt) = self.permissions.first() {
@@ -286,6 +314,60 @@ impl PageControls {
         }
         decisions
     }
+}
+
+/// A liquid-glass tip with the page's `title` text, just below and right of
+/// the pointer, fading and sliding in after half a second (like the tab tips).
+fn page_tooltip(ctx: &egui::Context, content: Rect, text: &str, age: f64) {
+    const DELAY: f64 = 0.5;
+    if age < DELAY {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(DELAY - age));
+        return;
+    }
+    let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
+    if !content.contains(pointer) {
+        return;
+    }
+    let p = (((age - DELAY) / (0.18 * motion_scale().max(0.01) as f64)) as f32).clamp(0.0, 1.0);
+    if p < 1.0 {
+        ctx.request_repaint();
+    }
+    let e = 1.0 - (1.0 - p).powi(3);
+    // Very long titles are cut, like other browsers do.
+    let shown: String = if text.chars().count() > 600 {
+        text.chars().take(600).chain(std::iter::once('…')).collect()
+    } else {
+        text.to_string()
+    };
+    let galley = ctx
+        .layer_painter(egui::LayerId::new(
+            Order::Tooltip,
+            Id::new("lumox_page_tooltip"),
+        ))
+        .layout(shown, FontId::proportional(12.5), ROW_TEXT, 380.0);
+    let size = vec2(galley.size().x + 24.0, galley.size().y + 14.0);
+    let mut pos = pos2(pointer.x + 12.0, pointer.y + 22.0 - 5.0 * (1.0 - e));
+    if pos.x + size.x > content.right() - 6.0 {
+        pos.x = (content.right() - 6.0 - size.x).max(content.left() + 6.0);
+    }
+    if pos.y + size.y > content.bottom() - 6.0 {
+        // No room below: sit above the pointer instead.
+        pos.y = (pointer.y - 10.0 - size.y).max(content.top() + 6.0);
+    }
+    egui::Area::new(Id::new("lumox_page_tooltip"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(e);
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter();
+            glass(painter, r, 10.0);
+            crate::ui::draw_beam(painter, r, 10.0, ctx.input(|i| i.time) as f32, 1.0);
+            painter.galley(pos2(r.left() + 12.0, r.top() + 7.0), galley, ROW_TEXT);
+        });
 }
 
 /// How a control was answered.

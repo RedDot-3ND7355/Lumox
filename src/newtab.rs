@@ -674,7 +674,7 @@ pub fn fetch_icon(page: &str) -> Result<Option<String>, String> {
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .into();
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.8";
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumox Servo/0.9";
     let get = |url: &str, limit: u64| -> Result<(Vec<u8>, String), String> {
         let resp = agent
             .get(url)
