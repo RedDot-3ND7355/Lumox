@@ -58,10 +58,18 @@ terminal afterwards so they're on `PATH`.)
 
 ## Build and run
 
+`build-local.ps1` follows the same steps as CI: it downloads GStreamer, applies the
+fixes to Servo's crates and puts the media DLLs beside `lumox.exe`. A plain
+`cargo build` skips all of that.
+
 ```powershell
-cargo run --release
-cargo run --release -- example.com
+powershell -ExecutionPolicy Bypass -File .\build-local.ps1 -Setup    # install missing tools (one time)
+powershell -ExecutionPolicy Bypass -File .\build-local.ps1 -Run      # build and start Lumox
+powershell -ExecutionPolicy Bypass -File .\build-local.ps1 -Check    # only look for compile errors
+powershell -ExecutionPolicy Bypass -File .\build-local.ps1 -Release  # fully optimised build, like CI
 ```
+
+Lumox ends up in `target\local\quick` (or `release`); the log is `target\build.log`.
 
 The first build compiles all of Servo: expect a long wait. Later builds are fast.
 
