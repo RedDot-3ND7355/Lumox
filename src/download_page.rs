@@ -91,7 +91,7 @@ pub(crate) fn glass(painter: &egui::Painter, rect: Rect, radius: u8, strong: boo
 pub(crate) fn act(
     ui: &mut egui::Ui,
     rect: Rect,
-    id: impl std::hash::Hash,
+    id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     enabled: bool,
 ) -> bool {

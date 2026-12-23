@@ -567,7 +567,7 @@ pub fn neon_slider_u32(
 /// the area), so pages drawn over the web content always scroll.
 pub fn neon_scroll<R>(
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     max_height: Option<f32>,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
@@ -601,7 +601,7 @@ pub fn neon_scroll<R>(
         .id_salt(id)
         .auto_shrink([false, false])
         .max_height(height)
-        .enable_scrolling(false)
+        .scroll_source(egui::scroll_area::ScrollSource::NONE)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .vertical_scroll_offset(offset)
         .show(ui, add);

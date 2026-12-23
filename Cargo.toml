@@ -1,6 +1,6 @@
 [package]
 name = "lumox"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Lumox — a Chromium-class browser built in Rust on the Servo engine"
@@ -18,11 +18,12 @@ servo = { version = "=0.9.0", features = ["media-gstreamer", "default_web_featur
 # Windowing + event loop (same version Servo 0.9 is built and tested with)
 winit = "0.30.13"
 
-# Browser chrome UI — the versions servoshell 0.9 uses (still 0.34), so the OpenGL
-# types line up with Servo's (glow 0.17).
-egui = "0.34.3"
-egui-winit = "0.34.3"
-egui_glow = { version = "0.34.3", features = ["winit"] }
+# Browser chrome UI. egui 0.38 renders with glow 0.17, the same OpenGL
+# bindings Servo 0.9 uses, so the GL types line up. default_fonts is no longer
+# on by default (0.37+); keep egui's emoji/symbol fallback fonts.
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-winit = "0.38.1"
+egui_glow = { version = "0.38.1", features = ["winit"] }
 
 # Geometry / URLs
 euclid = "0.22"

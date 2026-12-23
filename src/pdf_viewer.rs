@@ -81,7 +81,7 @@ impl PdfViewer {
                     self.pages = (0..n).map(|_| None).collect();
                 }
                 Msg::Page(i, image) => {
-                    let size = image.size;
+                    let size = image.size();
                     if let Some(slot) = self.pages.get_mut(i) {
                         *slot = Some((
                             ctx.load_texture(

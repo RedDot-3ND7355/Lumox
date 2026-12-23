@@ -1080,14 +1080,14 @@ pub enum TextMenuChoice {
 fn selection(ctx: &egui::Context, id: Id) -> Option<(usize, usize)> {
     let state = egui::text_edit::TextEditState::load(ctx, id)?;
     let range = state.cursor.char_range()?;
-    let (a, b) = (range.primary.index, range.secondary.index);
+    let (a, b) = (range.primary.index.0, range.secondary.index.0);
     (a != b).then(|| (a.min(b), a.max(b)))
 }
 
 fn cursor_at(ctx: &egui::Context, id: Id, len: usize) -> usize {
     egui::text_edit::TextEditState::load(ctx, id)
         .and_then(|s| s.cursor.char_range())
-        .map(|r| r.primary.index.min(len))
+        .map(|r| r.primary.index.0.min(len))
         .unwrap_or(len)
 }
 
