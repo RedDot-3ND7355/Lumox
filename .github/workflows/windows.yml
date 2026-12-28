@@ -316,7 +316,9 @@ jobs:
       - name: Build installer
         env:
           LUMOX_PAYLOAD: ${{ github.workspace }}\dist\Lumox
-        run: cargo build --release --manifest-path installer/Cargo.toml
+        # From installer/ so its .cargo/config.toml (static C runtime) applies.
+        working-directory: installer
+        run: cargo build --release
 
       - name: Save cargo cache
         # Not after a cancel: a half-finished run can leave the registry broken.

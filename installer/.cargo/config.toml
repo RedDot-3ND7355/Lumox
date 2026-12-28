@@ -1,0 +1,5 @@
+# Setup links the C runtime in, so it starts on a PC that doesn't have the
+# Visual C++ runtime yet (setup is what installs it for Lumox). Cargo reads
+# this only when building from this folder (CI does: working-directory).
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
